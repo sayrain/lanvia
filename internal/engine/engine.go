@@ -468,7 +468,7 @@ func safeError(err error) string {
 	if errors.As(err, &code) {
 		return string(code)
 	}
-	for _, known := range []error{catalog.Invalid, catalog.Unsafe, catalog.Empty, catalog.FetchFailed, catalog.Expired, catalog.Removed, store.Invalid, store.BackupPassword, store.BackupInvalid, store.Missing, store.Locked, store.Review, forward.Blocked, forward.Loop, forward.Unavailable, capture.Conflict, capture.Lost, capture.Resolver, capture.Permission, capture.Unsupported, policy.BadRule} {
+	for _, known := range []error{catalog.Invalid, catalog.Unsafe, catalog.Empty, catalog.FeedFakeIP, catalog.FeedRedirect, catalog.FeedLimited, catalog.FeedDenied, catalog.FetchFailed, catalog.Expired, catalog.Removed, store.Invalid, store.BackupPassword, store.BackupInvalid, store.Missing, store.Locked, store.Review, forward.Blocked, forward.Loop, forward.Unavailable, capture.Conflict, capture.Lost, capture.Resolver, capture.Permission, capture.Unsupported, policy.BadRule} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}

@@ -78,20 +78,21 @@ struct ProxyPage:View {
                     Pill(core.latency(core.choice),Ink.teal)
                 }
                 Spacer(minLength:0)
-                Menu("切换默认策略") {
+                Menu {
                     ForEach(core.groups,id:\.id){g in
                         Button(g.label+" · "+core.name(g.string("feed"))){core.choose(g.id);nav.selectedGroup=g.id}
                     }
                     if !core.groups.isEmpty {Divider()}
                     Button("选择单个节点…"){nav.selectedGroup="";reset()}
-                }.frame(width:128)
+                } label:{ChoiceLabel("切换默认策略")}
+                .choiceStyle().frame(width:128)
             }
             HStack(spacing:10) {
                 GroupTitle("查看分组")
-                Picker("策略组",selection:$nav.selectedGroup) {
+                ChoiceMenu("策略组",selection:$nav.selectedGroup,value:group.isEmpty ? "全部节点":group.label+" · "+core.name(group.string("feed"))) {
                     Text("全部节点").tag("")
                     ForEach(core.groups,id:\.id) {g in Text(g.label+" · "+core.name(g.string("feed"))).tag(g.id) }
-                }.labelsHidden().frame(minWidth:128,maxWidth:263)
+                }.frame(minWidth:128,maxWidth:263)
                 if !group.isEmpty {
                     Pill(Format.kind(group.string("kind")))
                     let info=group.string("kind")=="select" ? core.name(member) : group.string("kind")=="url-test" ? "优先低延迟，失败时顺延":"按列表顺序尝试"
@@ -110,7 +111,8 @@ struct ProxyPage:View {
             FinderField("搜索节点",$search)
             Toggle(isOn:$stars) {
                 Image(systemName:stars ? "star.fill":"star").foregroundStyle(stars ? Ink.amber:Ink.soft)
-            }.toggleStyle(.button).help("仅收藏").accessibilityLabel("仅收藏")
+                    .frame(width:28,height:28).contentShape(Rectangle())
+            }.toggleStyle(.button).buttonStyle(.plain).help("仅收藏").accessibilityLabel("仅收藏")
             Options("订阅",$source,[("","所有订阅")]+core.feeds.filter{$0.bool("enabled")}.map{($0.id,$0.label)},111)
             Options("协议",$kind,[("","所有协议")]+Set(core.nodes.map{Format.transport($0)}).sorted().map{($0,$0)},104)
             Options("地区",$region,[("","地区")]+Set(core.nodes.map{$0.string("region")}).filter{!$0.isEmpty}.sorted().map{($0,$0)},83)

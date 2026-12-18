@@ -108,7 +108,7 @@ struct RootView:View {
                         content.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
                     }
                 }.padding(.horizontal,24).padding(.top,18).padding(.bottom,15)
-            }.background(Ink.page)
+            }.background(Ink.page).buttonStyle(ActionButtonStyle())
         }.font(TypeScale.body.font).foregroundStyle(Ink.primary).ignoresSafeArea()
         .sheet(item:$nav.editor,onDismiss:{
             if core.ready {core.send("discard")}

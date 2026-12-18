@@ -188,6 +188,7 @@ struct AuthenticationView:View {
                     .buttonStyle(.borderedProminent).disabled(!form.canSubmit)
             }
         }.font(TypeScale.body.font).foregroundStyle(Ink.primary).controlSize(.regular)
+            .buttonStyle(ActionButtonStyle())
             .padding(FormMetrics.inset).frame(width:FormMetrics.width).background(Ink.page)
     }
     private func row(_ label:String,_ field:NSTextField)->some View {

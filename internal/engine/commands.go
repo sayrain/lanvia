@@ -377,6 +377,7 @@ func (e *Engine) handle(c command) (any, error) {
 			}
 		case "copyFeed":
 			f.ID = store.ID()
+			f.ViaSystem = false
 			f.Name += " 副本"
 			f.Enabled = false
 			f.History = nil

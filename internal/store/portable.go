@@ -62,6 +62,10 @@ func (d Document) BackupFeed(id string, password []byte) (string, error) {
 
 func (d Document) encrypt(password []byte, header string) (string, error) {
 	defer clear(password)
+	d = d.Clone()
+	for i := range d.Feeds {
+		d.Feeds[i].ViaSystem = false
+	}
 	raw, err := d.Marshal()
 	if err != nil {
 		return "", Invalid
@@ -130,6 +134,7 @@ func (d Document) RestoreBackup(encoded string, password []byte) (Document, erro
 	for i := range next.Feeds {
 		f := &next.Feeds[i]
 		f.Interval = 0
+		f.ViaSystem = false
 		f.Next = 0
 	}
 	if _, _, _, err = next.Compile(nil); err != nil {

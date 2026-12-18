@@ -95,7 +95,7 @@ func TestFetchBoundaries(t *testing.T) {
 		}
 		return &http.Response{StatusCode: code, Header: headers, Body: io.NopCloser(strings.NewReader(valid)), Request: r}, nil
 	})
-	if _, _, err := fetch(t.Context(), u, tr); err != FetchFailed || requests != 1 {
+	if _, _, err := fetch(t.Context(), u, tr); err != FeedRedirect || requests != 1 {
 		t.Fatal("redirect followed")
 	}
 	body, us, err := fetch(t.Context(), u, tr)

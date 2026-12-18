@@ -10,11 +10,17 @@ import Foundation
     }
     static func verify() async throws {
         let args=CommandLine.arguments
-        guard args.count==3 else {throw UpdateFailure.metadata}
+        guard args.count==3 || args.count==4 else {throw UpdateFailure.metadata}
         let app=URL(fileURLWithPath:args[1],isDirectory:true)
         let current=try UpdateSource.load(app)
-        let older=UpdateSource(bundleID:current.bundleID,version:"0.0.1",build:1,key:current.key,
+        let older:UpdateSource
+        if args.count==4 {
+            older=try UpdateSource.load(URL(fileURLWithPath:args[3],isDirectory:true))
+            print("Checking the upgrade from",older.version,"build",older.build)
+        } else {
+            older=UpdateSource(bundleID:current.bundleID,version:"0.0.1",build:1,key:current.key,
                                feed:current.feed,repository:current.repository)
+        }
         let online=args[2]=="--online"
         let directory=URL(fileURLWithPath:args[2],isDirectory:true)
         let manifest = online ? try await UpdateDownload.fetch(older):try Data(contentsOf:directory.appendingPathComponent(UpdateSource.manifest))

@@ -40,7 +40,17 @@ enum Editor:String, Identifiable {
 @MainActor
 final class Navigation:ObservableObject {
     var unsavedPort=false
-    @Published var editor:Editor?
+    // SwiftUI can retain a dismissed sheet. Release transient input when
+    // the selection changes, independently of the view's eventual teardown.
+    weak var subscriptionInput:SubscriptionAddressField?
+    @Published var editor:Editor? {
+        didSet {
+            if oldValue == .feed && editor != .feed {
+                subscriptionInput?.clear()
+                subscriptionInput=nil
+            }
+        }
+    }
     @Published var original:Fields = [:]
     @Published var page:Page = .overview {
         didSet {

@@ -41,11 +41,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let minimumWindow=WindowZoom.base
     lazy var statusMenu=StatusMenu(core:core,navigation:navigation)
     private var lastRate=false
-    private var lastVisible=true
-    private var lastDock=true
     private var look=""
     private var lastWatch:NSDictionary?
-    private var isClosingWindow=false
+    private var mainWindowClosed=false
 
     func applicationDidFinishLaunching(_ notification:Notification) {
         mainMenu()
@@ -122,6 +120,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func sync() {
+        guard !closing else {return}
         let key=core.key
         if key != lastKey {
             item.button?.image=images[key]
@@ -133,24 +132,36 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             look=p.string("appearance")
             NSApp.appearance=look=="light" ? NSAppearance(named:.aqua) : look=="dark" ? NSAppearance(named:.darkAqua):nil
         }
-        let dock = !p.bool("hideDock")
-        let visible = !p.bool("hideMenu") || !dock
-        if visible != lastVisible {item.isVisible=visible;lastVisible=visible}
-        if dock != lastDock {
-            NSApp.setActivationPolicy(dock ? .regular:.accessory)
-            lastDock=dock
-        }
-        if lastRate != (visible && p.bool("showRate")) {
-            lastRate=visible && p.bool("showRate")
-            watch()
-        }
+        syncPresence()
         statusText()
         workspace.sync()
         if !workspace.sleeping { auth.update() }
     }
+    // Closing the main window temporarily overrides both visibility preferences.
+    // Keep an entry point even if AppKit rejects a policy change.
+    private func syncPresence() {
+        let p=core.preferences
+        let dock = !mainWindowClosed && !p.bool("hideDock")
+        let policy:NSApplication.ActivationPolicy=dock ? .regular:.accessory
+        if !dock && !item.isVisible {item.isVisible=true}
+        if NSApp.activationPolicy() != policy {
+            let keepPanel=NSApp.isActive && auth.isPresenting
+            let keepWindow = !mainWindowClosed && window.isKeyWindow
+            if NSApp.setActivationPolicy(policy) {
+                if keepPanel {auth.raise()}
+                else if keepWindow {window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)}
+            }
+        }
+        let visible = !p.bool("hideMenu") || !dock || NSApp.activationPolicy() != .regular
+        if item.isVisible != visible {item.isVisible=visible}
+        if lastRate != (visible && p.bool("showRate")) {
+            lastRate=visible && p.bool("showRate")
+            watch()
+        }
+    }
     func watch(force:Bool=false) {
         guard core.ready, !closing else {return}
-        let visible = !isClosingWindow && window.isVisible && !window.isMiniaturized && !NSApp.isHidden
+        let visible = !mainWindowClosed && window.isVisible && !window.isMiniaturized && !NSApp.isHidden
         let live = !workspace.sleeping && (visible || statusMenu.isOpen || lastRate)
         let query:Fields=visible ? navigation.query:["section":"summary"]
         let intent:NSDictionary=["live":live,"query":query]
@@ -163,7 +174,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func windowDidChangeScreen(_ notification:Notification) {core.zoom.sync()}
     func windowDidChangeScreenProfile(_ notification:Notification) {core.zoom.sync()}
-    func windowWillClose(_ notification:Notification) { isClosingWindow=true;watch() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender:NSApplication)->Bool {false}
+    func windowWillClose(_ notification:Notification) {
+        guard !closing,notification.object as? NSWindow === window else {return}
+        mainWindowClosed=true
+        watch()
+        // Wait for AppKit to finish closing. A reopen or quit can win this turn.
+        DispatchQueue.main.async { [weak self] in
+            guard let self,!self.closing,self.mainWindowClosed else {return}
+            self.syncPresence()
+        }
+    }
     func windowDidMiniaturize(_ notification:Notification) { watch() }
     func windowDidDeminiaturize(_ notification:Notification) { watch() }
     func applicationDidHide(_ notification:Notification) {watch()}
@@ -173,12 +194,29 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if window != nil && navigation.page == .settings { core.inspectService();core.inspectLogin() }
     }
     @objc func show() {
-        isClosingWindow=false
+        guard !closing,window != nil else {return}
+        let reopening=mainWindowClosed
+        mainWindowClosed=false
+        syncPresence()
+        if NSApp.isHidden {NSApp.unhide(nil)}
         if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+        if auth.isPresenting {auth.raise()}
         watch()
-        if core.phase == .otp { auth.raise() }
+        if reopening {
+            // A status-menu action can finish before activation switches back to
+            // regular. Never take focus from an editor, login panel or new sheet.
+            DispatchQueue.main.asyncAfter(deadline:.now()+0.15) { [weak self] in
+                guard let self,!self.closing,!self.mainWindowClosed,self.window.isVisible,
+                      !self.window.isMiniaturized,!self.window.isKeyWindow,
+                      NSApp.keyWindow==nil,
+                      !self.auth.isPresenting,self.window.attachedSheet==nil,NSApp.modalWindow==nil else {return}
+                if NSApp.isHidden {NSApp.unhide(nil)}
+                NSApp.activate(ignoringOtherApps:true)
+                self.window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
     var canInstallUpdate:Bool {
         !closing && !workspace.sleeping && core.readyToRestart && !auth.isPresenting &&

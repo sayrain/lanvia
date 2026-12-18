@@ -84,6 +84,89 @@ enum NativeChecks {
         try check(!hotkey.registered && invoked==1,"removed shortcut")
         print("Native shortcut registration, internal event, cleanup, quota thresholds and local notification payloads passed · authorization", c.alertStatus, "login item", c.loginStatus)
     }
+    static func windowLifecycle(_ d:Delegate,locked:Bool) async throws {
+        let c=d.core
+        let child=c.qaChild
+        try check(NSApp.activationPolicy() == .regular && d.item.isVisible,"launch presence")
+        c.setPreference("hideMenu",true)
+        try await wait("hide status item while Dock is available"){!d.item.isVisible}
+        // Only the disposable core's loopback listener. No proxy settings helper.
+        _=try await reply(c,"proxy",["on":true])
+        try await wait("local listener"){c.proxy.hasPrefix("127.0.0.1:")}
+        let endpoint=c.proxy
+        guard let close=d.window.standardWindowButton(.closeButton) else {throw Failure.check("close button")}
+        close.performClick(nil)
+        try await wait("close to menu bar"){!d.window.isVisible && d.item.isVisible && NSApp.activationPolicy() == .accessory}
+        _=try await reply(c,"snapshot")
+        try check(c.ready && c.qaChild==child && c.proxy==endpoint && !c.systemProxy && c.proxyGuard==nil &&
+                  c.preferences.bool("hideMenu") && !c.preferences.bool("hideDock") && !d.canInstallUpdate,
+                  "main window close changed the listener, preferences or restart safety")
+        let menu=d.statusMenu.menu
+        try await openMenu(d)
+        guard let open=menu.item(withTitle:"打开主窗口") else {throw Failure.check("missing reopen action")}
+        menu.performActionForItem(at:menu.index(of:open))
+        try await wait("restore window and presence from status item"){
+            d.window.isVisible && !d.item.isVisible && NSApp.activationPolicy() == .regular
+        }
+        if !locked {
+            do {try await wait("focus window after reopen"){d.window.isKeyWindow}}
+            catch {
+                print("Reopen visible",d.window.isVisible,"active",NSApp.isActive,"hidden",NSApp.isHidden,"key",d.window.isKeyWindow,"other key",NSApp.keyWindow != nil)
+                throw error
+            }
+        }
+        d.window.performClose(nil)
+        try check(!d.window.isVisible,"performClose did not close")
+        d.workspace.shortcut.pressed?()
+        try await settle()
+        try check(d.window.isVisible && NSApp.activationPolicy() == .regular && !d.item.isVisible &&
+                  c.qaChild==child && c.proxy==endpoint,"deferred close overrode shortcut reopen")
+        _=try await reply(c,"proxy",["on":false])
+        try await wait("listener stopped"){c.proxy.isEmpty}
+        c.setPreference("hideMenu",false)
+        try await wait("restore menu preference"){d.item.isVisible}
+        c.setPreference("hideDock",true)
+        try await wait("user hides Dock"){NSApp.activationPolicy() == .accessory}
+        d.window.close()
+        d.application(NSApp,open:[URL(string:"lanvia://open")!])
+        try await settle()
+        try check(d.window.isVisible && NSApp.activationPolicy() == .accessory && d.item.isVisible,
+                  "deep link ignored user Dock preference")
+        c.setPreference("hideDock",false)
+        try await wait("restore Dock preference"){NSApp.activationPolicy() == .regular}
+        // Let macOS complete the last Dock transition before timing menus.
+        try await settle(450)
+        print("Close button, loopback listener, status item, shortcut race, URL reopen and Dock preferences passed")
+    }
+    static func quitWithListener(_ d:Delegate,fromApplicationMenu:Bool) async throws {
+        let c=d.core
+        _=try await reply(c,"proxy",["on":true])
+        try await wait("background listener before quit"){!d.window.isVisible && c.proxy.hasPrefix("127.0.0.1:")}
+        let status=d.statusMenu.menu
+        d.statusMenu.menuNeedsUpdate(status)
+        guard let app=NSApp.mainMenu?.items.first?.submenu,
+              let command=app.item(withTitle:"退出 Lanvia"),command.keyEquivalent=="q",
+              command.action == #selector(NSApplication.terminate(_:)),
+              let quit=status.item(withTitle:"退出 Lanvia"),quit.keyEquivalent=="q" else {
+            throw Failure.check("application or status quit command missing")
+        }
+        let child=c.qaChild
+        // The driver requires this marker. Emit it only after normal AppKit quit
+        // has waited for the child that owns the local listener to exit.
+        _=NotificationCenter.default.addObserver(forName:NSApplication.willTerminateNotification,object:NSApp,queue:.main){_ in
+            if kill(child,0) == -1 && errno==ESRCH {
+                print("Native modal, cancellation, challenge rotation, listener shutdown and shared status passed")
+            } else {print("Core still running at termination")}
+        }
+        let menu=fromApplicationMenu ? app:status
+        let index=menu.index(of:fromApplicationMenu ? command:quit)
+        RunLoop.main.perform(inModes:[.default]) {
+            MainActor.assumeIsolated {
+                let target=fromApplicationMenu ? NSApp.mainMenu?.items.first?.submenu:d.statusMenu.menu
+                target?.performActionForItem(at:index)
+            }
+        }
+    }
     static func start(_ d: Delegate) {
         let started = ProcessInfo.processInfo.systemUptime
         Task { @MainActor in
@@ -118,6 +201,7 @@ enum NativeChecks {
                 try check(ApplicationUpdater(defaults:defaults).enabled,"update opt-in persists")
                 defaults.removePersistentDomain(forName:suite)
                 try await integration(d)
+                if !input.bool("measure"){try await windowLifecycle(d,locked:input.bool("locked"))}
                 guard let button = d.item.button else { throw Failure.check("menu button") }
                 try check(button.image?.isTemplate == true,"template state")
                 for theme in [NSAppearance.Name.aqua,.darkAqua] {
@@ -157,7 +241,14 @@ enum NativeChecks {
                 try await wait("portal restored"){c.current.string("gateway")==savedProfile.string("gateway")}
                 print("Changed gateway rejected before submitting credentials")
                 d.window.close()
-                if input.bool("measure") {try await Meter.idle(d)}
+                try await wait("background mode before login"){NSApp.activationPolicy() == .accessory && d.item.isVisible}
+                if input.bool("measure") {
+                    try await Meter.idle(d)
+                    // idle() opens the main window and closes it a second time.
+                    try await wait("second close after visible sample"){
+                        !d.window.isVisible && NSApp.activationPolicy() == .accessory && d.item.isVisible
+                    }
+                }
                 d.vpn()
                 try await wait("login before sleep"){d.auth.qaPanel?.isVisible == true}
                 let center=d.workspace.center
@@ -185,7 +276,8 @@ enum NativeChecks {
                     guard let entry=menu.items.first(where:{$0.title=="连接企业 VPN…" || $0.title=="重新连接企业 VPN…"}),entry.isEnabled else {throw Failure.check("no native VPN command")}
                     menu.performActionForItem(at:menu.index(of:entry))
                     try await wait("credential panel") {d.auth.qaPanel?.isVisible == true}
-                    try check(!d.window.isVisible,"unexpected main window")
+                    try check(!d.window.isVisible && NSApp.activationPolicy() == .accessory && d.item.isVisible,
+                              "login changed main window or Dock visibility")
                     try await Task.sleep(nanoseconds:120_000_000)
                     if let panel=d.auth.qaPanel {
                         try checkSecureField()
@@ -266,14 +358,16 @@ enum NativeChecks {
                     try await settle(230)
                     try screenshot(d.window,"vpn-connected")
                     d.window.close()
+                    try await wait("VPN still active in background"){NSApp.activationPolicy() == .accessory}
+                    _=try await reply(c,"snapshot")
+                    try check(c.phase == .connected && c.vpn.number("since")==previousSession,"close interrupted VPN")
                 }
                 c.send("disconnect")
                 try await wait("disconnected") { c.phase == .off }
                 try check(c.issue.isEmpty,"unexpected app error")
                 if !input.bool("measure"){d.show();try await pages(d);d.window.close()}
-                print("Native modal, cancellation, challenge rotation and shared status passed")
                 if !input.bool("locked") { print("Foreground key-window focus passed") }
-                c.stop { exit(0) }
+                try await quitWithListener(d,fromApplicationMenu:input.bool("measure"))
             } catch {
                 print("Native QA failed",error,"state",d.core.phase.rawValue,"message",d.core.issue,"vpn",d.core.lastError)
                 d.core.stop { exit(1) }

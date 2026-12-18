@@ -139,6 +139,10 @@ def main():
     out.mkdir(exist_ok=True)
     os.environ.update(GOWORK='off', GOVCS='*:off', GOOS='darwin', GOARCH='arm64', CGO_ENABLED='1',
                       GOTOOLCHAIN='local', GOPROXY='off', MACOSX_DEPLOYMENT_TARGET=BRAND['minimumOS'])
+    # A build after 'go test' can otherwise reuse cgo objects targeting the
+    # host OS. Include the deployment target in the Go build cache key.
+    target='-mmacosx-version-min='+BRAND['minimumOS']
+    os.environ.update(CGO_CFLAGS='-O2 -g '+target, CGO_LDFLAGS='-O2 -g '+target)
     with tempfile.TemporaryDirectory(dir=out) as temp:
         stage=Path(temp)
         app=build(stage)

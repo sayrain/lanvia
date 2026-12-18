@@ -22,6 +22,7 @@ import (
 )
 
 const MaxBytes = 6 << 20
+const maxIssues = 36
 
 var (
 	Invalid = errors.New("invalid_feed")
@@ -69,7 +70,7 @@ type Parsed struct {
 
 func (p *Parsed) warn(label string) {
 	p.Skipped++
-	if len(p.Issues) < 36 && !slices.Contains(p.Issues, label) {
+	if len(p.Issues) < maxIssues && !slices.Contains(p.Issues, label) {
 		p.Issues = append(p.Issues, label)
 	}
 }
@@ -135,6 +136,7 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 	if n.Kind != yaml.MappingNode {
 		return node, false
 	}
+	kind := strings.ToLower(value(n, "type"))
 	for i := 0; i < len(n.Content); i += 2 {
 		k, v := n.Content[i].Value, n.Content[i+1]
 		if k == "ws-opts" && value(n, "network") == "ws" {
@@ -146,7 +148,8 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 		switch k {
 		case "name", "server", "port", "type", "username", "password", "cipher", "uuid", "sni", "servername", "country", "region":
 		case "skip-cert-verify":
-			if v.Value != "false" {
+			// Trojan always uses verified TLS. Discard the opt-out at import.
+			if v.Value != "false" && !(kind == "trojan" && v.Value == "true") {
 				return node, false
 			}
 		case "tls", "udp":
@@ -180,7 +183,7 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 	if remote && !PublicName(host) {
 		return node, false
 	}
-	node = Node{ID: key(feed, name), Feed: feed, Name: name, Kind: strings.ToLower(value(n, "type")), Server: host, Port: uint16(port), User: value(n, "username"), Password: value(n, "password"), Cipher: value(n, "cipher"), SNI: value(n, "sni"), TLS: value(n, "tls") == "true", UDP: value(n, "udp") == "true", Region: value(n, "region")}
+	node = Node{ID: key(feed, name), Feed: feed, Name: name, Kind: kind, Server: host, Port: uint16(port), User: value(n, "username"), Password: value(n, "password"), Cipher: value(n, "cipher"), SNI: value(n, "sni"), TLS: value(n, "tls") == "true", UDP: value(n, "udp") == "true", Region: value(n, "region")}
 	if node.Region == "" {
 		node.Region = value(n, "country")
 	}
@@ -311,11 +314,15 @@ func Parse(feed, source string, remote bool) (Parsed, error) {
 	if len(list(doc, "proxies")) > 10000 || len(list(doc, "proxy-groups")) > 512 || len(list(doc, "rules")) > 100000 {
 		return result, Invalid
 	}
+	ignoredCertSkips := 0
 	for i, item := range list(doc, "proxies") {
 		n, ok := parseNode(feed, item, remote)
 		if !ok || aliases[n.Name] != "" {
 			result.warn(fmt.Sprintf("节点 %d 不支持、名称重复或不安全", i+1))
 			continue
+		}
+		if n.Kind == "trojan" && value(item, "skip-cert-verify") == "true" {
+			ignoredCertSkips++
 		}
 		if n.UDP && !n.supportsDatagram() {
 			n.UDP = false
@@ -323,6 +330,12 @@ func Parse(feed, source string, remote bool) (Parsed, error) {
 		}
 		aliases[n.Name] = n.ID
 		result.Nodes = append(result.Nodes, n)
+	}
+	if ignoredCertSkips > 0 {
+		// Count each ignored setting, but reserve just one leading issue even on noisy feeds.
+		result.Skipped += ignoredCertSkips
+		warning := fmt.Sprintf("已保留证书验证，忽略了 %d 个 Trojan 节点的跳过验证设置。证书无效时将拒绝连接。", ignoredCertSkips)
+		result.Issues = slices.Insert(result.Issues[:min(len(result.Issues), maxIssues-1)], 0, warning)
 	}
 	groups := list(doc, "proxy-groups")
 	accepted := make([]*yaml.Node, 0, len(groups))

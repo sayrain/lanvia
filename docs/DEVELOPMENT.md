@@ -4,6 +4,7 @@
 
 - 本次为 Apple Silicon、macOS 27.3、Command Line Tools、Swift 6.4.4（Swift 5 语言模式）、macOS SDK 27.3、Python 3.11 或更高版本。默认构建目标为 `arm64-apple-macosx15.0`。需要 `xcrun`、`codesign`、`iconutil`、`SetFile` 与 `hdiutil`。界面源代码在 `mac`，无需 Xcode 项目文件或 npm 安装。
 - Go 1.27.5。取自 [Go 官方版本列表](https://go.dev/dl/) 中的 `go1.27.5.darwin-arm64.tar.gz`，本次归档 SHA-256 为 `fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0`。使用独立目录，不覆盖系统安装。工具链、Apple SDK、Python 及可选测试软件不在模块包中。
+- `tools/build.py` 为 macOS 开启 cgo。`internal/engine/feedproxy_darwin.go` 通过 CoreFoundation 和 CFNetwork 查询系统代理。其他平台或关闭 cgo 时无法使用这条[订阅下载路径](SECURITY.md#订阅下载与本机代理)。
 - 只运行浏览器验收时需要 Node.js 和本机 Chrome，本次 Node.js 26.13。可用环境变量 `CHROME` 指定浏览器可执行文件。测试使用临时用户目录及匿名调试管道，禁用外部解析。
 
 ## 从同版交付文件构建
@@ -15,8 +16,8 @@ set -eu
 package="$PWD"
 work="$(mktemp -d)"
 cd "$work"
-unzip -q "$package/lanvia-0.9.2-source.zip"
-unzip -q "$package/lanvia-0.9.2-modules.zip"
+unzip -q "$package/lanvia-0.9.3-source.zip"
+unzip -q "$package/lanvia-0.9.3-modules.zip"
 export GOMODCACHE="$work/module-cache" GOCACHE="$work/go-build"
 export GOWORK=off GOVCS='*:off' GOTOOLCHAIN=local
 export GOENV=off GOPROXY=off
@@ -41,6 +42,7 @@ make GOPROXY=off release-check
 ```
 
 - `test` 含更新校验、品牌和字色检查、Go vet、竞态测试、非特权代理恢复、文件和匿名 XPC 测试。需要本机回环及匿名 XPC 权限，不申请网络接管。外部网络受限时也需允许本机回环。`components-test` 和 `uninstall-test` 使用临时应用副本。
+- 单独复测订阅可运行 `go test -mod=readonly -run 'TestSubscription|TestTrojan|TestFetchBoundaries' ./internal/catalog`。用模拟 DNS、本机 CONNECT 代理和临时 TLS 服务检查地址限制、请求内容、证书校验与重新导入。无需真实订阅或改动系统代理。
 - `make GOPROXY=off update-checks` 使用临时公钥测试版本、签名、重定向和文件保护。`make GOPROXY=off update-test` 依赖已构建的应用，运行独立的 GUI 更新演练。请与原生测试错开。`make update-verifier` 编译与产品共用下载及验证代码的工具。
 - 一般测试不要求数据库。要重放完整 SQL 验收，在执行 `make test` 前把 `LANVIA_TEST_PG_BIN` 指向本地 PostgreSQL 18 测试工具的绝对目录。使用独立临时实例、虚构凭据和 Unix 套接字，禁用数据库 TCP 监听。若未提供，该项明确显示跳过。测试不连接现有实例。本次从 [PostgreSQL 18.7 源码](https://www.postgresql.org/ftp/source/v18.7/) 构建，本地源码归档 SHA-256 为 `441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd`。
 - `native-test` 用临时标识和 `LANVIA_QA` 编译原生入口，复制刚构建的实际内核。模拟钥匙串、接管失败及睡眠通知，不安装或启动特权服务。需登录的图形会话。前台焦点检查要求屏幕未锁定。`make GOPROXY=off measure-test` 另测约两分钟的进程资源及持续传包。两者不要同时运行。`python3 tools/captures.py` 从 `.build/qa` 提取白名单内的模拟截图到本地文档，需先完整运行两种测试并在能容纳 150% 的屏幕上核对截图。

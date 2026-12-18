@@ -174,7 +174,8 @@ final class Authentication: NSObject, NSWindowDelegate {
         guard let panel,let form else {return}
         panel.makeKeyAndOrderFront(nil)
         if form.initial.isEnabled {panel.makeFirstResponder(form.initial)}
-        if !NSApp.isActive {NSApp.activate()}
+        // An explicit sign-in can start from the status item with no Dock presence.
+        if !NSApp.isActive {NSApp.activate(ignoringOtherApps:true)}
     }
     func didActivate() {
         guard let panel,panel.isVisible,let form,form.isToken,form.secret.isEnabled else {return}

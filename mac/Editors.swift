@@ -93,10 +93,10 @@ struct ProfileEditor: View {
                 GridRow { Text("企业 DNS"); TextField("默认使用网关下发的地址",text:$dns) }
                 GridRow {
                     Text("身份验证")
-                    Picker("",selection:$automatic) {
+                    ChoiceMenu("身份验证",selection:$automatic,value:automatic ? "自动生成 TOTP":"按网关要求手动输入口令") {
                         Text("按网关要求手动输入口令").tag(false)
                         Text("自动生成 TOTP").tag(true)
-                    }.labelsHidden()
+                    }
                 }
                 GridRow {
                     Text("证书")
@@ -237,7 +237,7 @@ struct CompanyEditor: View {
                             if r["error"] == nil { close() }
                         }
                     }
-                }.keyboardShortcut(.defaultAction)
+                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
             }
         }.formLayout()
         .onAppear { core.issue = "";domains = core.policy.strings("domains").joined(separator:"\n"); networks = core.policy.strings("networks").joined(separator:"\n") }
@@ -245,13 +245,15 @@ struct CompanyEditor: View {
 }
 
 struct ImportEditor: View {
+    @EnvironmentObject var navigation:Navigation
     @ObservedObject var core: Core
     let original: Fields
     let close: () -> Void
     @ViewState private var name = ""
-    @ViewState private var link = ""
+    @StateObject private var link = SubscriptionAddressField()
     @ViewState private var preview: Fields = [:]
     @ViewState private var pending = false
+    @ViewState private var active = true
     @ViewState private var interval = 0
     @ViewState private var acceptRemoval=false
     var body: some View {
@@ -259,8 +261,22 @@ struct ImportEditor: View {
             EditorHeader(icon:"square.and.arrow.down",title:original.isEmpty ? "导入订阅" : "更新订阅来源",
                          subtitle:"仅按你的选择读取配置。预览不会改动原文件或当前规则。")
             if preview.isEmpty {
-                TextField("订阅名称",text:$name)
-                SecureField("HTTPS 订阅地址",text:$link)
+                TextField("订阅名称",text:$name).disabled(pending)
+                VStack(alignment:.leading,spacing:6) {
+                    Text("HTTPS 订阅地址")
+                    HStack {
+                        SubscriptionAddressInput(field:link,pending:pending)
+                        if link.hasAddress {
+                            Button("更换地址") {
+                                core.issue=""
+                                link.clear()
+                                link.window?.makeFirstResponder(link)
+                            }.disabled(pending)
+                        }
+                    }
+                    Text("路径和参数已隐藏，可直接粘贴新链接。仅遇到虚拟地址（Fake-IP）时使用现有系统代理。")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
+                }
                 HStack {
                     Button("选择 Clash 文件…") {
                         do {
@@ -271,54 +287,84 @@ struct ImportEditor: View {
                         } catch { core.issue = Message.text("read") }
                     }
                     Spacer()
-                    Button("获取预览") { if name.clean.isEmpty {name="新订阅"}; load("previewURL",["link":link.clean]);link = "" }
-                        .disabled(link.clean.isEmpty)
+                    Button("获取预览") {
+                        if name.clean.isEmpty {name="新订阅"}
+                        load("previewURL",["link":link.address.clean])
+                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!link.hasAddress)
                 }.disabled(pending)
                 if pending { ProgressView("正在读取…").controlSize(.small) }
             } else {
                 let feed = preview.object("feed")
-                TextField("订阅名称",text:$name)
-                Text(feed.string("source")).font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                TextField("订阅名称",text:$name).disabled(pending)
+                VStack(alignment:.leading,spacing:4) {
+                    Text(feed.string("source"))
+                    if feed.bool("viaSystem") {
+                        Text("已通过现有系统代理获取。后续遇到 Fake-IP 时沿用此方式。")
+                    }
+                }.font(TypeScale.note.font).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
                 Text("\(feed.number("nodes")) 个节点   ·   \(preview.number("groups")) 个策略组   ·   \(preview.number("rules")) 条规则")
                 if preview.number("affected")>0 {
                     Hint("有 \(preview.number("affected")) 个已选出口或规则目标将失效。相关连接会被阻断，需重新选择出口。",true)
-                    Toggle("确认替换，稍后重新选择出口",isOn:$acceptRemoval)
+                    Toggle("确认替换，稍后重新选择出口",isOn:$acceptRemoval).disabled(pending)
                 }
+                let issues=feed.strings("issues")
+                let certificate=issues.first?.hasPrefix("已保留证书验证")==true ? issues.first:nil
+                if let certificate {Hint(certificate,true)}
                 if preview.number("skipped") > 0 {
-                    Text("不应用以下 \(preview.number("skipped")) 项设置").foregroundStyle(Ink.amber)
-                    ScrollView {
-                        Text(feed.strings("issues").joined(separator:"\n")).font(TypeScale.note.font).frame(maxWidth:.infinity,alignment:.leading)
-                    }.frame(height:min(120,CGFloat(max(1,feed.strings("issues").count))*36))
+                    let other=issues.dropFirst(certificate==nil ? 0:1)
+                    Text("已忽略 \(preview.number("skipped")) 项设置").foregroundStyle(Ink.amber)
+                    if !other.isEmpty {
+                        ScrollView {
+                            Text(other.joined(separator:"\n")).font(TypeScale.note.font).frame(maxWidth:.infinity,alignment:.leading)
+                        }.frame(height:min(120,CGFloat(other.count)*36))
+                    }
                 }
                 if feed.bool("remote") {
-                    Picker("自动更新",selection:$interval) {
-                        Text("关闭").tag(0)
-                        ForEach(Array(Set([1,6,12,24,72,168]+(interval>0 ? [interval]:[]))).sorted(),id:\.self) { n in Text("每 \(n) 小时").tag(n) }
+                    HStack {
+                        Text("自动更新")
+                        ChoiceMenu("自动更新",selection:$interval,value:interval==0 ? "关闭":"每 \(interval) 小时") {
+                            Text("关闭").tag(0)
+                            ForEach(Array(Set([1,6,12,24,72,168]+(interval>0 ? [interval]:[]))).sorted(),id:\.self) { n in Text("每 \(n) 小时").tag(n) }
+                        }.disabled(pending)
                     }
                 }
             }
             if !core.issue.isEmpty { Hint(core.issue,true) }
             HStack {
                 Spacer()
-                Button("取消") { core.send("discard");close() }.keyboardShortcut(.cancelAction)
+                Button("取消") { active=false;link.clear();core.send("discard");close() }.keyboardShortcut(.cancelAction)
                 if !preview.isEmpty {
                     Button("应用兼容项") {
-                        core.persist {
+                        core.issue=""
+                        pending=true
+                        core.persist(onFailure:{_ in pending=false}) {
+                            guard active else {return}
                             core.send("applyPreview",["id":preview.string("token"),"name":name.clean,"interval":interval,"on":acceptRemoval]) { result in
+                                pending=false
                                 if result["error"] == nil { close() }
                             }
                         }
-                    }.keyboardShortcut(.defaultAction).disabled(name.clean.isEmpty || pending || (preview.number("affected")>0 && !acceptRemoval))
+                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(name.clean.isEmpty || pending || (preview.number("affected")>0 && !acceptRemoval))
                 }
             }
         }
         .formLayout()
-        .onAppear { core.issue = "";name = original.string("name");interval = original.number("interval") }
+        .onAppear { navigation.subscriptionInput=link;active=true;core.issue = "";name = original.string("name");interval = original.number("interval") }
+        .onDisappear { active=false;link.clear() }
+        .onChange(of:core.ready) { _,ready in if !ready {pending=false} }
     }
     private func load(_ op:String, _ values:Fields) {
+        guard !pending,core.ready else {return}
         pending = true
+        core.issue = ""
         var fields = values
         fields["name"] = name.clean;fields["id"] = original.string("id")
-        core.send(op,fields) { value in pending = false;preview = value.object("data") }
+        core.send(op,fields) { value in
+            guard active else {return}
+            pending=false
+            guard value["error"]==nil else {return}
+            preview=value.object("data")
+            if !preview.isEmpty {link.clear()}
+        }
     }
 }

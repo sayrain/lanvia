@@ -38,7 +38,7 @@ struct MatchEditor:View {
             }.disabled(busy)
             HStack {
                 TextField("应用进程名（可选）",text:$process).disabled(busy)
-                Button("离线预判"){evaluate(false)}.disabled(!valid || busy).keyboardShortcut(.defaultAction)
+                Button("离线预判"){evaluate(false)}.buttonStyle(.borderedProminent).disabled(!valid || busy).keyboardShortcut(.defaultAction)
             }
             if !answer.isEmpty {
                 Hairline()

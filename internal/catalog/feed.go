@@ -16,7 +16,13 @@ import (
 	"lanvia/internal/policy"
 )
 
-var FetchFailed = errors.New("fetch_failed")
+var (
+	FetchFailed  = errors.New("fetch_failed")
+	FeedFakeIP   = errors.New("feed_fake_ip")
+	FeedRedirect = errors.New("feed_redirect")
+	FeedLimited  = errors.New("feed_limited")
+	FeedDenied   = errors.New("feed_denied")
+)
 
 type Usage struct {
 	Upload   *int64   `json:"upload,omitempty"`
@@ -43,12 +49,15 @@ type Feed struct {
 	Usage    Usage    `json:"usage"`
 	History  []Update `json:"history,omitempty"`
 	Remote   bool     `json:"remote"`
-	Nodes    int      `json:"nodes"`
-	Skipped  int      `json:"skipped,omitempty"`
-	Issues   []string `json:"issues,omitempty"`
-	Parsed   Parsed   `json:"-"`
-	URL      string   `json:"-"`
-	Text     string   `json:"-"`
+	// Set only after a successful preview through a system loopback proxy.
+	// This approval never comes from the provider or portable backups.
+	ViaSystem bool     `json:"viaSystem,omitempty"`
+	Nodes     int      `json:"nodes"`
+	Skipped   int      `json:"skipped,omitempty"`
+	Issues    []string `json:"issues,omitempty"`
+	Parsed    Parsed   `json:"-"`
+	URL       string   `json:"-"`
+	Text      string   `json:"-"`
 }
 
 func (f *Feed) Record(result string, now time.Time) {
@@ -269,14 +278,96 @@ func (n Network) Direct(ctx context.Context, network, addr string) (net.Conn, er
 	}
 	return (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, network, addr)
 }
-func (n Network) Fetch(ctx context.Context, raw string) (string, Usage, error) {
+
+// Only a user-entered HTTPS subscription may opt into the existing macOS
+// proxy for synthetic DNS responses. Never pass an untrusted response, path,
+// header or node through this exception. Public answers are still pinned.
+func (n Network) feedTransport(ctx context.Context, u *url.URL, proxy func(string) uint16) (*http.Transport, error) {
+	host, err := policy.Name(u.Hostname())
+	if err != nil || !PublicName(host) || n.Restricted != nil && n.Restricted(host) {
+		return nil, Unsafe
+	}
+	addresses, err := n.Resolve(ctx, host)
+	if err != nil || len(addresses) == 0 {
+		return nil, FetchFailed
+	}
+	fake := 0
+	for _, ip := range addresses {
+		ip = ip.Unmap()
+		// Synthetic answers are markers only. The router intentionally
+		// rejects stale virtual IPs, and we must never dial them.
+		if policy.Virtual4.Contains(ip) {
+			fake++
+			continue
+		}
+		if !PublicIP(ip) || n.Restricted != nil && n.Restricted(ip.String()) {
+			return nil, Unsafe
+		}
+	}
+	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32768,
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	if fake == 0 {
+		tr.DialContext = func(ctx context.Context, network, endpoint string) (net.Conn, error) {
+			h, p, splitErr := net.SplitHostPort(endpoint)
+			normalized, normalizeErr := policy.Name(h)
+			if splitErr != nil || normalizeErr != nil || normalized != host || p != port {
+				return nil, Unsafe
+			}
+			return n.dialNumeric(ctx, network, addresses, port)
+		}
+		return tr, nil
+	}
+	if fake != len(addresses) || port != "443" || !strings.EqualFold(host, u.Hostname()) || !proxyDomain(host) {
+		return nil, Unsafe
+	}
+	if proxy == nil {
+		return nil, FeedFakeIP
+	}
+	localPort := proxy(host)
+	endpoint := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(localPort)))
+	if localPort < 1024 || n.Self != nil && n.Self(endpoint) {
+		return nil, FeedFakeIP
+	}
+	// CONNECT carries only the hostname and port. TLS to the original host
+	// completes before the request path is sent. No proxy credentials or PAC.
+	tr.Proxy = http.ProxyURL(&url.URL{Scheme: "http", Host: endpoint})
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != endpoint || n.Self != nil && n.Self(addr) {
+			return nil, Unsafe
+		}
+		return n.Direct(ctx, network, endpoint)
+	}
+	return tr, nil
+}
+
+func proxyDomain(host string) bool {
+	_, tld, ok := strings.Cut(host, ".")
+	if !ok {
+		return false
+	}
+	tld = tld[strings.LastIndexByte(tld, '.')+1:]
+	switch tld {
+	case "home", "internal", "corp", "lan", "localdomain", "localhost", "local", "arpa", "onion", "invalid", "test":
+		return false
+	}
+	return len(tld) >= 2 && strings.Trim(tld, "abcdefghijklmnopqrstuvwxyz") == ""
+}
+
+func (n Network) Fetch(ctx context.Context, raw string, proxy func(string) uint16) (string, Usage, bool, error) {
 	u, err := sourceURL(raw)
 	if err != nil {
-		return "", Usage{}, err
+		return "", Usage{}, false, err
 	}
-	tr := &http.Transport{DialContext: n.External, DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32768,
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
-	return fetch(ctx, u, tr)
+	tr, err := n.feedTransport(ctx, u, proxy)
+	if err != nil {
+		return "", Usage{}, false, err
+	}
+	text, usage, err := fetch(ctx, u, tr)
+	return text, usage, err == nil && tr.Proxy != nil, err
 }
 func fetch(ctx context.Context, u *url.URL, tr http.RoundTripper) (string, Usage, error) {
 	client := http.Client{Timeout: 20 * time.Second, Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -290,7 +381,14 @@ func fetch(ctx context.Context, u *url.URL, tr http.RoundTripper) (string, Usage
 		return "", Usage{}, FetchFailed
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	switch {
+	case resp.StatusCode >= 300 && resp.StatusCode < 400:
+		return "", Usage{}, FeedRedirect
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return "", Usage{}, FeedLimited
+	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+		return "", Usage{}, FeedDenied
+	case resp.StatusCode != http.StatusOK:
 		return "", Usage{}, FetchFailed
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBytes+1))

@@ -1,6 +1,6 @@
 # Lanvia（岚渡）来源与复用记录
 
-基准日为 2026-12-18。版本 0.9.2。应用代码以 [GPL-3.0-only](LICENSE) 提供。第三方权利声明、上游协议名称和可识别的原始模块路径按实际用途保留。没有将他人实现署为自有代码。
+基准日为 2026-12-18。版本 0.9.3（构建 12）。应用代码以 [GPL-3.0-only](LICENSE) 提供。第三方权利声明、上游协议名称和可识别的原始模块路径按实际用途保留。没有将他人实现署为自有代码。
 
 ## 只读参考
 
@@ -32,7 +32,7 @@
 |数据与网络基础|go.yaml.in/yaml/v3、x/crypto、x/net、x/sys、x/text|数据解析、KDF、标准网络扩展、系统和文本处理|
 |间接依赖|andybalholm/brotli、boombuler/barcode、gofrs/uuid/v5、klauspost/compress|实际链接依赖树，以 SBOM 为准|
 
-主程序与辅助程序使用 Apple SDK、标准 Swift 和 C 工具链。未随包重分发 Apple SDK 或字体。额外的 PostgreSQL、Chrome、Node.js 与漏洞检查器只用于本地测试，未链接进应用。Go 工具链使用官方 arm64 归档，版本与校验见[开发说明](docs/DEVELOPMENT.md)。
+主程序与辅助程序使用 Apple SDK、标准 Swift 和 C 工具链。内核通过 macOS 的 CoreFoundation 与 CFNetwork 查询订阅域名适用的系统代理，不捆绑第三方代理客户端。未随包重分发 Apple SDK 或系统字体。额外的 PostgreSQL、Chrome、Node.js 与漏洞检查器只用于本地测试，未链接进应用。Go 工具链使用官方 arm64 归档，版本与校验见[开发说明](docs/DEVELOPMENT.md)。
 
 ## 字体、图标和规则数据
 

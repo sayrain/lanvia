@@ -53,6 +53,13 @@ func (e *Engine) beginFetch(c command) error {
 	e.running[name] = true
 	e.fetching++
 	transport := e.router.Plan().Network
+	// A provider cannot grant access to a local proxy. Only the user's
+	// explicit URL or that exact approved subscription may use this path.
+	var proxy func(string) uint16
+	if e.session == nil && e.proxy == nil && ((!update && c.Link != "") || (update && f.ViaSystem)) {
+		proxy = systemFeedProxy
+		transport.Self = e.router.IsListener
+	}
 	// Only a response tag survives into the async completion, never the incoming frame.
 	tag := command{Op: c.Op, Ticket: c.Ticket, batch: c.batch}
 	generation := e.generation
@@ -60,7 +67,10 @@ func (e *Engine) beginFetch(c command) error {
 	go func() {
 		ctx, cancel := context.WithTimeout(e.ctx, 25*time.Second)
 		defer cancel()
-		text, usage, err := transport.Fetch(ctx, f.URL)
+		text, usage, proxied, err := transport.Fetch(ctx, f.URL, proxy)
+		if !update {
+			f.ViaSystem = proxied
+		}
 		old := f.Parsed
 		if err == nil {
 			f.Text = text

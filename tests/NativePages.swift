@@ -366,6 +366,67 @@ extension NativeChecks {
         try check(before==d.window.frame && content==d.window.contentView?.bounds.size,
                   "appearance resized or moved window \(before) -> \(d.window.frame)")
     }
+    // Exercise the actual import sheet after capture. Never submit a link or
+    // use the general pasteboard. Keep the field alive to verify dismissal.
+    private static func inspectSubscriptionInput(_ form:NSWindow) throws -> SubscriptionAddressField {
+        func find(_ view:NSView) -> SubscriptionAddressField? {
+            if let field=view as? SubscriptionAddressField {return field}
+            for child in view.subviews {
+                if let field=find(child) {return field}
+            }
+            return nil
+        }
+        guard let root=form.contentView,let field=find(root),form.makeFirstResponder(field),
+              let editor=field.currentEditor() as? NSTextView else {
+            throw Failure.check("missing subscription address editor")
+        }
+        try check(!field.isKind(of:NSSecureTextField.self) && field.contentType==nil &&
+                  field.accessibilityLabel()=="HTTPS 订阅地址" && field.placeholderString?.contains("https://")==true &&
+                  field.address.isEmpty && !field.hasAddress,"subscription input identity")
+        try check(!editor.allowsUndo && !editor.isAutomaticTextCompletionEnabled &&
+                  !editor.isAutomaticSpellingCorrectionEnabled && !editor.isAutomaticLinkDetectionEnabled &&
+                  !editor.isAutomaticDataDetectionEnabled && editor.inlinePredictionType == .no &&
+                  editor.writingToolsBehavior == .none,"subscription input text services")
+        let board=NSPasteboard.withUniqueName()
+        defer {board.releaseGlobally()}
+        let first="https://sub.example.test/PRIVATE_PATH?token=PRIVATE_TOKEN"
+        let second="https://other.example.test:8443/PRIVATE_PATH?code=PRIVATE_CODE"
+        func verify(_ raw:String,_ shown:String) throws {
+            try check(field.address==raw && field.hasAddress == !raw.isEmpty &&
+                      field.stringValue==shown && editor.string==shown,"subscription input masking")
+            for value in [field.accessibilityValue(),editor.accessibilityValue()] {
+                try check(value?.contains("PRIVATE_") != true,"subscription input accessibility disclosure")
+            }
+        }
+        try check(board.setString(first,forType:.string) && editor.readSelection(from:board,type:.string),
+                  "isolated subscription paste")
+        try verify(first,"https://sub.example.test/••••")
+        editor.insertText(second,replacementRange:editor.selectedRange())
+        try verify(second,"https://other.example.test:8443/••••")
+        let ipv6="https://[2001:db8::1]:8443/PRIVATE_PATH?code=PRIVATE_CODE"
+        editor.insertText(ipv6,replacementRange:editor.selectedRange())
+        try verify(ipv6,"https://[2001:db8::1]:8443/••••")
+        for malformed in ["https://PRIVATE_USER@sub.example.test/",
+                          "https://sub.example.test%2FPRIVATE_PATH","PRIVATE_TOKEN"] {
+            editor.insertText(malformed,replacementRange:editor.selectedRange())
+            try check(!field.stringValue.contains("PRIVATE_") && !editor.string.contains("PRIVATE_") &&
+                      field.accessibilityValue()?.contains("PRIVATE_") != true &&
+                      editor.accessibilityValue()?.contains("PRIVATE_") != true,"malformed subscription disclosure")
+        }
+        field.clear()
+        try verify("","")
+        for character in first {
+            editor.insertText(String(character),replacementRange:editor.selectedRange())
+        }
+        try verify(first,"https://sub.example.test/••••")
+        field.isEnabled=false
+        editor.insertText(second,replacementRange:editor.selectedRange())
+        field.isEnabled=true
+        try check(field.address==first,"disabled subscription input changed")
+        try check(form.makeFirstResponder(nil) && field.address==first &&
+                  field.stringValue=="https://sub.example.test/••••","subscription input lost on blur")
+        return field
+    }
     static func pages(_ d:Delegate) async throws {
         let nav=d.navigation
         let c=d.core
@@ -413,9 +474,21 @@ extension NativeChecks {
                 if edit == .match {try check(form.frame.height>310,"preset match evaluated")}
                 try check(form.frame.height>142 && form.frame.width==FormMetrics.width && form.frame.width<=d.window.frame.width,"sheet bounds "+edit.rawValue)
                 try screenshot(form,(dark ? "form-dark-":"form-")+edit.rawValue)
+                let address=edit == .feed ? try inspectSubscriptionInput(form):nil
+                if let address {try check(nav.subscriptionInput===address,"subscription field ownership")}
                 nav.dismiss()
+                if let address {
+                    try check(address.address.isEmpty && !address.hasAddress && address.stringValue.isEmpty,
+                              "subscription address retained on dismiss")
+                }
                 try await wait("dismiss "+edit.rawValue){d.window.attachedSheet==nil}
                 try await settle(80)
+                if let address {
+                    // SwiftUI releases the hosted view after the AppKit sheet animation.
+                    try await wait("clear subscription address after dismissal") {
+                        address.address.isEmpty && address.stringValue.isEmpty && !address.hasAddress
+                    }
+                }
             }
         }
         d.window.setFrame(original,display:true)

@@ -129,8 +129,8 @@ struct SettingsPage:View {
         Setting("登录时启动","启动时不自动接管网络或登录 VPN。"+(core.loginStatus=="missing" ? "请从应用程序目录启动后检查。":"登录项"+Format.service(core.loginStatus)+"。")) {
             Toggle("登录时启动",isOn:Binding(get:{["enabled","approval"].contains(core.loginStatus)},set:{core.setLogin($0)})).labelsHidden().selectStyle()
         }
-        Setting("隐藏 Dock 图标","关闭窗口后保留菜单栏入口。"){toggle("hideDock").disabled(prefs.bool("hideMenu"))}
-        Setting("显示菜单栏图标","可与 Dock 同时显示，至少保留一个入口。"){toggle("hideMenu",inverted:true).disabled(prefs.bool("hideDock"))}
+        Setting("隐藏 Dock 图标","开启后，打开主窗口时也隐藏程序坞图标。"){toggle("hideDock").disabled(prefs.bool("hideMenu"))}
+        Setting("显示菜单栏图标","关闭主窗口后，菜单栏图标始终显示，代理继续运行。"){toggle("hideMenu",inverted:true).disabled(prefs.bool("hideDock"))}
         Setting("显示实时网速","在菜单栏显示每秒下载和上传，隐藏窗口后仍每秒采样。"){toggle("showRate").disabled(prefs.bool("hideMenu"))}
         Setting("显示 VPN 状态文字","在菜单栏图标旁显示连接状态。"){toggle("showVPN").disabled(prefs.bool("hideMenu"))}
         Setting("全局快捷键","⌃⌥⌘L 打开主窗口。"+(core.hotkeyActive ? "当前可用。":prefs.bool("hotkey") ? "注册失败，请检查冲突。":"默认关闭。")){toggle("hotkey")}
@@ -167,7 +167,7 @@ struct SettingsPage:View {
         }
         Setting("公司网络范围","VPN 连接后优先，其余时间遵循规则。历史授权 \(core.state.number("learnedCount")) 条。"){
             HStack {
-                Button("清除历史授权…"){prompt = .learned}.disabled(locked || core.state.number("learnedCount")==0)
+                Button("清除历史授权…",role:.destructive){prompt = .learned}.disabled(locked || core.state.number("learnedCount")==0)
                 Button("编辑范围…"){nav.edit(.company)}
             }
         }
@@ -190,7 +190,7 @@ struct SettingsPage:View {
             numberOptions("logs",[0,100,500,1000,2000,5000]," 条")
         }
         Setting("清理流量与日志","同时清除本机累计统计。此操作不可撤销。"){
-            Button("清除记录…"){prompt = .clear}
+            Button("清除记录…",role:.destructive){prompt = .clear}
         }
     }
     @ViewBuilder var backups:some View {

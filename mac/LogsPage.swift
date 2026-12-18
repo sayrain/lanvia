@@ -59,13 +59,13 @@ struct LogsPage:View {
     var body:some View {
         let messages=rows
         VStack(alignment:.leading,spacing:13) {
-            HStack {
+            HStack(spacing:9) {
                 Options("日志来源",$kind,[("","全部来源"),("core","内核"),("vpn","企业 VPN"),("system","系统"),("subscription","订阅")],120)
                 Options("日志级别",$level,[("","全部级别"),("info","信息"),("warning","警告"),("error","错误")],115)
                 FinderField("搜索事件或错误码",$search)
                 Spacer()
                 Button(paused ? "继续":"暂停"){if !paused {frozen=latest};paused.toggle();offset=0}
-                Button("清理…"){remove=true}
+                Button("清理…",role:.destructive){remove=true}
             }
             HeaderLine {
                 Text("时间").cell(88)

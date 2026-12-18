@@ -15,7 +15,15 @@ func TestPortableBackup(t *testing.T) {
 	if err := f.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	f.ViaSystem = true
 	src.Feeds = []catalog.Feed{f}
+	localBytes, err := src.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Decode(localBytes); err != nil || !reopened.Feeds[0].ViaSystem {
+		t.Fatal("lost local approval")
+	}
 	id := ID()
 	src.Profiles = []vpn.Profile{{ID: id, Gateway: "vpn.example:4439", Username: "private-user", Name: "Gateway", Type: "easyconnect", Automatic: true}}
 	src.Current = id
@@ -62,7 +70,7 @@ func TestPortableBackup(t *testing.T) {
 	if dst.Profiles[0].ID == id || dst.Current != dst.Profiles[0].ID || dst.Profiles[0].Automatic || dst.Policy.Scene != policy.Personal || dst.Preferences.Alerts || len(dst.Policy.Learned) != 1 {
 		t.Fatal("restored foreign privileges")
 	}
-	if dst.Feeds[0].URL != f.URL || dst.Feeds[0].Parsed.Nodes[0].Password != "demo-secret" || dst.Feeds[0].Interval != 0 || dst.Feeds[0].Next != 0 {
+	if dst.Feeds[0].ViaSystem || !src.Feeds[0].ViaSystem || dst.Feeds[0].URL != f.URL || dst.Feeds[0].Parsed.Nodes[0].Password != "demo-secret" || dst.Feeds[0].Interval != 0 || dst.Feeds[0].Next != 0 {
 		t.Fatal("backup lost feed or activated schedule")
 	}
 }

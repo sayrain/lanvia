@@ -31,9 +31,9 @@ struct VPNPage:View {
                 Image(systemName:connected ? "lock.shield.fill":"lock.shield").font(.system(size:25))
                     .foregroundStyle(connected ? Ink.teal:Ink.soft).frame(width:32)
                 if core.profiles.count>1 && !core.isBusy {
-                    Picker("配置",selection:Binding(get:{core.current.id},set:{core.send("current",["id":$0])})) {
+                    ChoiceMenu("配置",selection:Binding(get:{core.current.id},set:{core.send("current",["id":$0])}),value:core.current.label) {
                         ForEach(core.profiles,id:\.id) {p in Text(p.label).tag(p.id) }
-                    }.labelsHidden().frame(maxWidth:200)
+                    }.frame(maxWidth:200)
                 } else {Text(profile.label).font(TypeScale.dialog.font).lineLimit(1).truncationMode(.middle).help(profile.label)}
                 StatusMark(core.phase.label,connected ? Ink.teal:core.phase == .off ? Ink.soft:Ink.amber)
                 if core.vpn.bool("test") && core.isBusy {Pill("测试登录")}

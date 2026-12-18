@@ -130,6 +130,9 @@ func (r *Router) Decide(d policy.Destination) policy.Decision {
 	return p.Table.MatchSession(p.expand(d), link != nil, state.Grants)
 }
 func (r *Router) setAddress(addr string) { r.mu.Lock(); r.listen = addr; r.mu.Unlock() }
+
+// IsListener checks the live listener even if it changed during DNS lookup.
+func (r *Router) IsListener(addr string) bool { return r.self(addr) }
 func (r *Router) self(addr string) bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()

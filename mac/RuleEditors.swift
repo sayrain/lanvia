@@ -4,7 +4,9 @@ struct ExitPicker:View {
     @EnvironmentObject var core:Core
     @Binding var selected:String
     var body:some View {
-        Picker("规则目标",selection:$selected) {
+        let item=core.index.entries[selected]
+        let value=item.map{$0.label+" · "+core.name($0.string("feed"))} ?? core.name(selected)
+        ChoiceMenu("规则目标",selection:$selected,value:value) {
             ForEach(["SELECTED","DIRECT","REJECT","VPN"],id:\.self){key in Text(core.name(key)).tag(key)}
             if !core.groups.isEmpty {
                 Divider()
@@ -18,7 +20,7 @@ struct ExitPicker:View {
                     Text(n.label+" · "+core.name(n.string("feed"))).tag(n.id)
                 }
             }
-        }.labelsHidden()
+        }
     }
 }
 struct RuleEditor:View {

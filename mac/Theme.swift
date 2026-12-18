@@ -26,6 +26,86 @@ struct Hairline:View {
 struct Separator:View {
     var body:some View { Rectangle().fill(Ink.stroke).frame(width:1).accessibilityHidden(true) }
 }
+
+// Keep the hit area and outline identical across toolbar actions, menus and search.
+private struct ControlSurface:ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.isFocused) private var focused
+    @Environment(\.colorSchemeContrast) private var contrast
+    @ViewState private var hovering=false
+    var pressed=false
+    var destructive=false
+    var editing=false
+
+    func body(content:Content)->some View {
+        let shape=RoundedRectangle(cornerRadius:7,style:.continuous)
+        let accent=destructive ? Ink.bad:Ink.blue
+        let focus=enabled && (focused || editing)
+        let hover=enabled && hovering
+        let border=contrast == .increased ? Ink.soft:destructive ? Ink.bad.opacity(0.35):Ink.soft.opacity(0.3)
+        content
+            .frame(minHeight:28)
+            .contentShape(Rectangle())
+            .background(pressed ? accent.opacity(0.10):hover && !editing ? Ink.subtle:Ink.page,in:shape)
+            .overlay {
+                shape.strokeBorder(focus || pressed ? accent:hover ? accent.opacity(0.55):border,
+                                   lineWidth:focus ? 1.5:1)
+                    .allowsHitTesting(false)
+            }
+            .opacity(enabled ? 1:0.48)
+            .onHover{hovering=$0}
+    }
+}
+
+struct ActionButtonStyle:ButtonStyle {
+    func makeBody(configuration:Configuration)->some View {
+        let destructive=configuration.role == .destructive
+        configuration.label
+            .font(TypeScale.action.font).lineLimit(1)
+            .foregroundStyle(destructive ? Ink.bad:Ink.primary)
+            .padding(.horizontal,11)
+            .modifier(ControlSurface(pressed:configuration.isPressed,destructive:destructive))
+    }
+}
+
+struct ChoiceLabel:View {
+    let value:String
+    init(_ value:String){self.value=value}
+    var body:some View {
+        HStack(spacing:5) {
+            Text(verbatim:value).lineLimit(1).truncationMode(.middle)
+            Spacer(minLength:0)
+            Image(systemName:"chevron.up.chevron.down").font(.system(size:10,weight:.medium))
+                .foregroundStyle(Ink.soft).accessibilityHidden(true)
+        }
+    }
+}
+
+// The menu still belongs to macOS. An inline picker supplies native selection,
+// checkmarks and keyboard navigation, while the closed control uses our label.
+struct ChoiceMenu<Selection:Hashable,Content:View>:View {
+    let title:String
+    @Binding var selection:Selection
+    let value:String
+    let content:Content
+    init(_ title:String,selection:Binding<Selection>,value:String,@ViewBuilder content:()->Content) {
+        self.title=title;self._selection=selection;self.value=value;self.content=content()
+    }
+    var body:some View {
+        Menu {
+            Picker(title,selection:$selection){content}.pickerStyle(.inline).labelsHidden()
+        } label:{ChoiceLabel(value)}
+        .choiceStyle()
+        .accessibilityLabel(title).accessibilityValue(value)
+    }
+}
+
+extension View {
+    func choiceStyle()->some View {
+        menuStyle(.button).menuIndicator(.hidden).buttonStyle(ActionButtonStyle())
+    }
+}
+
 struct GroupTitle:View {
     var title:String
     var detail:String
@@ -142,9 +222,8 @@ struct FinderField:View {
                 Button {search=""} label: { Image(systemName:"xmark.circle.fill").foregroundStyle(Ink.soft) }
                     .buttonStyle(.plain).accessibilityLabel("清除搜索")
             }
-        }.padding(.horizontal,9).frame(minWidth:98,idealWidth:210,maxWidth:280,minHeight:31)
-        .background(Ink.subtle,in:RoundedRectangle(cornerRadius:7))
-        .overlay(RoundedRectangle(cornerRadius:7).stroke(editing ? Ink.blue : Ink.stroke))
+        }.padding(.horizontal,9).frame(minWidth:98,idealWidth:210,maxWidth:280)
+        .modifier(ControlSurface(editing:editing))
         .onChange(of:nav.focusSignal){editing=true}
     }
 }
@@ -157,9 +236,9 @@ struct Options:View {
         self.title=title;self._value=binding;self.items=items;self.width=width
     }
     var body:some View {
-        Picker(title,selection:$value) {
+        ChoiceMenu(title,selection:$value,value:items.first{$0.0==value}?.1 ?? title) {
             ForEach(items.indices,id:\.self){i in Text(items[i].1).tag(items[i].0)}
-        }.labelsHidden().font(TypeScale.note.font).frame(width:width).help(title)
+        }.frame(width:width).help(title)
     }
 }
 struct HeaderLine<Content:View>:View {
@@ -246,7 +325,7 @@ private struct FormLayout:ViewModifier {
         let available=(NSApp.mainWindow?.screen ?? NSScreen.main)?.visibleFrame.height ?? 720
         let limit=max(300,min(680,(available-108)/zoom))
         ScrollView(.vertical) {
-            content.font(TypeScale.body.font)
+            content.font(TypeScale.body.font).buttonStyle(ActionButtonStyle())
                 .frame(maxWidth:.infinity,alignment:.leading)
                 .fixedSize(horizontal:false,vertical:true).padding(FormMetrics.inset)
                 .onGeometryChange(for:CGFloat.self) {ceil($0.size.height)} action:{ next in
