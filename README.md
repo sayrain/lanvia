@@ -4,7 +4,7 @@
 
 Apple Silicon 版 macOS 网络客户端。日常按本地规则和订阅分流。在外需要内网时手动连接企业 VPN，连接成功才把匹配的公司目标交给隧道。首页只保留「系统代理」与「TUN」两个接管开关。
 
-**[下载 macOS ARM64 安装包](https://github.com/sayrain/lanvia/releases/download/v0.9.3/Lanvia-0.9.3-arm64.dmg)**　·　[版本说明、源码、离线依赖和校验值](https://github.com/sayrain/lanvia/releases/tag/v0.9.3)
+**[下载 macOS ARM64 安装包](https://github.com/sayrain/lanvia/releases/download/v0.9.3/Lanvia-0.9.3-arm64.dmg)**　·　[版本说明、源码和校验值](https://github.com/sayrain/lanvia/releases/tag/v0.9.3)
 
 适用于 macOS 15 及以上的 Apple Silicon Mac。当前为试用版，应用使用 ad hoc 临时签名，尚无 Developer ID 签名和 Apple 公证，macOS 可能阻止启动或服务注册。企业网关兼容性、系统代理和特权 TUN 的实际接管仍待现场验证。
 
@@ -45,6 +45,6 @@ Apple Silicon 版 macOS 网络客户端。日常按本地规则和订阅分流�
 |技术边界|[架构及协议差异](docs/ARCHITECTURE.md) · [开发、离线构建与测试](docs/DEVELOPMENT.md)|
 |来源与分发|[来源与复用记录](THIRD_PARTY.md) · [依赖声明](docs/ThirdPartyNotices.txt) · [SBOM](docs/SBOM.cdx.json) · [发布前检查](docs/RELEASE-CHECKLIST.md)|
 
-交付目录包含应用、只读 DMG、源码压缩包、离线 Go 模块包和 `SHA256SUMS`。源码树从 `make GOPROXY=off build` 构建，首次构建前须按开发文档装入随附模块。构建不要求 Git 或参考源码。
+v0.9.3 已发布的离线 Go 模块包保留。**后续版本只在本地完整交付目录保留离线模块包，供离线重建，不再上传到 GitHub。** 仅拿到公开源码时，运行 `make deps` 按 `go.mod` 和 `go.sum` 获取并校验依赖，再运行 `make GOPROXY=off build`。详见[两种构建方式](docs/DEVELOPMENT.md)和[公开附件清单](docs/UPDATES.md#github-发布附件)。
 
 应用代码按 [GPL-3.0-only](LICENSE) 提供。第三方模块、字体与规则数据遵循各自许可。本项目为独立实现，与其他客户端及 VPN 厂商无官方关系。

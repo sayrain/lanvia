@@ -15,7 +15,7 @@ def checksum(path):
 def source(target):
     with zipfile.ZipFile(target,'x',zipfile.ZIP_DEFLATED) as z:
         for entry in sorted(ROOT.iterdir()):
-            if entry.name not in {'brand.json','go.mod','go.sum','Makefile','LICENSE','README.md','CHANGELOG.md','THIRD_PARTY.md','assets','cmd','internal','mac','docs','tools','design','tests','helper','.gitignore'}:
+            if entry.name not in {'AGENTS.md','brand.json','go.mod','go.sum','Makefile','LICENSE','README.md','CHANGELOG.md','THIRD_PARTY.md','assets','cmd','internal','mac','docs','tools','design','tests','helper','.gitignore'}:
                 continue
             if entry.is_symlink():
                 raise ValueError('不允许符号链接 '+entry.name)
@@ -24,6 +24,8 @@ def source(target):
                 if file.is_symlink(): raise ValueError('不允许符号链接 '+file.name)
                 if not file.is_file() or file.name=='.DS_Store' or '__pycache__' in file.parts: continue
                 rel=file.relative_to(ROOT)
+                if file.match('lanvia-*-modules.zip'):
+                    raise ValueError('离线依赖仅限本地交付 '+str(rel))
                 if file.name.startswith('.env') or file.name.endswith('.local.json') or file.suffix.lower() in ['.key','.p12','.pem','.private','.cer','.env','.lv','.log','.mobileprovision','.dmg','.app','.provisionprofile','.xcuserstate'] or any(p in rel.parts for p in ['node_modules','.git','.build','.codex','.github','dist','private']): raise ValueError('不允许的文件 '+str(rel))
                 z.write(file,'lanvia/'+str(rel))
 

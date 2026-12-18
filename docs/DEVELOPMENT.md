@@ -7,17 +7,28 @@
 - `tools/build.py` 为 macOS 开启 cgo。`internal/engine/feedproxy_darwin.go` 通过 CoreFoundation 和 CFNetwork 查询系统代理。其他平台或关闭 cgo 时无法使用这条[订阅下载路径](SECURITY.md#订阅下载与本机代理)。
 - 只运行浏览器验收时需要 Node.js 和本机 Chrome，本次 Node.js 26.13。可用环境变量 `CHROME` 指定浏览器可执行文件。测试使用临时用户目录及匿名调试管道，禁用外部解析。
 
-## 从同版交付文件构建
+## 从公开源码构建
 
-在完整交付目录先执行 `shasum -a 256 -c SHA256SUMS`。以下命令在全新临时目录中解开两份压缩包并使用空模块与构建缓存。无需参考目录、Git、远端、SSH 凭据或任何原项目文件。
+v0.9.3 的原有附件保留，后续版本的 GitHub 发布附件不再包含 `lanvia-*-modules.zip`。仅下载项目源码时，先对照同版公开 `SHA256SUMS` 核对 `lanvia-<版本>-source.zip`，解压后进入 `lanvia` 目录。
+
+```sh
+make deps
+make GOPROXY=off build
+```
+
+`make deps` 按 `go.mod` 指定的版本下载依赖，依据 `go.sum` 校验，并运行 `go mod verify`。缺少模块时需要联网，默认使用 `https://proxy.golang.org`。依赖准备好后可离线构建。各模块的源码地址与校验值见[软件物料清单](SBOM.cdx.json)。
+
+## 从本地完整交付离线重建
+
+本地交付保留同版源码包和离线 Go 模块包。先在只含一个版本的完整交付目录执行 `shasum -a 256 -c SHA256SUMS`，使用该目录自己的完整校验文件。下列命令在全新临时目录中解开两份压缩包并使用空模块与构建缓存。准备好上述工具链后，重建无需联网、Git、SSH 凭据或参考项目。
 
 ```sh
 set -eu
 package="$PWD"
 work="$(mktemp -d)"
 cd "$work"
-unzip -q "$package/lanvia-0.9.3-source.zip"
-unzip -q "$package/lanvia-0.9.3-modules.zip"
+unzip -q "$package"/lanvia-*-source.zip
+unzip -q "$package"/lanvia-*-modules.zip
 export GOMODCACHE="$work/module-cache" GOCACHE="$work/go-build"
 export GOWORK=off GOVCS='*:off' GOTOOLCHAIN=local
 export GOENV=off GOPROXY=off
@@ -30,6 +41,8 @@ diff -qr "$package/Lanvia.app" dist/Lanvia.app
 ```
 
 比较逐文件内容应使用与交付相同的 SDK、编译器、标识和版本。不同工具链可能产生不同的字节、签名散列及声明。磁盘镜像包含卷和时间元数据，不承诺多次生成同一 SHA。`make deps` 省略 `GOPROXY` 参数会使用 Go 模块代理，若需离线请保留文件 URL。建议使用不含特殊字符的构建路径。不要设置关闭 TLS 或跳过依赖校验的选项。
+
+## 测试和验收
 
 ```sh
 make GOPROXY=off test
@@ -67,4 +80,4 @@ printf '%s\n' '{"policy":{"mode":"rule"},"destination":{"host":"router.local","p
 
 `check` 和 `check-rules` 从标准输入读取用户自行指定的文件，仅返回兼容性摘要。`match` 只使用输入中的本地策略，在未连接 VPN 的条件下预判。不会读取应用的钥匙串、活动配置或联网。示例中的本地文件需自行指定，不要把私有 URL 或密码放在命令参数里。
 
-变更版本或依赖后，先在相同工具链运行 `python3 tools/notices.py` 刷新声明及 SBOM，核对变更、更新截图和报告，再执行构建与镜像验收。`python3 tools/deliver.py ../new-local-delivery` 只向不存在的项目外目录输出，含当前 App、DMG、源包、模块包、声明、文档和 SHA-256。应用与依赖均已检查后再交付。开发脚本不会推送代码或上传文件。发布文件和验签流程见[应用更新](UPDATES.md)。
+变更版本或依赖后，先在相同工具链运行 `python3 tools/notices.py` 刷新声明及 SBOM，核对变更、更新截图和报告，再执行构建与镜像验收。`python3 tools/deliver.py ../new-local-delivery` 只向不存在的项目外目录输出，含当前 App、DMG、源包、模块包、声明、文档和本地 `SHA256SUMS`。使用 `tools/release_files.py` 在独立目录组装 [GitHub 的 7 个附件](UPDATES.md#github-发布附件)，公开 `SHA256SUMS` 仅列其余 6 个文件。开发脚本不会推送代码或上传文件。

@@ -28,8 +28,9 @@ def prepare(delivery,out):
     for name in signed:regular(out/name)
     verified=ROOT/'.build/verify-update'
     subprocess.run([verified,delivery/'Lanvia.app',out],check=True)
+    # The offline modules ZIP belongs only in the local delivery.
     include={f'Lanvia-{version}-arm64.dmg',f'lanvia-{version}-source.zip',
-             f'lanvia-{version}-modules.zip','SBOM.cdx.json','ThirdPartyNotices.txt'}
+             'SBOM.cdx.json','ThirdPartyNotices.txt'}
     hashes={}
     for row in regular(delivery/'SHA256SUMS').read_text().splitlines():
         value,rel=row.split('  ',1)
@@ -47,6 +48,8 @@ def prepare(delivery,out):
         for name in sorted(include|{'SHA256SUMS'}):
             with (stage/name).open('rb') as source,(out/name).open('xb') as dest:
                 shutil.copyfileobj(source,dest)
+    if {f.name for f in out.iterdir()}!=signed|include|{'SHA256SUMS'}:
+        raise ValueError('unexpected public release files')
     subprocess.run(['shasum','-a','256','-c','SHA256SUMS'],cwd=out,check=True)
     print('Release assets verified ·',len(signed|include)+1)
 

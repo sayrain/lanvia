@@ -25,11 +25,30 @@
 
 **初次安装的信任边界**　更新签名只保护已信任安装包之后的更新链。当前应用采用 ad hoc 签名，没有 Developer ID 和 Apple 公证。请核实首次下载的来源。若系统阻止打开，保留系统保护，选择自行审查构建或等待已公证版本。同一站点提供的 SHA-256 便于检查传输完整性，无法独立证明发布人身份。
 
+## GitHub 发布附件
+
+**v0.9.3 之后的版本只在本地完整交付目录保留 `lanvia-*-modules.zip`，不上传到 GitHub。** 已发布的 v0.9.3 保留原有 8 个附件（含校验文件），不删除或替换。
+
+后续每版只上传以下 7 个附件，文件名中的 `<版本>` 取自 `brand.json`，不带前缀 `v`。
+
+|用途|附件|
+|---|---|
+|手动安装|`Lanvia-<版本>-arm64.dmg`|
+|自动更新|`Lanvia-<版本>-arm64.zip`、`Lanvia-update.json`|
+|项目源码|`lanvia-<版本>-source.zip`|
+|依赖清单与声明|`SBOM.cdx.json`、`ThirdPartyNotices.txt`|
+|公开校验文件|`SHA256SUMS`|
+
+公开的 `SHA256SUMS` 只列其余 6 个附件，不列自身、离线模块包或 GitHub 自动生成的源码归档。本地完整交付目录有独立的校验文件，覆盖离线模块包等本地交付内容。两种构建方式见[开发说明](DEVELOPMENT.md)。
+
 ## 维护者发布步骤
 
-在[开发文档](DEVELOPMENT.md)指定的构建环境中同步修改 `brand.json` 的版本、构建号及 `design/package.json` 的版本。使用三段十进制版本号，拒绝前导零和预发布后缀。检查最低系统要求、依赖许可、更新兼容性、用户文档及[发布清单](RELEASE-CHECKLIST.md)。以下以 0.9.3 为例，输出目录必须尚不存在。
+在[开发文档](DEVELOPMENT.md)指定的构建环境中同步修改 `brand.json` 的版本、构建号及 `design/package.json` 的版本。使用三段十进制版本号，拒绝前导零和预发布后缀。检查最低系统要求、依赖许可、更新兼容性、用户文档及[发布清单](RELEASE-CHECKLIST.md)。确认版本号和构建号均高于上次发布，两个输出目录均尚不存在。
 
 ```sh
+version="$(python3 -c 'import json; print(json.load(open("brand.json"))["version"])')"
+delivery="../Lanvia-$version"
+release="../GitHub-v$version"
 python3 tools/notices.py
 make GOPROXY=off dmg
 make GOPROXY=off update-checks update-test
@@ -37,13 +56,13 @@ make GOPROXY=off native-test
 make GOPROXY=off measure-test
 python3 tools/captures.py
 make GOPROXY=off release-check update-verifier
-python3 tools/deliver.py ../Lanvia-0.9.3
-python3 tools/package_update.py "$LANVIA_SIGNING_KEY_FILE" ../GitHub-v0.9.3
-.build/verify-update dist/Lanvia.app ../GitHub-v0.9.3
-python3 tools/release_files.py ../Lanvia-0.9.3 ../GitHub-v0.9.3
+python3 tools/deliver.py "$delivery"
+python3 tools/package_update.py "$LANVIA_SIGNING_KEY_FILE" "$release"
+.build/verify-update dist/Lanvia.app "$release"
+python3 tools/release_files.py "$delivery" "$release"
 ```
 
 - `LANVIA_SIGNING_KEY_FILE` 是仓库外的密钥**文件路径**。签名工具使用现有的 32 字节 Ed25519 私钥，验证所有者、仅本人可读的权限、文件类型、链接数及与应用内公钥的匹配关系。它只输出签名。私钥不随源码、安装包和发布附件提供。应保留独立的加密离线备份。不要把密钥放进代码、环境变量值、日志或发布目录。
 - 发布者用相同的密钥签名后续版本。当前不允许清单单方更换公钥。若私钥丢失或泄露，请暂停发布、公布处置说明，使用独立可信渠道重新分发内置新公钥的版本。新密钥不能单独为旧版签署更新。
-- 仅向 [sayrain/lanvia](https://github.com/sayrain/lanvia) 发布。标签应为 `v0.9.3` 并精确指向已审核源码。在草稿中一次上传生成的八个附件，核对长度和摘要后将其发布为最新正式版本。保持已发布版本和附件不可变。发布脚本只生成文件，不上传。
+- 仅向 [sayrain/lanvia](https://github.com/sayrain/lanvia) 发布。标签为 `v<版本>`，精确指向已审核源码。只从 `$release` 目录选取上表的 7 个附件上传至草稿，核对文件名、长度和摘要后再发布。保留 `$delivery` 供本地离线重建。保持已发布版本和附件不可变。发布脚本只生成文件，不上传。
 - 发布后用 `.build/verify-update dist/Lanvia.app --online` 走应用的真实下载与验证路径。它以较旧的版本号检查可升级性，同时核对同版本跳过下载，解压到隔离目录并比对当前构建，不替换或启动应用。安装、自动重启和回退使用 `tests/update.py` 的一次性独立身份演练。

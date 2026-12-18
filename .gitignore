@@ -15,6 +15,7 @@ __pycache__/
 node_modules/
 *.dmg
 *.app/
+lanvia-*-modules.zip
 
 # Never include local signing material or a prepared release folder.
 *.ed25519
