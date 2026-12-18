@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'self';img-src 'self' file:;font-src 'self' file:;style-src 'self';base-uri 'none';form-action 'none'">
+<title>Lanvia（岚渡）· 原生窗口对照</title>
+<link rel="icon" href="../../assets/App/Lanvia.iconset/icon_32x32@2x.png">
+<link rel="stylesheet" href="style.css">
+<script defer src="catalog.js"></script>
+<script defer src="viewer.js"></script>
+</head>
+<body>
+<header>
+  <img width="40" height="40" alt="" src="../../assets/App/Lanvia.iconset/icon_128x128.png">
+  <div><strong>Lanvia</strong> <span id="version"></span><p>原生窗口对照</p></div>
+  <p>截图来自本机测试包，使用模拟数据。<a href="../../design/index.html">操作交互原型 ↗</a></p>
+</header>
+<main>
+  <div class="tools">
+    <label>页面<select id="scene" aria-label="选择页面"></select></label>
+    <div role="group" aria-label="外观"><button id="light">浅色</button><button id="dark">深色</button><button id="both">并排</button></div>
+    <button id="actual" aria-pressed="false">原图大小</button>
+  </div>
+  <div class="sheet">
+    <div id="figures"></div>
+    <footer>
+      <button id="back" aria-label="上一张">←</button>
+      <div aria-live="polite"><strong id="title"></strong><p id="metadata"></p></div>
+      <button id="next" aria-label="下一张">→</button>
+    </footer>
+  </div>
+  <p class="hint">使用 ← → 翻页。浅色和深色采用同一窗口尺寸，截图不含系统标题栏与阴影。点图片可单独查看。</p>
+</main>
+</body></html>

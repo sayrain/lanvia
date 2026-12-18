@@ -1,0 +1,16 @@
+{
+  "name": "Google Sans",
+  "version": "14.000",
+  "date": "2026-12-18",
+  "license": "OFL-1.1",
+  "repository": "https://github.com/googlefonts/googlesans",
+  "release": "5c8f512c5fb42a7be099b951a7c097f96209c78e",
+  "origin": "https://github.com/google/fonts/tree/d4eb04601981780781306966afb88e876652bab4/ofl/googlesans",
+  "distribution": "https://raw.githubusercontent.com/google/fonts/d4eb04601981780781306966afb88e876652bab4/ofl/googlesans/GoogleSans%5BGRAD%2Copsz%2Cwght%5D.ttf",
+  "change": "正体可变字库原样保留。只将文件名简化为 GoogleSans.ttf。",
+  "sha256": {
+    "GoogleSans.ttf": "d0a87d835a944b8b40d0e82a5651bb59ab97b936a2aeed5946eb57e7b2a3a90a",
+    "METADATA.pb": "67336c3d6079a58bd18dc191493b9fdf77a9dc3a16a58492f861844297574a96",
+    "OFL.txt": "2b75ef20f13d83a7514aee452c4782c20cdc9ff2dee17600f44d37a06d4fb958"
+  }
+}

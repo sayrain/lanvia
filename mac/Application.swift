@@ -1,0 +1,271 @@
+import AppKit
+import SwiftUI
+import Darwin
+
+@main
+struct LanviaApp {
+    @MainActor static func main() throws {
+        signal(SIGPIPE,SIG_IGN)
+        let app = NSApplication.shared
+        let images = try MenuImages()
+        if CommandLine.arguments.contains("--check-assets") {
+            guard images.validate(), TypeScale.verify() else { exit(1) }
+            print(Brand.title + " " + Brand.version + " · 20/20 · Google Sans + PingFang SC")
+            return
+        }
+        if let other = NSRunningApplication.runningApplications(withBundleIdentifier:Brand.bundleID)
+            .first(where:{ $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }) {
+            other.activate(options:[.activateAllWindows])
+            return
+        }
+        let delegate = Delegate(images:images)
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
+
+@MainActor
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    let core = Core()
+    let navigation = Navigation()
+    lazy var auth = Authentication(core:core)
+    lazy var workspace = Workspace(core,auth)
+    let images: MenuImages
+    private(set) var item: NSStatusItem!
+    private(set) var window: NSWindow!
+    private var closing = false
+    private var lastKey: MenuKey?
+    init(images:MenuImages) { self.images = images }
+
+    static let minimumWindow=WindowZoom.base
+    lazy var statusMenu=StatusMenu(core:core,navigation:navigation)
+    private var lastRate=false
+    private var lastVisible=true
+    private var lastDock=true
+    private var look=""
+    private var lastWatch:NSDictionary?
+    private var isClosingWindow=false
+
+    func applicationDidFinishLaunching(_ notification:Notification) {
+        mainMenu()
+        let screen=NSScreen.main?.visibleFrame.size ?? NSSize(width:1280,height:840)
+        let frame=NSRect(x:0,y:0,width:min(1152,max(912,screen.width-48)),height:min(754,max(614,screen.height-36)))
+        window=NSWindow(contentRect:frame,styleMask:[.titled,.resizable,.closable,.miniaturizable,.fullSizeContentView],backing:.buffered,defer:false)
+        window.title=Brand.name
+        window.titlebarAppearsTransparent=true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
+        window.isMovableByWindowBackground=true
+        window.isReleasedWhenClosed=false
+        window.delegate=self
+        let root=NSHostingView(rootView:RootView().environmentObject(core).environmentObject(core.meter).environmentObject(navigation).frame(minWidth:Self.minimumWindow.width,minHeight:Self.minimumWindow.height).scaledInterface(core.zoom))
+        root.sizingOptions=[.minSize]
+        root.safeAreaRegions=[]
+        window.contentView=root
+        window.minSize=Self.minimumWindow
+        window.center()
+        item=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
+        item.button?.imagePosition = .imageLeading
+        item.button?.imageScaling = .scaleNone
+        item.menu=statusMenu.menu
+        statusMenu.tracking = { [weak self] _ in self?.watch() }
+        navigation.bringForward = { [weak self] in self?.show() }
+        navigation.refresh = { [weak self] in self?.watch() }
+        navigation.closeMenu = { [weak self] in self?.statusMenu.menu.cancelTracking() }
+        navigation.authenticate = { [weak self] profile,action in self?.auth.start(profile,action:action) }
+        navigation.enterCode = { [weak self] in self?.auth.raise() }
+        navigation.quit = { [weak self] in self?.quit() }
+        navigation.showAbout = { [weak self] in self?.about() }
+        workspace.start()
+        workspace.shortcut.pressed = { [weak self] in self?.show() }
+        workspace.refresh = { [weak self] in self?.watch(force:true) }
+        core.updated = { [weak self] in self?.sync() }
+        core.changedTraffic = { [weak self] in self?.statusText() }
+        core.updates.safe = { [weak self] in self?.canInstallUpdate == true }
+        core.updates.notice = { [weak self] text in self?.core.notice=text }
+        core.firstState = { [weak self] in
+            self?.watch(force:true)
+            self?.core.updates.launched()
+        }
+        sync()
+        show()
+        core.launch()
+        #if LANVIA_UPDATE_TEST
+        UpdateScenario.start(self)
+        #elseif LANVIA_QA
+        NativeChecks.start(self)
+        #endif
+    }
+    private func statusText() {
+        guard let button=item.button else {return}
+        if statusMenu.isOpen {statusMenu.updateMetrics()}
+        let prefs=core.preferences
+        let speeds=prefs.bool("showRate")
+        let vpn=prefs.bool("showVPN")
+        let rate=core.traffic.object("rate")
+        func value(_ key:String)->String {
+            let n=Format.value(rate.number(key),decimals:0)
+            return n.amount+String(n.unit.prefix(1))
+        }
+        var text=speeds ? "  ↓"+value("down")+" ↑"+value("up"):""
+        if vpn {text+="  VPN "+[VPNPhase.off:"未连",.connecting:"连接中",.otp:"待口令",.connected:"已连",.error:"异常"][core.phase,default:"—"]}
+        if text != button.title {
+            button.attributedTitle=NSAttributedString(string:text,attributes:[.font:TypeScale.badge.native])
+        }
+        let width:CGFloat = !speeds && !vpn ? NSStatusItem.variableLength:28+(speeds ? 118:0)+(vpn ? 80:0)
+        if item.length != width {item.length=width}
+        let described=core.key.label+(speeds ? " · 下载 "+Format.size(rate.number("down"))+"/s · 上传 "+Format.size(rate.number("up"))+"/s":"")
+        if button.toolTip != described {
+            button.toolTip=described
+            button.setAccessibilityLabel(described)
+        }
+    }
+    func sync() {
+        let key=core.key
+        if key != lastKey {
+            item.button?.image=images[key]
+            lastKey=key
+        }
+        core.zoom.sync()
+        let p=core.preferences
+        if look != p.string("appearance") {
+            look=p.string("appearance")
+            NSApp.appearance=look=="light" ? NSAppearance(named:.aqua) : look=="dark" ? NSAppearance(named:.darkAqua):nil
+        }
+        let dock = !p.bool("hideDock")
+        let visible = !p.bool("hideMenu") || !dock
+        if visible != lastVisible {item.isVisible=visible;lastVisible=visible}
+        if dock != lastDock {
+            NSApp.setActivationPolicy(dock ? .regular:.accessory)
+            lastDock=dock
+        }
+        if lastRate != (visible && p.bool("showRate")) {
+            lastRate=visible && p.bool("showRate")
+            watch()
+        }
+        statusText()
+        workspace.sync()
+        if !workspace.sleeping { auth.update() }
+    }
+    func watch(force:Bool=false) {
+        guard core.ready, !closing else {return}
+        let visible = !isClosingWindow && window.isVisible && !window.isMiniaturized && !NSApp.isHidden
+        let live = !workspace.sleeping && (visible || statusMenu.isOpen || lastRate)
+        let query:Fields=visible ? navigation.query:["section":"summary"]
+        let intent:NSDictionary=["live":live,"query":query]
+        if !force, lastWatch?.isEqual(intent)==true {return}
+        lastWatch=intent
+        core.watch(live:live,query:query)
+    }
+    func windowWillResize(_ sender:NSWindow,to frameSize:NSSize)->NSSize {
+        NSSize(width:max(frameSize.width,core.zoom.minimum.width),height:max(frameSize.height,core.zoom.minimum.height))
+    }
+    func windowDidChangeScreen(_ notification:Notification) {core.zoom.sync()}
+    func windowDidChangeScreenProfile(_ notification:Notification) {core.zoom.sync()}
+    func windowWillClose(_ notification:Notification) { isClosingWindow=true;watch() }
+    func windowDidMiniaturize(_ notification:Notification) { watch() }
+    func windowDidDeminiaturize(_ notification:Notification) { watch() }
+    func applicationDidHide(_ notification:Notification) {watch()}
+    func applicationDidUnhide(_ notification:Notification) {watch()}
+    func applicationDidBecomeActive(_ notification:Notification) {
+        if window != nil {auth.didActivate()}
+        if window != nil && navigation.page == .settings { core.inspectService();core.inspectLogin() }
+    }
+    @objc func show() {
+        isClosingWindow=false
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        watch()
+        if core.phase == .otp { auth.raise() }
+    }
+    var canInstallUpdate:Bool {
+        !closing && !workspace.sleeping && core.readyToRestart && !auth.isPresenting &&
+        !navigation.unsavedPort && navigation.editor==nil && window.attachedSheet==nil && NSApp.modalWindow==nil &&
+        !statusMenu.isOpen && !(window.firstResponder is NSTextView)
+    }
+    func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
+        show()
+        if !flag && core.ready {core.updates.check()}
+        return true
+    }
+    func application(_ application:NSApplication,open urls:[URL]) {
+        guard let url = urls.first, url.scheme?.lowercased() == Brand.scheme,
+              url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+              let page = url.host, ["open","vpn","subscriptions","settings","rules"].contains(page)
+        else { return }
+        navigation.page = Page(rawValue:page) ?? .overview
+        if window != nil { show() }
+    }
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        if closing { return .terminateLater }
+        closing = true
+        core.updates.stop()
+        workspace.stop()
+        DispatchQueue.main.async { [weak self] in
+            self?.core.stop { NSApp.reply(toApplicationShouldTerminate:true) }
+        }
+        return .terminateLater
+    }
+    @objc func about() {
+        NSApp.orderFrontStandardAboutPanel(options:[.applicationName:Brand.title,
+            .applicationVersion:Brand.version, .credits:NSAttributedString(string:"独立开发的本地网络客户端 · GPL-3.0\n更新来自 GitHub · sayrain/lanvia，不收集遥测。",attributes:[.font:TypeScale.note.native])])
+        NSApp.activate()
+    }
+    func mainMenu() {
+        let bar = NSMenu()
+        let app = NSMenuItem();bar.addItem(app)
+        let actions = NSMenu(title:Brand.name);app.submenu = actions
+        actions.addItem(withTitle:"关于 Lanvia",action:#selector(about),keyEquivalent:"").target = self
+        actions.addItem(withTitle:"检查并更新…",action:#selector(checkUpdate),keyEquivalent:"").target=self
+        actions.addItem(withTitle:"设置…",action:#selector(settings),keyEquivalent:",").target=self
+        actions.addItem(.separator())
+        actions.addItem(withTitle:"隐藏 Lanvia",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
+        actions.addItem(withTitle:"退出 Lanvia",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        let edit = NSMenuItem();bar.addItem(edit)
+        let editMenu = NSMenu(title:"编辑");edit.submenu = editMenu
+        for (title,selector,key) in [("撤销","undo:","z"),("重做","redo:","Z"),("剪切","cut:","x"),("复制","copy:","c"),("粘贴","paste:","v"),("全选","selectAll:","a")] {
+            editMenu.addItem(withTitle:title,action:NSSelectorFromString(selector),keyEquivalent:key)
+        }
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle:"搜索",action:#selector(search),keyEquivalent:"f").target=self
+        let sections=NSMenu(title:"前往")
+        let top=NSMenuItem()
+        bar.addItem(top)
+        top.submenu=sections
+        for (index,page) in Page.allCases.enumerated() {
+            let row=sections.addItem(withTitle:page.label,action:#selector(visit(_:)),keyEquivalent:String(index+1))
+            row.tag=index
+            row.target=self
+        }
+        let windows = NSMenu(title:"窗口")
+        let win = NSMenuItem();bar.addItem(win);win.submenu = windows
+        windows.addItem(withTitle:"打开主窗口",action:#selector(show),keyEquivalent:"").target = self
+        windows.addItem(withTitle:"关闭",action:#selector(NSWindow.performClose(_:)),keyEquivalent:"w")
+        windows.addItem(withTitle:"最小化",action:#selector(NSWindow.performMiniaturize(_:)),keyEquivalent:"m")
+        core.zoom.install(in:windows,app:self)
+        let help=NSMenu(title:"帮助")
+        let last=NSMenuItem()
+        last.submenu=help
+        bar.addItem(last)
+        help.addItem(withTitle:"Lanvia 使用帮助与反馈",action:#selector(helpGuide),keyEquivalent:"?").target=self
+        help.addItem(withTitle:"键盘快捷键",action:#selector(shortcuts),keyEquivalent:"").target=self
+        NSApp.mainMenu = bar
+        NSApp.helpMenu=help
+        NSApp.windowsMenu = windows
+    }
+
+    @objc func helpGuide() {show();navigation.edit(.help)}
+    @objc func shortcuts() {show();navigation.edit(.shortcuts)}
+    @objc func checkUpdate() {
+        navigation.settingsSearch="应用更新"
+        navigation.show(.settings)
+        core.updates.check(manual:true)
+    }
+    @objc func settings() {navigation.settingsSearch="";navigation.show(.settings)}
+    @objc func search() {show();navigation.search()}
+    @objc func visit(_ sender:NSMenuItem){navigation.show(Page.allCases[sender.tag])}
+    @objc func vpn() { if core.isBusy { core.send("disconnect") } else { navigation.signIn(core.current) } }
+    @objc func quit() {NSApp.terminate(nil)}
+}

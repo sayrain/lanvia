@@ -1,0 +1,68 @@
+# Lanvia（岚渡）开发与离线构建
+
+## 工具链
+
+- 本次为 Apple Silicon、macOS 27.3、Command Line Tools、Swift 6.4.4（Swift 5 语言模式）、macOS SDK 27.3、Python 3.11 或更高版本。默认构建目标为 `arm64-apple-macosx15.0`。需要 `xcrun`、`codesign`、`iconutil`、`SetFile` 与 `hdiutil`。界面源代码在 `mac`，无需 Xcode 项目文件或 npm 安装。
+- Go 1.27.5。取自 [Go 官方版本列表](https://go.dev/dl/) 中的 `go1.27.5.darwin-arm64.tar.gz`，本次归档 SHA-256 为 `fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0`。使用独立目录，不覆盖系统安装。工具链、Apple SDK、Python 及可选测试软件不在模块包中。
+- 只运行浏览器验收时需要 Node.js 和本机 Chrome，本次 Node.js 26.13。可用环境变量 `CHROME` 指定浏览器可执行文件。测试使用临时用户目录及匿名调试管道，禁用外部解析。
+
+## 从同版交付文件构建
+
+在完整交付目录先执行 `shasum -a 256 -c SHA256SUMS`。以下命令在全新临时目录中解开两份压缩包并使用空模块与构建缓存。无需参考目录、Git、远端、SSH 凭据或任何原项目文件。
+
+```sh
+set -eu
+package="$PWD"
+work="$(mktemp -d)"
+cd "$work"
+unzip -q "$package/lanvia-0.9.2-source.zip"
+unzip -q "$package/lanvia-0.9.2-modules.zip"
+export GOMODCACHE="$work/module-cache" GOCACHE="$work/go-build"
+export GOWORK=off GOVCS='*:off' GOTOOLCHAIN=local
+export GOENV=off GOPROXY=off
+proxy="$(python3 -c 'from pathlib import Path; print(Path("modules").resolve().as_uri())')"
+cd lanvia
+make GOPROXY="$proxy" deps
+make GOPROXY=off build
+python3 tests/independence.py
+diff -qr "$package/Lanvia.app" dist/Lanvia.app
+```
+
+比较逐文件内容应使用与交付相同的 SDK、编译器、标识和版本。不同工具链可能产生不同的字节、签名散列及声明。磁盘镜像包含卷和时间元数据，不承诺多次生成同一 SHA。`make deps` 省略 `GOPROXY` 参数会使用 Go 模块代理，若需离线请保留文件 URL。建议使用不含特殊字符的构建路径。不要设置关闭 TLS 或跳过依赖校验的选项。
+
+```sh
+make GOPROXY=off test
+make GOPROXY=off components-test uninstall-test
+make GOPROXY=off native-test
+python3 tests/typography.py --captures
+make design-test
+make GOPROXY=off dmg
+make GOPROXY=off release-check
+```
+
+- `test` 含更新校验、品牌和字色检查、Go vet、竞态测试、非特权代理恢复、文件和匿名 XPC 测试。需要本机回环及匿名 XPC 权限，不申请网络接管。外部网络受限时也需允许本机回环。`components-test` 和 `uninstall-test` 使用临时应用副本。
+- `make GOPROXY=off update-checks` 使用临时公钥测试版本、签名、重定向和文件保护。`make GOPROXY=off update-test` 依赖已构建的应用，运行独立的 GUI 更新演练。请与原生测试错开。`make update-verifier` 编译与产品共用下载及验证代码的工具。
+- 一般测试不要求数据库。要重放完整 SQL 验收，在执行 `make test` 前把 `LANVIA_TEST_PG_BIN` 指向本地 PostgreSQL 18 测试工具的绝对目录。使用独立临时实例、虚构凭据和 Unix 套接字，禁用数据库 TCP 监听。若未提供，该项明确显示跳过。测试不连接现有实例。本次从 [PostgreSQL 18.7 源码](https://www.postgresql.org/ftp/source/v18.7/) 构建，本地源码归档 SHA-256 为 `441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd`。
+- `native-test` 用临时标识和 `LANVIA_QA` 编译原生入口，复制刚构建的实际内核。模拟钥匙串、接管失败及睡眠通知，不安装或启动特权服务。需登录的图形会话。前台焦点检查要求屏幕未锁定。`make GOPROXY=off measure-test` 另测约两分钟的进程资源及持续传包。两者不要同时运行。`python3 tools/captures.py` 从 `.build/qa` 提取白名单内的模拟截图到本地文档，需先完整运行两种测试并在能容纳 150% 的屏幕上核对截图。
+- `make design-test` 通过真实无头 Chrome 操作原型和离线对照。`dmg` 生成仅本地临时签名的应用与只读镜像。`release-check` 校验实际二进制、独立性、本地文档链接、卷标志、挂载内容和签名。系统若提示 `hdiutil attach` 未来弃用，需按目标 SDK 验证迁移，当前测试环境命令仍可用。
+- 大负载基准命令为 `go test -mod=readonly -run '^$' -bench=. -benchmem -benchtime=1s -count=3 -cpu=1 ./internal/policy ./internal/observe`。漏洞检查可使用 `govulncheck -db file:///path/to/verified-go-vulndb ./...`，将路径换成已核对的离线数据库。见 [Go 漏洞管理](https://go.dev/doc/security/vuln/)。
+
+## 本地标识和版本
+
+`brand.json` 管理名称、前端包名、版本、API、文件名、Scheme 和默认 Bundle ID。`tools/brand.py` 校验 `design/package.json`、图标源散列和命名。可通过 `LANVIA_BUNDLE_ID` 指定包含独立 `lanvia` 段的开发标识，同时构建主程序与组件。新标识请在独立源码副本中构建，避免覆盖不同标识的产物。数据目录固定为 `~/Library/Application Support/Lanvia/`，不同开发标识不应共用同一实际用户资料目录。QA 有单独的临时主目录。
+
+`tools/build.py` 按锁文件从本机缓存编译，内核与命令行使用 `-trimpath -buildvcs=false -mod=readonly`。在默认大小写不敏感的 APFS 上，`Contents/MacOS/Lanvia` 与 `Contents/Helpers/lanvia` 分开放置。嵌套组件分配 `.core`、`.cli`、`.proxy`、`.network` 和 `.update` 标识。服务端要求的内核签名哈希在编译网络辅助程序前取得，各组件哈希写入最终签名封装。切勿在封装后任意替换或重签内嵌组件。`make icons` 只在需要重新导出时使用随附 B 原版 SVG 进行等比例栅格化。常规构建使用已归档资产。
+
+## 工具与本地交付
+
+```sh
+cli=dist/Lanvia.app/Contents/Helpers/lanvia
+"$cli" version
+"$cli" check < profile.yaml
+"$cli" check-rules < rules.yaml
+printf '%s\n' '{"policy":{"mode":"rule"},"destination":{"host":"router.local","port":443}}' | "$cli" match
+```
+
+`check` 和 `check-rules` 从标准输入读取用户自行指定的文件，仅返回兼容性摘要。`match` 只使用输入中的本地策略，在未连接 VPN 的条件下预判。不会读取应用的钥匙串、活动配置或联网。示例中的本地文件需自行指定，不要把私有 URL 或密码放在命令参数里。
+
+变更版本或依赖后，先在相同工具链运行 `python3 tools/notices.py` 刷新声明及 SBOM，核对变更、更新截图和报告，再执行构建与镜像验收。`python3 tools/deliver.py ../new-local-delivery` 只向不存在的项目外目录输出，含当前 App、DMG、源包、模块包、声明、文档和 SHA-256。应用与依赖均已检查后再交付。开发脚本不会推送代码或上传文件。发布文件和验签流程见[应用更新](UPDATES.md)。

@@ -1,0 +1,66 @@
+[
+  {
+    "repo": "ryanzhangtianran/Connaio",
+    "version": "v2.5.10",
+    "commit": "84d4e5172b68a7b4af22a3ba24c5778a8ef4bf44",
+    "url": "https://codeload.github.com/ryanzhangtianran/Connaio/tar.gz/84d4e5172b68a7b4af22a3ba24c5778a8ef4bf44",
+    "sha256": "7a5fe49337fb5abdd6f6dbfed4feed6c1209dab8bfb681cf1778f18c353a3439",
+    "files": 226
+  },
+  {
+    "repo": "ryanzhangtianran/Connaio",
+    "version": "v2.5.11",
+    "commit": "e6d66c37c7a9bc5063f55b682c4321da142f190d",
+    "url": "https://codeload.github.com/ryanzhangtianran/Connaio/tar.gz/e6d66c37c7a9bc5063f55b682c4321da142f190d",
+    "sha256": "3d8a51ff24486d9eaa397066d3d656ce3ce4b701f04e18746a620d815d35feb2",
+    "files": 226
+  },
+  {
+    "repo": "ryanzhangtianran/connaio-core",
+    "version": "gitlink",
+    "commit": "9b605905f31ffc14580cb6938ef24c8606b8ac2d",
+    "url": "https://codeload.github.com/ryanzhangtianran/connaio-core/tar.gz/9b605905f31ffc14580cb6938ef24c8606b8ac2d",
+    "sha256": "a90a8eee9d853c6ec17b251be070488f0d08d172743ea3944753ec8df7f7888a",
+    "files": 1110
+  },
+  {
+    "repo": "MetaCubeX/mihomo",
+    "version": "v1.19.35",
+    "commit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
+    "url": "https://codeload.github.com/MetaCubeX/mihomo/tar.gz/af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
+    "sha256": "d30a404516000f336457e2e06af3b810b9296795e8ec5ff108da38fbb18b5715",
+    "files": 1052
+  },
+  {
+    "repo": "Mythologyli/zju-connect",
+    "version": "v1.3.1",
+    "commit": "5d7f5b11fcf231f72a0ec0d888bf0f2eadcce1da",
+    "url": "https://codeload.github.com/Mythologyli/zju-connect/tar.gz/5d7f5b11fcf231f72a0ec0d888bf0f2eadcce1da",
+    "sha256": "f909fb49e68371eae904e4f41fa8379789f3f1f54785b1808f74c6de7045e609",
+    "files": 149
+  },
+  {
+    "repo": "chenx-dust/EZ4Connect",
+    "version": "v1.9.1",
+    "commit": "a413eef7f42293860cbdefdbaf8c6927b6cf79cc",
+    "url": "https://codeload.github.com/chenx-dust/EZ4Connect/tar.gz/a413eef7f42293860cbdefdbaf8c6927b6cf79cc",
+    "sha256": "03a9215c2ada73aba2933433d73bf9e16b92099d39d9594dd2a8d97818132fa2",
+    "files": 147
+  },
+  {
+    "repo": "clash-verge-rev/clash-verge-rev",
+    "version": "v2.6.0",
+    "commit": "a5f58a7f5a95eb59cba5e6b7bbe3bb858185c8fd",
+    "url": "https://codeload.github.com/clash-verge-rev/clash-verge-rev/tar.gz/a5f58a7f5a95eb59cba5e6b7bbe3bb858185c8fd",
+    "sha256": "cc6101a7faa7e05b830c4343d550f6579a4ac2a72592014fac1d47623321db2b",
+    "files": 820
+  },
+  {
+    "repo": "dsanying/VPN",
+    "version": "v0.4.7",
+    "commit": "fee57f22f6f61ed99a920dea06b6bbd2acc61635",
+    "url": "https://codeload.github.com/dsanying/VPN/tar.gz/fee57f22f6f61ed99a920dea06b6bbd2acc61635",
+    "sha256": "8c5b14b6231af65bdb67fbbfb3e3c0b7beaf900e1172e692ce47814b11b14f64",
+    "files": 1399
+  }
+]

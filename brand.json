@@ -1,0 +1,21 @@
+{
+  "product": "Lanvia",
+  "localized": "岚渡",
+  "project": "lanvia",
+  "frontend": "lanvia-ui",
+  "core": "lanvia-core",
+  "proxyGuard": "lanvia-proxy",
+  "network": "lanvia-network",
+  "cli": "lanvia",
+  "scheme": "lanvia",
+  "bundleID": "local.lanvia.development",
+  "version": "0.9.2",
+  "build": 11,
+  "api": 1,
+  "minimumOS": "15.0",
+  "updateURL": "https://github.com/sayrain/lanvia/releases/latest/download/Lanvia-update.json",
+  "telemetry": false,
+  "updater": "lanvia-update",
+  "updatePublicKey": "wi3P2TStFSGRYOqRZVxSAiEQYSRe1ZvV2fAT05aVg/w=",
+  "repositoryID": "1501732920"
+}

@@ -1,0 +1,177 @@
+import SwiftUI
+
+@MainActor extension Core {
+    func exitName(_ row:Fields)->String {
+        let node=row.string("node")
+        return node.isEmpty ? Format.kind(row.string("exit")) : rowName(node)
+    }
+    func sourceName(_ id:String)->String {
+        ["local":"本地规则","system":"系统兜底","company":"公司范围","gateway":"网关授权"][id] ?? rowName(id)
+    }
+    func groupName(_ key:String, _ dimension:String)->String {
+        if key=="other" {return "其他"}
+        switch dimension {
+        case "group","node","feed":return rowName(key)
+        case "exit","network":return Format.kind(key)
+        default:return key.isEmpty || key=="—" ? "未识别":key
+        }
+    }
+}
+
+struct ConnectionsPage:View {
+    @EnvironmentObject var core:Core
+    @EnvironmentObject var meter:TrafficData
+    @EnvironmentObject var nav:Navigation
+    @ViewState private var route=""
+    @ViewState private var network=""
+    @ViewState private var dimension=""
+    @ViewState private var order=""
+    @ViewState private var ascending=false
+    @ViewState private var selected=0
+    @ViewState private var closeID=0
+    @ViewState private var offset=0
+    @ViewState private var serial=0
+    private let limit=100
+    var base:Fields {meter.snapshot.string("section")=="connections" ? meter.snapshot:[:]}
+    var aggregated:Bool {!dimension.isEmpty}
+    var count:Int {base.number(aggregated ? "groupCount":"matches")}
+    var search:String {nav.connectionSearch}
+    var context:[String] {[route,network,dimension,order,String(ascending)]}
+    var body:some View {
+        let rows=base.rows(aggregated ? "groups":"connections")
+        VStack(alignment:.leading,spacing:13) {
+            HStack(spacing:10) {
+                FinderField("搜索应用、域名、IP、规则或节点",$nav.connectionSearch)
+                Options("出口",$route,[("","全部出口"),("DIRECT","直连"),("PROXY","代理"),("VPN","企业 VPN")],114)
+                Options("协议",$network,[("","协议"),("tcp","TCP"),("udp","UDP")],89)
+                Options("聚合方式",$dimension,[("","不聚合"),("app","按应用"),("target","按目标"),("node","按节点"),("feed","按订阅"),("group","按策略"),("rule","按规则"),("exit","按出口"),("network","按协议")],107)
+                Options("排序",$order,sorts,105)
+                IconButton(ascending ? "arrow.up":"arrow.down",ascending ? "升序":"降序"){ascending.toggle()}
+            }
+            if aggregated {
+                HeaderLine {
+                    Text("聚合项").cell()
+                    Text("连接数").cell(80,.trailing)
+                    Text("下载").cell(96,.trailing)
+                    Text("上传").cell(96,.trailing)
+                    Text("总流量").cell(100,.trailing)
+                }
+            } else {
+                HeaderLine {
+                    Text("应用").cell(108)
+                    Text("目标与协议").cell()
+                    Text("实际出口").cell(132)
+                    Text("时长").cell(76,.trailing)
+                    Text("下载 / 上传").cell(99,.trailing)
+                    Text("").cell(24)
+                }
+            }
+            if rows.isEmpty {
+                if meter.snapshot.number("active")==0 {
+                    EmptyState("arrow.left.arrow.right","暂无活跃连接",core.networkActive ? "接管的应用发起请求后，连接会显示在这里。":"在总览开启系统代理或 TUN 后查看应用连接。","查看总览"){nav.page = .overview}
+                } else {
+                    EmptyState("magnifyingglass","没有匹配的连接","可调整目标、协议或出口。","清除筛选"){route="";network="";nav.connectionSearch=""}
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(spacing:1) {
+                        ForEach(rows,id:\.connectionKey) {r in
+                            if aggregated { aggregate(r) }
+                            else { connection(r) }
+                        }
+                    }
+                }.id(offset).frame(minHeight:112)
+            }
+            HStack {
+                Text(aggregated ? "共 \(base.number("matches")) 个匹配连接" : "选择一条连接查看命中规则与实际出口。").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                Spacer()
+                PageBar(start:offset,count:limit,total:count){offset=$0;query()}
+            }
+            if !aggregated,let r=rows.first(where:{$0.number("id")==selected}) {
+                Hairline()
+                detail(r)
+            }
+        }
+        .onAppear{query()}
+        .onChange(of:context){offset=0;query()}
+        .onChange(of:dimension){order="";selected=0}
+        .onChange(of:search){offset=0;query(delay:true)}
+        .onChange(of:count){if count<=offset && offset>0 {offset=max(0,(count-1)/limit*limit);query()}}
+        .alert("关闭选中的连接？",isPresented:Binding(get:{closeID>0},set:{if !$0{closeID=0}})) {
+            Button("取消",role:.cancel){}
+            Button("关闭连接",role:.destructive){core.send("close",["connection":closeID])}
+        } message:{Text("连接会立即中断，应用可能自行重新连接。")}
+    }
+    var sorts:[(String,String)] {
+        let both=[("bytes","总流量"),("up","上传"),("down","下载")]
+        if aggregated {return [("","总流量"),("count","连接数"),("up","上传"),("down","下载")]}
+        return [("","建立时间"),("duration","时长"),("app","应用"),("host","域名"),("port","端口")]+both
+    }
+    func query(delay:Bool=false) {
+        serial &+= 1
+        let expected=serial
+        DispatchQueue.main.asyncAfter(deadline:.now()+(delay ? 0.15:0)){
+            guard serial==expected else {return}
+            nav.observe(.connections,["search":String(search.clean.prefix(62)),"sort":order,"exit":route,"network":network,"group":dimension,"ascending":ascending,"limit":limit,"offset":offset])
+        }
+    }
+    func aggregate(_ r:Fields)->some View {
+        HStack(spacing:12) {
+            Text(core.groupName(r.string("key"),dimension)).cell()
+            Text(String(r.number("count"))).cell(80,.trailing)
+            Text(Format.size(r.number("down"))).foregroundStyle(Ink.blue).cell(96,.trailing)
+            Text(Format.size(r.number("up"))).foregroundStyle(Ink.teal).cell(96,.trailing)
+            Text(Format.size(r.bytes)).cell(100,.trailing)
+        }.rowsStyle()
+    }
+    func connection(_ r:Fields)->some View {
+        let id=r.number("id")
+        let host=r.string("host").isEmpty ? r.string("ip"):r.string("host")
+        let app=r.string("process").isEmpty ? "未识别":r.string("process")
+        let ip=r.string("host").isEmpty ? "":r.string("ip")
+        let subtitle=[r.string("network").uppercased()+" · "+String(r.number("port")),ip].filter{!$0.isEmpty}.joined(separator:" · ")
+        return HStack(spacing:12) {
+            Text(app).cell(108).help(app)
+            NameDetail(host,subtitle).cell()
+            NameDetail(core.exitName(r),core.sourceName(r.string("source")),r.string("exit")=="VPN" ? Ink.teal:Ink.primary).cell(132)
+            Text(Format.elapsed(r.number("started"))).font(TypeScale.note.font).cell(76,.trailing)
+            VStack(alignment:.trailing,spacing:3) {
+                Text("↓ "+Format.size(r.number("down"))).foregroundStyle(Ink.blue)
+                Text("↑ "+Format.size(r.number("up"))).foregroundStyle(Ink.teal)
+            }.font(TypeScale.note.font).cell(99,.trailing)
+            IconButton("xmark.circle","关闭这条连接"){closeID=id}.cell(24)
+        }.rowsStyle(selected==id).onTapGesture{selected = selected==id ? 0:id}
+        .contextMenu {
+            Button("查看详情"){selected=id}
+            Button("按当前规则重新预判…"){nav.test(example(r))}
+            Button("关闭这条连接…",role:.destructive){closeID=id}
+        }
+    }
+    func example(_ r:Fields)->Fields {
+        ["host":r.string("host").isEmpty ? r.string("ip"):r.string("host"),"network":r.string("network"),"port":r.number("port"),"process":r.string("process")]
+    }
+    func detail(_ r:Fields)->some View {
+        VStack(alignment:.leading,spacing:9) {
+            HStack {
+                GroupTitle("连接详情",Format.kind(r.string("ingress"))+" · "+Format.kind(r.string("network"))+" · 端口 \(r.number("port"))")
+                Spacer()
+                LinkButton("再测规则"){nav.test(example(r))}
+                IconButton("xmark","收起详情"){selected=0}
+            }
+            HStack {
+                Pair("应用进程",r.string("process"))
+                Pair("域名",r.string("host"))
+                Pair("IP",r.string("ip").isEmpty ? "远端解析或未知":r.string("ip"))
+            }
+            HStack {
+                Pair("命中规则",r.string("rule"))
+                Pair("策略目标",core.rowName(r.string("group")))
+                Pair("实际出口",core.exitName(r))
+                Pair("所属订阅",core.rowName(r.string("feed")))
+            }
+        }
+    }
+}
+private extension Dictionary where Key==String,Value==Any {
+    var connectionKey:String {self["id"]==nil ? "g:"+string("key"):"c:"+String(number("id"))}
+}

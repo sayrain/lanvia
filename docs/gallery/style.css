@@ -1,0 +1,32 @@
+@font-face{font-family:"Google Sans";font-weight:400 700;src:url("../../assets/Fonts/GoogleSans.ttf") format("truetype")}
+:root{color-scheme:light dark;--paper:#fff;--ink:#172232;--soft:#4d5e73;--rule:#dce4eb;--accent:#005ac5;--sky:#e9eef5;--tint:#dbebfc}
+@media(prefers-color-scheme:dark){:root{--paper:#1c2026;--ink:#eaf0f6;--soft:#a8b7cb;--rule:#343d49;--accent:#70b4ff;--sky:#111418;--tint:#1a3857}}
+*{box-sizing:border-box}
+body,button,select{font:13px/1.5 "Google Sans","PingFang SC",sans-serif;color:var(--ink);font-variant-numeric:tabular-nums}
+body{margin:0;background:var(--paper)}
+button,select{background:var(--paper);cursor:pointer;border-radius:7px;padding:5px 12px;border:1px solid var(--rule)}
+button:disabled{opacity:.45;cursor:default}
+button:hover:not(:disabled),button[aria-pressed=true]{background:var(--tint);color:var(--accent)}
+select{margin-left:12px}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+header,.tools,footer,label{display:flex;align-items:center;gap:10px}
+header{border-bottom:1px solid var(--rule);padding:14px 3.5vw}
+header strong{font-size:17px}
+header>p{margin-left:auto;text-align:right;max-width:55%}
+p,#version{margin:0;color:var(--soft);font-size:12px}
+main{margin:auto;padding:0 3.5vw 14px;max-width:1990px}
+.tools{flex-wrap:wrap;padding:18px 0;gap:14px}
+.tools label{margin-right:auto}
+.tools div{display:flex;gap:4px}
+.sheet{border-radius:12px;overflow:hidden;border:1px solid var(--rule)}
+#figures{padding:24px;display:flex;gap:20px;align-items:stretch;justify-content:safe center;overflow:auto;background:var(--sky);min-height:min(58vh,510px)}
+figure{display:flex;flex-direction:column;min-width:0;gap:16px;align-items:center;justify-content:center;margin:0}
+figure img{display:block;max-width:100%;max-height:max(52vh,320px);width:auto;height:auto;border-radius:9px;box-shadow:0 3px 16px #1124351c,0 0 0 1px #11243514}
+figure a{max-width:100%}
+.original figure{flex-shrink:0}
+.original img{max-height:none;max-width:none}
+figcaption{font-size:12px;color:var(--soft)}
+footer{padding:13px 20px;justify-content:space-between;text-align:center}
+.hint{margin-top:14px}
+@media(max-width:760px){#figures{flex-direction:column;padding:16px}header>p{max-width:45%}.tools{gap:8px}.tools label{width:100%}select{flex:auto;min-width:0}header{gap:7px}button{padding:5px 10px}.original figure{align-items:flex-start}}

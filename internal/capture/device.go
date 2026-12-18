@@ -1,0 +1,270 @@
+package capture
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"lanvia/internal/catalog"
+	"lanvia/internal/forward"
+	"lanvia/internal/policy"
+)
+
+var (
+	Permission  = errors.New("tun_permission")
+	Conflict    = errors.New("tun_conflict")
+	Resolver    = errors.New("tun_resolver")
+	Lost        = errors.New("tun_lost")
+	Unsupported = errors.New("tun_unavailable")
+)
+
+// A socket and its temporary system configuration belong to the same lease.
+// Request may open the interface, but only Commit is allowed to install routes.
+type Device interface {
+	io.ReadWriteCloser
+	Name() string
+	Underlay() Physical
+	Commit() error
+	Lost() <-chan struct{}
+}
+
+type Physical struct {
+	V4, V6 int
+	DNS    []netip.Addr
+	Local  []netip.Prefix
+	Bind   func(context.Context, int, string, netip.AddrPort) (net.Conn, error)
+}
+
+func (p Physical) index(a netip.Addr) int {
+	if a.Unmap().Is4() {
+		return p.V4
+	}
+	return p.V6
+}
+
+func (p Physical) Check(table policy.CaptureRanges) error {
+	if p.Bind == nil || p.V4 < 0 || p.V6 < 0 || p.V4 == 0 && p.V6 == 0 {
+		return Unsupported
+	}
+	if len(p.DNS) < 1 || len(p.DNS) > 8 {
+		return Resolver
+	}
+	for _, a := range p.DNS {
+		if !a.IsGlobalUnicast() || a.Zone() != "" || Synthetic(a) || p.index(a) == 0 {
+			return Resolver
+		}
+	}
+	for _, prefix := range p.Local {
+		if !prefix.IsValid() || prefix.Overlaps(fake4) || prefix.Overlaps(fake6) || table.Conflicts(prefix) {
+			return Conflict
+		}
+	}
+	if table.Conflicts(fake4) || table.Conflicts(fake6) {
+		return Conflict
+	}
+	return nil
+}
+
+// The gateway, node connections, subscription transport and resolver must
+// leave through a physical interface. Never fall back to a default dialer.
+func (p Physical) network() catalog.Network {
+	numeric := func(ctx context.Context, proto string, ep netip.AddrPort) (net.Conn, error) {
+		a := ep.Addr().Unmap()
+		if !ep.IsValid() || ep.Port() == 0 || a.Zone() != "" || !a.IsGlobalUnicast() || Synthetic(a) || p.index(a) == 0 {
+			return nil, Conflict
+		}
+		if strings.HasPrefix(proto, "udp") {
+			proto = "udp"
+		} else if strings.HasPrefix(proto, "tcp") {
+			proto = "tcp"
+		} else {
+			return nil, Conflict
+		}
+		if a.Is4() {
+			proto += "4"
+		} else {
+			proto += "6"
+		}
+		return p.Bind(ctx, p.index(a), proto, netip.AddrPortFrom(a, ep.Port()))
+	}
+	resolve := func(ctx context.Context, host string) ([]netip.Addr, error) {
+		canonical, err := policy.Name(host)
+		if err != nil {
+			return nil, Resolver
+		}
+		if a, e := netip.ParseAddr(canonical); e == nil {
+			return []netip.Addr{a.Unmap()}, nil
+		}
+		for _, dns := range p.DNS {
+			r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, netw, _ string) (net.Conn, error) {
+				return numeric(ctx, netw, netip.AddrPortFrom(dns, 53))
+			}}
+			part, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+			ips, e := r.LookupNetIP(part, "ip", canonical+".")
+			cancel()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if e != nil || len(ips) == 0 {
+				continue
+			}
+			filtered := ips[:0]
+			for _, a := range ips {
+				a = a.Unmap()
+				if !a.IsGlobalUnicast() || Synthetic(a) || a.Zone() != "" {
+					return nil, Resolver
+				}
+				if p.index(a) > 0 {
+					filtered = append(filtered, a)
+				}
+			}
+			if len(filtered) > 0 {
+				return filtered, nil
+			}
+		}
+		return nil, Resolver
+	}
+	return catalog.Network{Lookup: resolve, Dial: func(ctx context.Context, network, endpoint string) (net.Conn, error) {
+		if ap, err := netip.ParseAddrPort(endpoint); err == nil {
+			return numeric(ctx, network, ap)
+		}
+		host, port, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			return nil, Conflict
+		}
+		addr, e := netip.ParseAddrPort("127.0.0.1:" + port)
+		if e != nil || addr.Port() == 0 {
+			return nil, Conflict
+		}
+		ips, e := resolve(ctx, host)
+		if e != nil {
+			return nil, e
+		}
+		for _, ip := range ips {
+			if conn, e := numeric(ctx, network, netip.AddrPortFrom(ip, addr.Port())); e == nil {
+				return conn, nil
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		return nil, forward.Unavailable
+	}}
+}
+
+type Session struct {
+	device Device
+	stack  *Stack
+	names  *Names
+	stop   sync.Once
+	done   chan struct{}
+}
+
+func Prepare(d Device, router *forward.Router, names *Names, owner LookupProcess) (*Session, error) {
+	if err := d.Underlay().Check(router.CaptureRanges()); err != nil {
+		d.Close()
+		return nil, err
+	}
+	if names == nil {
+		names = NewNames()
+	}
+	stack, err := New(router, names, owner)
+	if err != nil {
+		d.Close()
+		return nil, Unsupported
+	}
+	s := &Session{device: d, stack: stack, names: names, done: make(chan struct{})}
+	go s.read()
+	go s.write()
+	go func() {
+		select {
+		case <-s.done:
+		case <-d.Lost():
+			s.Close()
+		}
+	}()
+	return s, nil
+}
+func (s *Session) Name() string                           { return s.device.Name() }
+func (s *Session) Network() catalog.Network               { return s.device.Underlay().network() }
+func (s *Session) Lookup(a netip.Addr) string             { return s.names.lookup(a) }
+func (s *Session) Check(table policy.CaptureRanges) error { return s.device.Underlay().Check(table) }
+func (s *Session) Done() <-chan struct{}                  { return s.done }
+func (s *Session) Commit() error {
+	if err := s.device.Commit(); err != nil {
+		s.Close()
+		return err
+	}
+	select {
+	case <-s.done:
+		return Lost
+	default:
+		return nil
+	}
+}
+func (s *Session) Close() {
+	s.stop.Do(func() {
+		s.device.Close()
+		s.stack.Close()
+		close(s.done)
+	})
+}
+
+// Apple's utun datagrams carry a 32-bit address family in network byte order.
+func family(data []byte) uint32 {
+	if len(data) < 20 {
+		return 0
+	}
+	if data[0]>>4 == 4 {
+		return 2
+	}
+	if data[0]>>4 == 6 && len(data) >= 40 {
+		return 30
+	}
+	return 0
+}
+func (s *Session) read() {
+	defer s.Close()
+	buf := make([]byte, 65535+4)
+	for {
+		n, err := s.device.Read(buf)
+		if err != nil || n == 0 {
+			return
+		}
+		if n < 24 {
+			continue
+		}
+		packet := buf[4:n]
+		if tag := family(packet); tag == 0 || binary.BigEndian.Uint32(buf[:4]) != tag {
+			continue
+		}
+		if err := s.stack.Inject(packet); errors.Is(err, os.ErrClosed) {
+			return
+		}
+	}
+}
+func (s *Session) write() {
+	defer s.Close()
+	buf := make([]byte, 65535+4)
+	for {
+		n, err := s.stack.Packet(buf[4:])
+		if err != nil {
+			return
+		}
+		f := family(buf[4 : 4+n])
+		if f == 0 {
+			continue
+		}
+		binary.BigEndian.PutUint32(buf[:4], f)
+		if written, err := s.device.Write(buf[:n+4]); err != nil || written != n+4 {
+			return
+		}
+	}
+}

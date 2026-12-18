@@ -1,0 +1,30 @@
+[
+  {
+    "name": "v2fly/domain-list-community",
+    "version": "a66d7331c93a0268eb9517b57ca288d1e05f9722",
+    "license": "MIT",
+    "date": "2026-12-17",
+    "processed": "2026-12-18",
+    "source": "https://codeload.github.com/v2fly/domain-list-community/tar.gz/a66d7331c93a0268eb9517b57ca288d1e05f9722",
+    "sha256": "40ecbabf903b271a9c79eacdcd7573c4cee30c2804beb93268c16430ee549a51",
+    "output": "cn-domains.txt",
+    "entries": 8690,
+    "skipped": 3,
+    "transformation": "Flatten cn. Evaluate include attributes. Keep ASCII suffixes and exact names. Exclude !cn, regex, keywords, and duplicates.",
+    "outputSha256": "d282c35f35020de2414557316849205350292d02bd9f9abfbfe55e2504751d63"
+  },
+  {
+    "name": "gaoyifan/china-operator-ip",
+    "version": "7d63891590b4c2547c00cdaacc9870c8f2f42599",
+    "license": "MIT",
+    "licenseUrl": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/74030c39ae554571790a62302d8e706cb2843d55/LICENSE",
+    "date": "2026-12-17",
+    "processed": "2026-12-18",
+    "source": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/7d63891590b4c2547c00cdaacc9870c8f2f42599/china46.txt",
+    "sha256": "820822c56e273e27c5814f4e309aaa84ed6dc4a60e94831612ba536ec8d1b42d",
+    "output": "cn-prefixes.txt",
+    "entries": 5423,
+    "transformation": "Validate IPv4 and IPv6, remove duplicates and sort.",
+    "outputSha256": "802b5d50d49876911f18ec9900be9deba50d427d6dfe9dece03d30f7b325b44e"
+  }
+]

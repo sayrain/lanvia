@@ -1,0 +1,46 @@
+# Lanvia（岚渡）0.9.2
+
+![叠岚原版图标](assets/App/Lanvia.iconset/icon_32x32@2x.png)
+
+Apple Silicon 版 macOS 网络客户端。日常按本地规则和订阅分流。在外需要内网时手动连接企业 VPN，连接成功才把匹配的公司目标交给隧道。首页只保留「系统代理」与「TUN」两个接管开关。
+
+**[下载 macOS ARM64 安装包](https://github.com/sayrain/lanvia/releases/download/v0.9.2/Lanvia-0.9.2-arm64.dmg)**　·　[版本说明、源码、离线依赖和校验值](https://github.com/sayrain/lanvia/releases/tag/v0.9.2)
+
+适用于 macOS 15 及以上的 Apple Silicon Mac。当前为试用版，应用使用 ad hoc 临时签名，尚无 Developer ID 签名和 Apple 公证，macOS 可能阻止启动或服务注册。企业网关兼容性、系统代理和特权 TUN 的实际接管仍待现场验证。
+
+**0.9.2 起支持[启动自动更新](docs/UPDATES.md)。** 首次安装或从旧版升级，先把应用复制到有写入权限的「应用程序」目录。以后打开应用时会检查本仓库的正式版本，发现新版后自动下载、验签、安装并重启。正在使用网络接管、VPN 或编辑配置时会等待。可在设置中关闭，不收集遥测。
+
+## 国外网站走哪个节点
+
+「分流预览」用具体的域名与 IP 演算当前规则。下图中，国外网站示例选中了订阅里的大阪节点，国内和局域网示例直连。不同订阅、例外规则或策略组选择会改变结果。点「查域名或 IP」离线预判，点「实际连接」确认已接管请求的最终出口。
+
+![原生总览，来自隔离模拟数据](docs/gallery/frames/full-overview.png)
+
+## 菜单栏
+
+![系统下拉菜单，使用模拟订阅](docs/gallery/frames/panel.png) ![深色下拉菜单](docs/gallery/frames/dark-panel.png)
+
+按一下图标，在图标下方查看速率、选择节点、切换系统代理或 TUN。关闭主窗口后也可以连接 VPN 和输入动态口令。菜单由 macOS 定位，按 Esc 收起。
+
+## 开始使用
+
+1. 按[安装与卸载](docs/INSTALL.md)核对交付文件。0.9.1 及更早版本需手动安装一次。初次启动不改系统代理、DNS、路由或登录项，不注册网络服务。
+2. 在「订阅」选择自己的 Clash 文件或 HTTPS 订阅，检查兼容性预览与当前策略。「分流规则」可单独导入规则并映射到已有策略组。保存不会修改源文件。
+3. 在「企业 VPN」添加 HTTPS 网关，核对证书信任及公司范围。可直接连接，在应用内输入账号密码。网关要求时才弹出手动口令框。无需长期 TOTP 密钥。
+4. 仅经过 Lanvia 的流量使用上述分流。启用接管前须先核对当前网络和其他客户端，详见[使用方法与示例](docs/USAGE.md)。**VPN 未连接或断开后，普通规则可能把公司域名交给外部解析器或订阅节点。** 如某个目标绝不能经过订阅节点，请为它添加明确的本地规则。
+5. 在「窗口」菜单选择 80% 至 150% 的等比例缩放，⌘+ 放大，⌘− 缩小，⌘0 复原。⌘1 至 ⌘9 切换页面，⌘, 打开设置。关闭主窗口仍可从菜单栏操作，⌘Q 退出。
+
+[原生窗口浅深色对照](docs/gallery/index.html#otp-input) · [交互原型](design/index.html) · [设计取舍与调研](design/README.md)
+
+## 验收和维护
+
+|需要了解|文档|
+|---|---|
+|版本与当前能力|[更新记录](CHANGELOG.md) · [六阶段记录](docs/PLAN.md) · [实测和未验证项目](docs/TEST-REPORT.md)|
+|数据、权限和风险|[安全、隐私与通信清单](docs/SECURITY.md) · [只读源码审查](docs/REFERENCE-AUDIT.md)|
+|技术边界|[架构及协议差异](docs/ARCHITECTURE.md) · [开发、离线构建与测试](docs/DEVELOPMENT.md)|
+|来源与分发|[来源与复用记录](THIRD_PARTY.md) · [依赖声明](docs/ThirdPartyNotices.txt) · [SBOM](docs/SBOM.cdx.json) · [发布前检查](docs/RELEASE-CHECKLIST.md)|
+
+交付目录包含应用、只读 DMG、源码压缩包、离线 Go 模块包和 `SHA256SUMS`。源码树从 `make GOPROXY=off build` 构建，首次构建前须按开发文档装入随附模块。构建不要求 Git 或参考源码。
+
+应用代码按 [GPL-3.0-only](LICENSE) 提供。第三方模块、字体与规则数据遵循各自许可。本项目为独立实现，与其他客户端及 VPN 厂商无官方关系。

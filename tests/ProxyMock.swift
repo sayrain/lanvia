@@ -1,0 +1,33 @@
+import Foundation
+
+// Linked only by the guard lifecycle test. Never calls SystemConfiguration.
+final class NetworkSettings {
+    static var directory:URL {
+        let base=FileManager.default.currentDirectoryPath
+        precondition(URL(fileURLWithPath:base).lastPathComponent.hasPrefix("lanvia-guard-test-"))
+        return URL(fileURLWithPath:base)
+    }
+    private let file = directory.appendingPathComponent("fixture.plist")
+    init() throws {}
+    func read() throws -> Values {
+        try PropertyListSerialization.propertyList(from:Data(contentsOf:file),format:nil) as! Values
+    }
+    func save(_ settings:Values) throws {
+        try PropertyListSerialization.data(fromPropertyList:settings,format:.binary,options:0).write(to:file,options:.atomic)
+    }
+    func enable(port:Int,journal:RecoveryJournal)throws->ProxyLease {
+        if journal.exists {throw ProxyIssue.recovery}
+        let (lease,next)=try ProxyLease.plan(service:"mock",port:port,current:read())
+        try journal.write(lease)
+        try save(next)
+        return lease
+    }
+    func restore(_ lease:ProxyLease,journal:RecoveryJournal)throws->Bool {
+        let result=try lease.restore(service:"mock",current:read())
+        if FileManager.default.fileExists(atPath:"refuse") {throw ProxyIssue.permission}
+        try save(result.value ?? [:])
+        try journal.remove()
+        return result.changed
+    }
+    func stillActive(_ lease:ProxyLease) -> Bool {lease.intact((try? read()) ?? [:])}
+}

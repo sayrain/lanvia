@@ -1,0 +1,25 @@
+/.build/
+/dist/
+.DS_Store
+*.p12
+*.key
+*.mobileprovision
+*.provisionprofile
+.env*
+*.xcuserstate
+xcuserdata/
+__pycache__/
+*.log
+*.local.json
+*.private
+node_modules/
+*.dmg
+*.app/
+
+# Never include local signing material or a prepared release folder.
+*.ed25519
+*.pem
+*.cer
+*.privatekey
+/private/
+/release/

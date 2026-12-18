@@ -1,0 +1,21 @@
+﻿VPN,TUN 与系统代理,资源名称
+未连接,均关闭,Lanvia-VPN-off-no-routing-Template
+未连接,TUN,Lanvia-VPN-off-tun-Template
+未连接,系统代理,Lanvia-VPN-off-system-proxy-Template
+未连接,TUN + 系统代理,Lanvia-VPN-off-tun-system-proxy-Template
+已连接,均关闭,Lanvia-VPN-connected-no-routing-Template
+已连接,TUN,Lanvia-VPN-connected-tun-Template
+已连接,系统代理,Lanvia-VPN-connected-system-proxy-Template
+已连接,TUN + 系统代理,Lanvia-VPN-connected-tun-system-proxy-Template
+连接中,均关闭,Lanvia-VPN-connecting-no-routing-Template
+连接中,TUN,Lanvia-VPN-connecting-tun-Template
+连接中,系统代理,Lanvia-VPN-connecting-system-proxy-Template
+连接中,TUN + 系统代理,Lanvia-VPN-connecting-tun-system-proxy-Template
+等待动态口令,均关闭,Lanvia-VPN-otp-no-routing-Template
+等待动态口令,TUN,Lanvia-VPN-otp-tun-Template
+等待动态口令,系统代理,Lanvia-VPN-otp-system-proxy-Template
+等待动态口令,TUN + 系统代理,Lanvia-VPN-otp-tun-system-proxy-Template
+连接异常,均关闭,Lanvia-VPN-error-no-routing-Template
+连接异常,TUN,Lanvia-VPN-error-tun-Template
+连接异常,系统代理,Lanvia-VPN-error-system-proxy-Template
+连接异常,TUN + 系统代理,Lanvia-VPN-error-tun-system-proxy-Template

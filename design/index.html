@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; font-src 'self' file:; img-src 'self' file: data:; style-src 'self' 'unsafe-inline'; connect-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'">
+<title>Lanvia（岚渡）· 交互原型</title>
+<link rel="icon" href="../assets/App/Lanvia.iconset/icon_32x32@2x.png">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<header class="simulator" aria-label="原型演示工具">
+  <div><strong>Lanvia</strong><span>交互原型 · 全部为示例数据</span></div>
+  <div>
+    <button data-act="fault" title="切换故障模拟" id="fault">模拟断线</button>
+    <button data-act="demo" title="打开演示口令窗">口令窗</button>
+    <button data-act="theme" id="theme">外观</button>
+    <div class="vline"></div>
+    <button data-act="menu" id="menubtn" title="菜单栏" aria-haspopup="menu"></button>
+  </div>
+</header>
+<div class="backdrop">
+  <div class="window">
+    <aside id="sidebar"></aside>
+    <main>
+      <div id="toolbar"></div>
+      <div id="content"></div>
+    </main>
+  </div>
+  <button id="reopen" data-act="show" hidden>打开 Lanvia</button>
+</div>
+<div id="popover" hidden></div>
+<dialog id="modal"></dialog>
+<div id="toast" role="status" hidden></div>
+<script src="./app.js"></script>
+</body>
+</html>
