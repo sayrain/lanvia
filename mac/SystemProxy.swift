@@ -14,18 +14,18 @@ final class ProxyControl {
 
     init(_ receive: @escaping (String, Bool) -> Void) { self.receive = receive }
 
-    func start(port: Int, recovery: Bool) throws {
+    func start(port: Int, recovery: Bool, authorization: String, masterKey: String) throws {
         #if LANVIA_QA
         // The QA application never launches a network settings process.
         throw Vault.Issue.access
         #else
-        let master = try Vault.master(create:false)
-        guard let data = Data(base64Encoded:master) else { throw Vault.Issue.access }
+        guard let data = Data(base64Encoded:masterKey) else { throw Vault.Issue.access }
         let secret = HKDF<SHA256>.deriveKey(inputKeyMaterial:SymmetricKey(data:data),
             info:Data("Lanvia proxy journal key v1".utf8),outputByteCount:32)
         let key = secret.withUnsafeBytes { Data($0).base64EncodedString() }
         var line = try JSONSerialization.data(withJSONObject:[
-            "op":recovery ? "recover" : "enable","port":port,"api":Brand.api,"key":key
+            "op":recovery ? "recover" : "enable","port":port,"api":Brand.api,"key":key,
+            "authorization":authorization
         ] as Fields)
         line.append(10)
         task.executableURL = try Component.proxy.verifiedURL()
@@ -78,16 +78,58 @@ extension Core {
         #endif
     }
     func setSystemProxy(_ enabled:Bool, recover:Bool = false) {
-        guard ready, !proxyChanging else { issue = Message.text("busy"); return }
+        guard ready, !proxyChanging, !tunChanging else { issue = Message.text("busy"); return }
         if !enabled && !recover {
+            if state.bool("sysProxy") {
+                proxyViaService = true
+                proxyChanging = true
+                send("sysProxy", ["on": false]) { [weak self] _ in
+                    self?.proxyViaService = false
+                    self?.proxyChanging = false
+                    self?.updated?()
+                }
+                return
+            }
             releaseProxy()
             return
         }
-        guard proxyGuard == nil else {return}
+        guard proxyGuard == nil, !state.bool("sysProxy") else {return}
         if !recover && hasRecovery {issue = Message.text("proxy_recovery");return}
         if recover && !hasRecovery {return}
+        // 系统代理不依赖后台网络服务：仅当服务已就绪且签名匹配时优先复用以实现免密切换，
+        // 若服务未注册、未就绪或升级后签名待刷新，则静默自动回退独立 ProxyGuard，绝不强迫用户注册网络服务。
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        if !recover {
+            inspectService()
+            if serviceState == "enabled", (try? Component.network.verifiedURL()) != nil {
+                clearMessages()
+                proxyViaService = true
+                proxyChanging = true
+                send("sysProxy", ["on": true, "digest": Component.network.digest]) { [weak self] frame in
+                    guard let self else {return}
+                    self.proxyViaService = false
+                    self.proxyChanging = false
+                    if let code = frame["error"] as? String {
+                        if ["tun_identity", "tun_service_down", "proxy_failed"].contains(code) {
+                            self.issue = ""
+                            self.startProxyViaGuard(recover: false)
+                            return
+                        }
+                        self.issue = Message.text(code)
+                    }
+                    self.updated?()
+                }
+                return
+            }
+        }
+        #endif
+        startProxyViaGuard(recover: recover)
+    }
+
+    private func startProxyViaGuard(recover: Bool) {
         persist { [weak self] in
-            guard let self, self.ready, self.proxyGuard == nil, !self.proxyChanging else {return}
+            guard let self, self.ready, self.proxyGuard == nil, !self.proxyChanging, !self.tunChanging else {return}
+            self.proxyViaService = false
             self.proxyChanging=true
             if !recover && self.proxy.isEmpty {
                 self.send("proxy",["on":true]) { [weak self] frame in
@@ -113,6 +155,14 @@ extension Core {
             stopListenerIfReleased()
             return
         }
+        let token: String
+        do { token = try networkAuthorization() }
+        catch {
+            proxyChanging=false
+            stopListenerIfReleased()
+            issue=Message.text("proxy_permission")
+            return
+        }
         let guardProcess = ProxyControl { [weak self] code, done in
             guard let self else {return}
             self.systemProxy = code == "on" && !done
@@ -131,7 +181,8 @@ extension Core {
             }
         }
         do {
-            try guardProcess.start(port:port,recovery:recover)
+            let master = try cachedMasterKey()
+            try guardProcess.start(port:port,recovery:recover,authorization:token,masterKey:master)
             self.proxyGuard = guardProcess
             self.proxyChanging = true
         } catch {

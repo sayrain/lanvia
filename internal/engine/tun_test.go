@@ -165,3 +165,87 @@ func TestTunnelTransaction(t *testing.T) {
 		})
 	}
 }
+
+type fakeProxyLease struct {
+	done    chan struct{}
+	changed atomic.Bool
+	closed  atomic.Int32
+}
+
+func (l *fakeProxyLease) Done() <-chan struct{} { return l.done }
+func (l *fakeProxyLease) Changed() bool         { return l.changed.Load() }
+func (l *fakeProxyLease) Close() error {
+	if l.closed.Add(1) == 1 {
+		close(l.done)
+	}
+	return nil
+}
+
+// 验证免密启动 TUN、VPN 已连接状态下热切 TUN，以及特权服务免密系统代理租约的启停与第三方变更回收。
+func TestPasswordlessTUNHotToggleAndDaemonProxy(t *testing.T) {
+	e := newEngine(t.TempDir(), func(event) {})
+	if err := e.start(""); err != nil {
+		t.Fatal(err)
+	}
+	defer e.close()
+	setupRouteVPN(e, nil)
+	startRouteVPN(t, e, "connected")
+
+	device := &fixtureDevice{lost: make(chan struct{}), closed: make(chan struct{})}
+	e.requestDevice = func(_ string, ticket []byte) (capture.Device, error) {
+		if len(ticket) != 0 {
+			t.Errorf("expected passwordless empty ticket, got %d bytes", len(ticket))
+		}
+		return device, nil
+	}
+	// VPN 已连接时直接免密热启 TUN，不应报 vpn.Busy，也不应断开已有 VPN。
+	if _, err := e.handle(command{Op: "tun", On: true, Digest: strings.Repeat("b", 40)}); err != deferred {
+		t.Fatalf("hot-enabling TUN while VPN connected failed: %v", err)
+	}
+	for e.tunChanging {
+		select {
+		case job := <-e.jobs:
+			job(e)
+		case <-time.After(2 * time.Second):
+			t.Fatal("TUN transition timed out")
+		}
+	}
+	if e.tunName() != device.Name() {
+		t.Fatalf("expected active TUN, got failure %q", e.tunFailure)
+	}
+	if state, link := e.vpn.Snapshot(); state.Phase != "connected" || link == nil {
+		t.Fatalf("VPN disconnected during hot TUN toggle: %+v", state)
+	}
+
+	// 测试特权服务免密系统代理开启、第三方篡改检测与关闭。
+	lease := &fakeProxyLease{done: make(chan struct{})}
+	var gotPort uint16
+	e.requestSysProxy = func(_ string, port uint16) (capture.SystemProxyLease, error) {
+		gotPort = port
+		return lease, nil
+	}
+	if _, err := e.handle(command{Op: "sysProxy", On: true, Digest: strings.Repeat("c", 40)}); err != deferred {
+		t.Fatalf("sysProxy enable failed: %v", err)
+	}
+	for e.sysProxyChanging {
+		select {
+		case job := <-e.jobs:
+			job(e)
+		case <-time.After(2 * time.Second):
+			t.Fatal("sysProxy transition timed out")
+		}
+	}
+	if e.sysProxy == nil || gotPort < 1024 || e.proxy == nil {
+		t.Fatalf("expected active daemon system proxy lease, port=%d", gotPort)
+	}
+	if _, err := e.handle(command{Op: "sysProxy", On: false}); err != nil {
+		t.Fatal(err)
+	}
+	if e.sysProxy != nil || e.proxy != nil || lease.closed.Load() != 1 {
+		t.Fatal("daemon system proxy did not cleanly restore and stop listener")
+	}
+	e.vpn.Disconnect()
+	if _, err := e.handle(command{Op: "tun", On: false}); err != nil {
+		t.Fatal(err)
+	}
+}

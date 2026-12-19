@@ -87,7 +87,7 @@ func TestSubscriptionCONNECTOnlyDisclosesAuthority(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RequestURI() != "/user/secret?token=mock" || r.UserAgent() != "Lanvia" {
+		if r.URL.RequestURI() != "/user/secret?token=mock" || r.UserAgent() != "ClashforWindows/0.20.39" {
 			t.Error("invalid request")
 		}
 		io.WriteString(w, "proxies: []")

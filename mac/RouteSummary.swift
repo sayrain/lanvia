@@ -1,4 +1,3 @@
-
 import SwiftUI
 
 /// Each preview is for a specific TCP destination, not a regional promise.
@@ -8,50 +7,37 @@ struct RoutePreview {
     let example,title,icon,host,output,detail,reason,rule,symbol,group:String
     let color:Color
     let destination:Fields
+    let candidate:String
     var isNode:Bool {symbol=="point.3.connected.trianglepath.dotted"}
     init(_ row:Fields,core:Core) {
         example=row.string("example")
-        let company=example=="company"
-        let on=core.phase == .connected
-        let meta=["international":("国外网站","globe"),"domestic":("国内网站","mappin.and.ellipse"),
-                  "lan":("局域网","desktopcomputer"),"company":("公司内网","building.2")][example]
+        let meta=["international":("国外网站示例","globe"),"domestic":("国内网站示例","mappin.and.ellipse"),
+                  "fallback":("其余流量","arrow.turn.down.right"),
+                  "lan":("局域网","desktopcomputer"),"company":("公司网络","building.2")][example]
         title=meta?.0 ?? "目标"
         icon=meta?.1 ?? "network"
         let d=row.object("destination")
         destination=d
         let address=d.string("host").isEmpty ? d.string("ip"):d.string("host")
-        host=address.isEmpty ? (core.current.isEmpty ? "未配置 VPN":core.activeProfile.label):address
-        let candidate=row.strings("candidates").first ?? ""
+        host=example=="fallback" ? (row.string("rule")=="MATCH" ? "未命中前面的规则":"内置默认规则"):address
+        candidate=row.strings("candidates").first ?? ""
         let target=row.string("target")
         let matched=row.string("rule")
         let node=core.index.entries[candidate] ?? [:]
-        let groupRow=core.index.entries[target] ?? [:]
-        let hasGroup = !groupRow.strings("members").isEmpty
-        group=hasGroup ? target:""
+        group=core.groupID(target)
         let provisional=row.bool("needsIP")
         let source=row.string("source")
         let origin=["local":"本地规则","system":"内置规则","company":"公司范围","gateway":"网关授权"][source] ?? "订阅规则"
-        let normal=["LAN":"局域网直连","DOMESTIC CN":"国内直连","DEFAULT":"默认策略",
+        let normal=["LAN":"局域网配置","DOMESTIC CN":"国内直连","DEFAULT":"默认出口",
                     "DIRECT":"直连模式","GLOBAL":"全局模式","MATCH":"其余流量"][matched] ?? origin
-        let why=hasGroup ? "策略组 · "+groupRow.label:normal
+        let chain=Array(row.strings("path").dropLast())
+        let why=group.isEmpty ? normal:(chain.isEmpty ? core.name(group):core.pathLabel(chain))
         let parts=matched.split(separator:" ",maxSplits:1)
-        let labels=["DOMAIN-SUFFIX":"域名后缀","DOMAIN":"域名","DOMAIN-KEYWORD":"关键词","IP-CIDR":"网段","IP-RANGE":"IP 范围","PROCESS-NAME":"进程","GEOIP":"IP 地区"]
+        let labels=["DOMAIN-SUFFIX":"域名后缀","DOMAIN":"域名","DOMAIN-KEYWORD":"关键词","IP-CIDR":"网段","IP-RANGE":"IP 范围","PROCESS-NAME":"进程","PROCESS-PATH":"进程路径","DST-PORT":"目标端口","NETWORK":"传输协议","GEOIP":"IP 地区"]
         let decoded=parts.count==2 ? (labels[String(parts[0])].map{$0+" "+parts[1]} ?? matched):matched
-        let sub=provisional ? "解析 IP 后可能变化":source=="system" ? "":matched=="MATCH" ? origin+" · 其余流量":decoded
+        let sub=provisional ? "解析 IP 后可能变化":matched=="MATCH" ? origin+" · MATCH":source=="system" ? "":decoded
         let prefix=provisional ? "预计":""
-        if company && address.isEmpty {
-            output=on ? "企业 VPN":"按分流规则"
-            detail=on ? "仅限公司网络范围":core.nodes.isEmpty || core.mode=="direct" ? "当前不走 VPN":"可直连或走订阅节点"
-            symbol=on ? "lock.fill":"arrow.triangle.branch"
-            color=on ? Ink.teal:Ink.primary
-            reason="VPN "+core.phase.label
-            rule=on ? "按授权范围访问":"连接后优先走 VPN"
-            return
-        }
-        if company {
-            reason="VPN "+core.phase.label
-            rule=provisional ? sub:why
-        } else if example=="international",candidate=="DIRECT",matched=="DEFAULT",core.nodes.isEmpty {
+        if example=="international",candidate=="DIRECT",matched=="DEFAULT",core.nodes.isEmpty {
             reason=core.feeds.isEmpty ? "未导入订阅":"暂无可用节点"
             rule=provisional ? sub:""
         } else {
@@ -80,61 +66,296 @@ struct RouteSummary:View {
     @EnvironmentObject var nav:Navigation
     var body:some View {
         let previews=core.state.rows("projections")
-        let rows=previews.contains{$0.string("example")=="company"} ? previews:previews+[["example":"company"]]
-        VStack(alignment:.leading,spacing:3) {
-            HStack(spacing:16) {
-                GroupTitle("分流预览",core.networkActive ? "按示例地址预判":"仅为示例，系统代理和 TUN 均已关闭")
+        let international = previews.first.map { RoutePreview($0, core: core) }
+        let domestic = previews.dropFirst().first.map { RoutePreview($0, core: core) }
+        let lan=previews.first{$0.string("example")=="lan"} ?? [:]
+        let mode=Format.kind(core.mode)+"模式"
+        let pad:CGFloat = compact ? 11 : 14
+        VStack(alignment:.leading,spacing:compact ? 10 : 12) {
+            HStack(spacing:12) {
+                GroupTitle("四路网络协同",mode+(core.networkActive ? " · 正在接管流量":" · 尚未开启接管"))
                 Spacer(minLength:0)
-                LinkButton("查域名或 IP"){nav.test()}
+                LinkButton("匹配测试"){nav.test()}
+                LinkButton("分流规则"){nav.rulesSource="";nav.page = .rules}
                 LinkButton("实际连接",arrow:true){nav.connectionSearch="";nav.page = .connections}
-            }.padding(.bottom,compact ? 4:10)
-            ForEach(rows,id:\.exampleKey) {row in
-                line(RoutePreview(row,core:core))
             }
-            if !core.lastError.isEmpty && core.phase == .error {Hint(core.lastError,true).padding(.top,5)}
-            if core.phase == .connected && !core.networkActive {Hint("VPN 已连接。开启系统代理或 TUN 后，Lanvia 才能接管应用流量。",true)}
+            // 2×2 四路 Bento 卡片矩阵：国外网站 / 国内网站 / 局域网 / 公司企业 VPN
+            LazyVGrid(columns:[GridItem(.flexible(),spacing:12),GridItem(.flexible(),spacing:12)],spacing:12) {
+                if let international {
+                    bentoRouteCard(international, pad: pad, allowQuickSwitch: true)
+                }
+                if let domestic {
+                    bentoRouteCard(domestic, pad: pad, allowQuickSwitch: false)
+                }
+                LANPreview(row:lan, pad: pad)
+                CompanyPreview(pad: pad)
+            }
+            if core.mode=="rule" && !core.fallback.isEmpty {
+                let row=RoutePreview(core.fallback.merging(["example":"fallback"]){_,new in new},core:core)
+                HStack(spacing:10) {
+                    Image(systemName:row.icon).font(.system(size:12,weight:.medium)).foregroundStyle(Ink.soft)
+                    Text("其余流量").font(TypeScale.name.font)
+                    Text(row.reason).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength:6)
+                    Image(systemName:row.symbol).font(.system(size:11)).foregroundStyle(row.color==Ink.primary ? Ink.soft:row.color)
+                    Text(row.output+" · "+row.detail).font(TypeScale.note.font).foregroundStyle(row.color).lineLimit(1).truncationMode(.middle)
+                    LinkButton("查看规则"){nav.rulesSource="";nav.page = .rules}
+                }.padding(.horizontal,12).padding(.vertical,8)
+                    .background(Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                    .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
+            }
+            if !core.lastError.isEmpty && core.phase == .error {Hint(core.lastError,true)}
+            if core.phase == .connected && !core.networkActive {Hint(NetworkSetup.connectedHint,true)}
         }
     }
-    func line(_ row:RoutePreview)->some View {
-        HStack(spacing:12){
-            HStack(spacing:10){
-                Image(systemName:row.icon).font(.system(size:15,weight:.medium)).foregroundStyle(Ink.soft)
-                    .frame(width:32,height:32).background(Ink.subtle,in:RoundedRectangle(cornerRadius:9))
-                NameDetail(row.title,row.host)
-            }.frame(minWidth:150,maxWidth:228,alignment:.leading)
-            HStack(spacing:9){
-                Image(systemName:row.symbol).frame(width:17).foregroundStyle(row.color==Ink.primary ? Ink.soft:row.color)
-                NameDetail(row.output,row.detail,row.color)
-            }.frame(minWidth:154,maxWidth:.infinity,alignment:.leading)
-            NameDetail(row.reason,row.rule,Ink.soft).frame(minWidth:128,maxWidth:195,alignment:.leading)
-            action(row).frame(width:86,alignment:.trailing)
-        }.frame(minHeight:compact ? 48:58)
-        .contentShape(Rectangle()).contextMenu {
+
+    @ViewBuilder private func bentoRouteCard(_ row:RoutePreview, pad:CGFloat, allowQuickSwitch:Bool)->some View {
+        let activeSelectGroup: Fields? = {
+            guard allowQuickSwitch else { return nil }
+            let gid = row.group.isEmpty ? core.firstGroup : row.group
+            guard !gid.isEmpty, let g = core.groups.first(where: { $0.id == gid }), g.string("kind") == "select" else { return nil }
+            return g
+        }()
+        VStack(alignment:.leading,spacing:8) {
+            HStack(spacing:9) {
+                Image(systemName:row.icon).font(.system(size:14,weight:.medium))
+                    .foregroundStyle(row.isNode ? Ink.blue : Ink.soft)
+                    .frame(width:28,height:28)
+                    .background((row.isNode ? Ink.blue : Ink.soft).opacity(0.11),in:RoundedRectangle(cornerRadius:8,style:.continuous))
+                VStack(alignment:.leading,spacing:1) {
+                    Text(row.title).font(TypeScale.emphasis.font).lineLimit(1)
+                    Text(row.host).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength:4)
+                if row.isNode && !row.candidate.isEmpty {
+                    Pill(core.latency(row.candidate), core.latencyColor(row.candidate))
+                } else {
+                    Pill(row.output, row.color == Ink.primary ? Ink.teal : row.color)
+                }
+            }
+            HStack(spacing:8) {
+                if let g = activeSelectGroup {
+                    let members = g.strings("members")
+                    ChoiceMenu(g.label, selection: Binding(get: { core.groupValue(g) }, set: { core.choose($0, in: g.id) }), value: row.detail) {
+                        ForEach(members.prefix(40), id: \.self) { id in
+                            Text(core.name(id)).tag(id)
+                        }
+                    }.frame(maxWidth:.infinity)
+                } else {
+                    VStack(alignment:.leading,spacing:2) {
+                        Text(row.output+" · "+row.detail).font(TypeScale.name.font).foregroundStyle(row.color).lineLimit(1).truncationMode(.middle)
+                        Text(row.rule.isEmpty ? row.reason : row.reason+" · "+row.rule).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                }
+                action(row).fixedSize()
+            }
+        }
+        .frame(maxWidth:.infinity,minHeight:compact ? 82 : 90,alignment:.topLeading)
+        .cardSurface(fill:Ink.subtle,border:row.isNode ? Ink.blue.opacity(0.28) : Ink.stroke,cornerRadius:12,padding:pad)
+        .contextMenu {
             if !row.destination.isEmpty {
                 Button("查看 \(row.host) 的匹配规则"){nav.test(row.destination)}
                 Button("筛选实际连接"){nav.connectionSearch=row.host;nav.page = .connections}
             }
-            if row.example=="company" {
-                Button("管理企业 VPN"){nav.page = .vpn}
-                Button("编辑公司网络范围…"){nav.edit(.company)}
-                if core.phase == .connected {Button("重新认证…"){nav.signIn(core.activeProfile,"reconnect")}}
-            } else {
-                Button("查看分流规则"){nav.page = .rules}
-            }
+            Button("查看分流规则"){nav.rulesSource="";nav.page = .rules}
         }
     }
+
     @ViewBuilder func action(_ row:RoutePreview)->some View {
-        if row.example=="company" {VPNAction()}
-        else if row.example=="international",core.nodes.isEmpty {
+        if !row.group.isEmpty || row.isNode {
+            LinkButton(row.group.isEmpty ? "节点":"策略"){
+                nav.inspectPolicy(group:row.group,node:row.candidate)
+            }
+        } else if row.example=="international" && core.nodes.isEmpty && core.mode != "direct" {
             LinkButton(core.feeds.isEmpty ? "导入订阅":"管理订阅"){
                 if core.feeds.isEmpty {nav.edit(.feed)} else {nav.page = .subscriptions}
             }
-        } else if row.isNode || !row.group.isEmpty || (row.example=="international" && core.mode=="direct") {
-            LinkButton(row.isNode ? "查看节点":"查看策略"){
-                nav.selectedGroup=row.group;nav.page = .proxy
-            }
         } else {
-            LinkButton("匹配详情"){nav.test(row.destination)}
+            LinkButton("详情"){nav.test(row.destination)}
+        }
+    }
+}
+
+/// A scope describes configuration. Only the details present dry runs for
+/// individual addresses, which may hit an explicit local rule or a VPN grant.
+struct LANPreview:View {
+    let row:Fields
+    var pad:CGFloat = 14
+    @EnvironmentObject var core:Core
+    @EnvironmentObject var nav:Navigation
+    @ViewState private var expanded=false
+    var config:Fields {core.policy.object("lan")}
+    var dns:Fields {row.object("localDNS")}
+    var dnsSummary:String {
+        if !config.bool("enabled") {return "不使用内网识别"}
+        let count=config.rows("resolvers").count
+        if count>0 {return "\(count) 条专用 DNS"}
+        if !config.bool("useDNS") {return "手动指定范围"}
+        let zones=Set(dns.strings("search")+dns.strings("domains")).count
+        if zones>0 {return "已识别 \(zones) 个 DNS 域"}
+        let countDNS=dns.strings("servers").count
+        return countDNS>0 ? "已识别 \(countDNS) 个网卡 DNS":"未检测到网卡 DNS"
+    }
+    var body:some View {
+        let blocked=config.string("target")=="REJECT"
+        let covered=core.fallback.string("rule")=="MATCH" && core.fallback.string("source")=="local"
+        let enabled=config.bool("enabled") && !covered
+        let label=enabled ? (blocked ? "阻断":"直连"):(covered ? "本地覆盖":"已停用")
+        let networks=config.strings("networks").count
+        let domains=config.strings("domains").count
+        VStack(alignment:.leading,spacing:8) {
+            HStack(spacing:9) {
+                Image(systemName:"desktopcomputer").font(.system(size:14,weight:.medium)).foregroundStyle(Ink.soft)
+                    .frame(width:28,height:28).background(Ink.soft.opacity(0.11),in:RoundedRectangle(cornerRadius:8,style:.continuous))
+                VStack(alignment:.leading,spacing:1) {
+                    Text("局域网 / 内网").font(TypeScale.emphasis.font).lineLimit(1)
+                    Text("\(networks) 网段 · \(domains) 域名").font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+                }
+                Spacer(minLength:4)
+                Pill(label, enabled && blocked ? Ink.amber : enabled ? Ink.teal : Ink.soft)
+            }
+            HStack(spacing:8) {
+                Text(dnsSummary).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength:4)
+                LinkButton("配置"){nav.edit(.lan)}
+                LinkButton("详情"){expanded=true}
+                    .popover(isPresented:$expanded,arrowEdge:.trailing) {
+                        LANDetails(row:row,close:{expanded=false}).scaledInterface(core.zoom)
+                            .environmentObject(core).environmentObject(nav)
+                    }
+            }
+        }
+        .frame(maxWidth:.infinity,minHeight:pad < 12 ? 82 : 90,alignment:.topLeading)
+        .cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:12,padding:pad)
+    }
+}
+
+@MainActor struct CompanyScope {
+    let title,detail,status,condition:String
+    let active:Bool
+    init(_ core:Core) {
+        let connected=core.phase == .connected
+        let manual=core.manualScopeCount
+        let granted=connected ? core.state.number("activeGrants"):0
+        active=connected && (manual+granted)>0
+        title=manual>0 ? "手动配置 \(manual) 条":"公司域名与网段"
+        if core.activeProfile.string("type")=="wireguard" {
+            detail=connected ? "本次允许网段 \(granted) 条":"按配置的允许网段识别"
+        } else {
+            detail=connected ? "本次网关授权 \(granted) 条":"连接时获取网关授权"
+        }
+        if active {
+            status="企业 VPN 已连接";condition="仅范围内走 VPN"
+        } else if connected {
+            status="暂无生效范围";condition="请检查网关授权或配置"
+        } else {
+            status=core.current.isEmpty ? "未配置 VPN":"VPN "+core.phaseLabel
+            condition="公司规则暂未生效"
+        }
+    }
+}
+
+struct CompanyPreview:View {
+    var pad:CGFloat = 14
+    @EnvironmentObject var core:Core
+    @EnvironmentObject var nav:Navigation
+    var body:some View {
+        let scope=CompanyScope(core)
+        let connected = core.phase == .connected
+        VStack(alignment:.leading,spacing:8) {
+            HStack(spacing:9) {
+                Image(systemName:connected ? "lock.shield.fill":"building.2").font(.system(size:14,weight:.medium))
+                    .foregroundStyle(connected ? Ink.teal : Ink.soft)
+                    .frame(width:28,height:28)
+                    .background((connected ? Ink.teal : Ink.soft).opacity(0.12),in:RoundedRectangle(cornerRadius:8,style:.continuous))
+                VStack(alignment:.leading,spacing:1) {
+                    Text("公司网络").font(TypeScale.emphasis.font).lineLimit(1)
+                    Text(core.activeProfile.label.isEmpty ? "企业 VPN" : core.activeProfile.label)
+                        .font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength:4)
+                Pill(scope.status, connected ? Ink.teal : core.phase == .error ? Ink.amber : Ink.soft)
+            }
+            HStack(spacing:8) {
+                Button {nav.edit(.company)} label:{
+                    VStack(alignment:.leading,spacing:1) {
+                        Text(scope.title).font(TypeScale.note.font).foregroundStyle(Ink.blue).lineLimit(1)
+                        Text(scope.detail).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                    }.contentShape(Rectangle())
+                }.buttonStyle(.plain).help("编辑公司网络范围。VPN 未连接时，目标按当前的局域网配置与分流规则处理。")
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                VPNAction().fixedSize()
+            }
+        }
+        .frame(maxWidth:.infinity,minHeight:pad < 12 ? 82 : 90,alignment:.topLeading)
+        .cardSurface(
+            fill: connected ? Ink.teal.opacity(0.06) : Ink.subtle,
+            border: connected ? Ink.teal.opacity(0.45) : Ink.stroke,
+            cornerRadius:12,
+            padding:pad,
+            lineWidth: connected ? 1.2 : 1
+        )
+        .contextMenu {
+            Button("管理企业 VPN"){nav.page = .vpn}
+            Button("编辑公司网络范围…"){nav.edit(.company)}
+            Button("查看网关授权"){nav.rulesSource="gateway";nav.page = .rules}
+            if core.phase == .connected {Button("重新认证…"){nav.signIn(core.activeProfile,"reconnect")}}
+        }
+    }
+}
+
+struct LANDetails:View {
+    let row:Fields
+    let close:()->Void
+    @EnvironmentObject var core:Core
+    @EnvironmentObject var nav:Navigation
+    var config:Fields {core.policy.object("lan")}
+    var dns:Fields {row.object("localDNS")}
+    var body:some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                GroupTitle("局域网识别")
+                Spacer()
+                LinkButton("编辑配置…"){close();nav.edit(.lan)}
+            }
+            if config.bool("enabled") {
+                if config.bool("useDNS") {
+                    setting("网卡 DNS",dns.strings("servers"),empty:"未检测到物理网卡的 DNS")
+                    setting("搜索域",dns.strings("search")+dns.strings("domains"),empty:"未配置")
+                }
+                if !config.rows("resolvers").isEmpty {
+                    setting("专用 DNS",config.rows("resolvers").map{$0.string("domain")+" → "+$0.strings("servers").joined(separator:", ")})
+                }
+                let names=config.strings("domains")+(config.bool("shortNames") ? ["短主机名"]:[])
+                setting("内网域名",names)
+                setting("IP 或网段",config.strings("networks"))
+                if !config.strings("bypass").isEmpty {
+                    setting("真实解析",config.strings("bypass"))
+                }
+                if !row.object("destination").isEmpty {
+                    Hairline()
+                    GroupTitle("匹配示例","仅预览，不发起 DNS 查询")
+                    if !row.object("byName").isEmpty {example("内网域名",RoutePreview(row.object("byName"),core:core))}
+                    example(row.object("destination").string("host").isEmpty ? "IP 地址":"内网域名",RoutePreview(row,core:core))
+                }
+            } else {
+                Hint("局域网规则已停用。当前网络的 DNS 和搜索域不参与内网识别。")
+            }
+        }.padding(18).frame(width:396).fixedSize(horizontal:false,vertical:true)
+            .font(TypeScale.body.font).foregroundStyle(Ink.primary)
+    }
+    func setting(_ title:String,_ values:[String],empty:String="未配置")->some View {
+        let content=values.joined(separator:"、")
+        return HStack(alignment:.firstTextBaseline,spacing:12) {
+            Text(title).font(TypeScale.note.font).foregroundStyle(Ink.soft).frame(width:68,alignment:.leading)
+            Text(content.isEmpty ? empty:content).lineLimit(3).textSelection(.enabled).help(content)
+        }
+    }
+    func example(_ title:String,_ item:RoutePreview)->some View {
+        HStack(spacing:10) {
+            NameDetail(title,item.host).frame(maxWidth:.infinity,alignment:.leading)
+            NameDetail(item.output,item.rule.isEmpty ? item.reason:item.rule,item.color).frame(width:138,alignment:.leading)
+            LinkButton("详情"){close();nav.test(item.destination)}.accessibilityLabel("查看\(title)示例的匹配规则")
         }
     }
 }

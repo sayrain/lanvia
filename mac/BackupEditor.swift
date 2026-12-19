@@ -27,7 +27,14 @@ struct BackupEditor:View {
             }
             if encrypted && preview.isEmpty {
                 SecureField(restoring ? "备份密码":"设置独立密码，至少 12 个字符",text:$password)
-                if !restoring {SecureField("再次输入密码",text:$confirm)}
+                if !restoring {
+                    SecureField("再次输入密码",text:$confirm)
+                    if !password.isEmpty {
+                        let ready = password.count >= 12 && password == confirm
+                        let msg = password.count < 12 ? "还需至少 \(12 - password.count) 个字符" : (password == confirm ? "密码长度和确认均已通过":"两次输入的密码不一致")
+                        StatusMark(msg, ready ? Ink.teal : Ink.amber)
+                    }
+                }
             }
             if working {ProgressView("处理中…").controlSize(.small)}
             FormEnd(buttonText,disabled:!allowed) {

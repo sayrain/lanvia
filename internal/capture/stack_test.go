@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -313,5 +314,201 @@ func TestCachedFakeIPReturnsToOrdinaryRules(t *testing.T) {
 	}
 	if g.Queries.Load() != 4 || lookups.Load() != 2 || dials.Load() != 2 {
 		t.Fatal("stale VPN or unauthorized query", g.Queries.Load(), lookups.Load(), dials.Load())
+	}
+}
+
+func TestFakeIPBypassAndNonAddressForwarding(t *testing.T) {
+	table, err := policy.Compile(policy.Config{
+		Scene: policy.Follow,
+		Mode:  "rule",
+		LAN:   &policy.LANConfig{Enabled: true, Target: policy.Direct, Bypass: []string{"*.lan"}},
+	}, []policy.Rule{{Kind: "MATCH", Target: policy.Direct}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var forwarded atomic.Int32
+	realIP := netip.MustParseAddr("192.0.2.77")
+	router := forward.New(&forward.Plan{
+		Table: table,
+		Network: catalog.Network{
+			Lookup: func(_ context.Context, name string) ([]netip.Addr, error) {
+				if name == "captive.apple.com" || name == "nas.lan" {
+					return []netip.Addr{realIP}, nil
+				}
+				return nil, forward.Unavailable
+			},
+			ExchangeDNS: func(_ context.Context, req []byte) ([]byte, error) {
+				forwarded.Add(1)
+				reply := append([]byte(nil), req...)
+				if len(reply) >= 4 {
+					reply[2] |= 0x80
+				}
+				return reply, nil
+			},
+		},
+	}, vpn.New(nil), observe.New(observe.Archive{}))
+	d := NewNames()
+	// 1. 旁路域名返回真实 IP 而非 Fake-IP
+	q := buildDNSQuery(0x1122, "captive.apple.com", 1)
+	resp := d.answerCtx(t.Context(), router, q, "")
+	if len(resp) < 16 {
+		t.Fatalf("bypass answer failed: len=%d", len(resp))
+	}
+	gotIP, valid := netip.AddrFromSlice(resp[len(resp)-4:])
+	if !valid || gotIP != realIP {
+		t.Fatalf("expected real IP %v, got %v", realIP, gotIP)
+	}
+	// 2. 非 A/AAAA（如 TXT=16）查询直接转发上游
+	txt := buildDNSQuery(0x3344, "example.com", 16)
+	resp2 := d.answerCtx(t.Context(), router, txt, "")
+	if len(resp2) < 12 || forwarded.Load() != 1 {
+		t.Fatalf("TXT forward failed: len=%d forwarded=%d", len(resp2), forwarded.Load())
+	}
+	// 3. 普通域名仍分配 Fake-IP，且超 1 小时未活跃的最旧槽位可安全淘汰
+	a1, ok1 := d.assign("one.example", false)
+	a2, ok2 := d.assign("two.example", false)
+	if !ok1 || !ok2 || !a1.IsValid() || !a2.IsValid() {
+		t.Fatalf("assign failed: %v %v", a1, a2)
+	}
+	d.mu.Lock()
+	oldID := d.forward["one.example"]
+	d.usedAt[oldID] = time.Now().Unix() - 7200
+	evicted, ok := d.evictOldestLocked(time.Now().Unix())
+	d.mu.Unlock()
+	if !ok || evicted != oldID || d.lookup(a1) != "" || d.lookup(a2) != "two.example" {
+		t.Fatalf("LRU eviction unexpected state: ok=%v evicted=%d a1=%q a2=%q", ok, evicted, d.lookup(a1), d.lookup(a2))
+	}
+}
+
+// WebRTC STUN 域名必须始终分配 Fake-IP，且走代理/待判定的公网域名的 HTTPS/SVCB/TXT 等非 A/AAAA 查询绝不能泄漏给物理 DNS。
+func TestWebRTCAndProxiedNonAddressDNSNeverLeak(t *testing.T) {
+	table, err := policy.Compile(policy.Config{
+		Scene: policy.Follow,
+		Mode:  "rule",
+	}, []policy.Rule{
+		{Kind: "DOMAIN-SUFFIX", Value: "direct.cn", Target: policy.Direct},
+		{Kind: "GEOIP", Value: "CN", Target: policy.Direct},
+		{Kind: "MATCH", Target: "proxy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var physicalLookups, physicalExchanges atomic.Int32
+	router := forward.New(&forward.Plan{
+		Table: table,
+		Network: catalog.Network{
+			Lookup: func(_ context.Context, name string) ([]netip.Addr, error) {
+				physicalLookups.Add(1)
+				return []netip.Addr{netip.MustParseAddr("198.51.100.9")}, nil
+			},
+			ExchangeDNS: func(_ context.Context, req []byte) ([]byte, error) {
+				physicalExchanges.Add(1)
+				reply := append([]byte(nil), req...)
+				if len(reply) >= 4 {
+					reply[2] |= 0x80
+				}
+				return reply, nil
+			},
+		},
+	}, vpn.New(nil), observe.New(observe.Archive{}))
+	d := NewNames()
+	for _, host := range []string{"stun.l.google.com", "stun1.l.google.com", "stun.cloudflare.com"} {
+		if table.BypassFakeIP(host) {
+			t.Fatalf("STUN host %s must not bypass Fake-IP", host)
+		}
+		q := buildDNSQuery(0x2211, host, 1)
+		if needsAsyncDNS(router, q) {
+			t.Fatalf("STUN A query %s must stay synchronous Fake-IP", host)
+		}
+		resp := d.answerCtx(t.Context(), router, q, "")
+		if len(resp) < 16 {
+			t.Fatalf("missing Fake-IP answer for %s", host)
+		}
+		gotIP, valid := netip.AddrFromSlice(resp[len(resp)-4:])
+		if !valid || !Synthetic(gotIP) {
+			t.Fatalf("expected synthetic Fake-IP for %s, got %v", host, gotIP)
+		}
+	}
+	// 浏览器访问境外/未知站点发出的 Type 65 (HTTPS) / Type 16 (TXT) 严禁透传物理 DNS。
+	for _, qtype := range []uint16{65, 64, 16} {
+		q := buildDNSQuery(0x5566, "browserleaks.com", qtype)
+		if needsAsyncDNS(router, q) {
+			t.Fatalf("proxied non-address query type %d must not trigger physical DNS", qtype)
+		}
+		resp := d.answerCtx(t.Context(), router, q, "")
+		if len(resp) < 12 {
+			t.Fatalf("expected empty NOERROR reply for qtype %d", qtype)
+		}
+	}
+	if physicalLookups.Load() != 0 || physicalExchanges.Load() != 0 {
+		t.Fatalf("DNS leak detected: lookups=%d exchanges=%d", physicalLookups.Load(), physicalExchanges.Load())
+	}
+	// 明确命中 DIRECT 的域名仍允许透传非 A/AAAA 查询。
+	directTXT := buildDNSQuery(0x7788, "mail.direct.cn", 16)
+	if !needsAsyncDNS(router, directTXT) {
+		t.Fatal("explicit direct non-address query should still forward")
+	}
+	_ = d.answerCtx(t.Context(), router, directTXT, "")
+	if physicalExchanges.Load() != 1 {
+		t.Fatalf("expected direct TXT exchange=1, got %d", physicalExchanges.Load())
+	}
+}
+
+func buildDNSQuery(id uint16, name string, qtype uint16) []byte {
+	out := []byte{byte(id >> 8), byte(id), 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	for _, label := range strings.Split(name, ".") {
+		out = append(out, byte(len(label)))
+		out = append(out, label...)
+	}
+	out = append(out, 0, byte(qtype>>8), byte(qtype), 0x00, 0x01)
+	return out
+}
+
+// 关闭代理 IPv6（默认）时，TUN DNS 对走代理或待判定域名的 AAAA 查询必须返回空 NOERROR，
+// 仅对明确直连或企业 VPN 域名保留双栈 Fake-IPv6，防止浏览器经随机 IPv6 池访问境外站点。
+func TestTUNBlocksProxyAAAAWhenIPv6Disabled(t *testing.T) {
+	feed, err := catalog.Parse("daily", `proxies:
+  - {name: SG, type: http, server: 127.0.0.1, port: 8080}
+proxy-groups:
+  - {name: Proxy, type: select, proxies: [SG]}
+rules:
+  - DOMAIN-SUFFIX,direct.cn,DIRECT
+  - GEOIP,CN,DIRECT
+  - MATCH,Proxy
+`, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, err := policy.Compile(policy.Config{Scene: policy.Follow, Mode: "rule"}, feed.Rules)
+	if err != nil {
+		t.Fatal(err)
+	}
+	group, member := feed.Groups[0], feed.Nodes[0]
+	router := forward.New(&forward.Plan{
+		Table:          table,
+		BlockProxyIPv6: true,
+		Index: catalog.Index{
+			Groups: map[string]catalog.Group{group.ID: group},
+			Nodes:  map[string]catalog.Node{member.ID: member},
+		},
+	}, vpn.New(nil), observe.New(observe.Archive{}))
+
+	names := NewNames()
+	// 代理/待判定公网域名：A 返回 Fake-IPv4，AAAA 返回空 NOERROR（0 条答案）。
+	var msg dnsmessage.Message
+	respA := names.answerCtx(t.Context(), router, buildDNSQuery(0x1001, "claude.ai", uint16(dnsmessage.TypeA)), "")
+	if err := msg.Unpack(respA); err != nil || msg.RCode != dnsmessage.RCodeSuccess || len(msg.Answers) != 1 {
+		t.Fatalf("expected 1 Fake-IPv4 answer for proxied A query, err=%v answers=%d", err, len(msg.Answers))
+	}
+	var msgAAAA dnsmessage.Message
+	respAAAA := names.answerCtx(t.Context(), router, buildDNSQuery(0x1002, "claude.ai", uint16(dnsmessage.TypeAAAA)), "")
+	if err := msgAAAA.Unpack(respAAAA); err != nil || msgAAAA.RCode != dnsmessage.RCodeSuccess || len(msgAAAA.Answers) != 0 {
+		t.Fatalf("expected empty NOERROR for proxied AAAA query, err=%v rcode=%v answers=%d", err, msgAAAA.RCode, len(msgAAAA.Answers))
+	}
+	// 明确直连域名：AAAA 仍正常返回 Fake-IPv6，不受影响。
+	var directAAAA dnsmessage.Message
+	respDirect := names.answerCtx(t.Context(), router, buildDNSQuery(0x1003, "www.direct.cn", uint16(dnsmessage.TypeAAAA)), "")
+	if err := directAAAA.Unpack(respDirect); err != nil || directAAAA.RCode != dnsmessage.RCodeSuccess || len(directAAAA.Answers) != 1 {
+		t.Fatalf("expected direct domain AAAA to still get Fake-IPv6, err=%v answers=%d", err, len(directAAAA.Answers))
 	}
 }

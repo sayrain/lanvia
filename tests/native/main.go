@@ -15,6 +15,15 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[2] == "--offline-auth" {
+		for _, delivered := range []bool{false, true} {
+			if err := verifyOffline(os.Args[1], delivered); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+		}
+		return
+	}
 	if len(os.Args) != 2 {
 		os.Exit(2)
 	}
@@ -22,6 +31,36 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+func verifyOffline(binary string, delivered bool) error {
+	g, err := lab.New()
+	if err != nil {
+		return err
+	}
+	defer g.Shutdown()
+	g.Delivered.Store(delivered)
+	data, err := json.Marshal(map[string]any{"gateway": g.URL, "ca": g.CA, "username": lab.User, "password": lab.Password, "otp": lab.OTP, "delivered": delivered})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "--offline-auth")
+	cmd.Stdin = bytes.NewReader(data)
+	out, err := cmd.CombinedOutput()
+	if bytes.Contains(out, []byte(lab.OTP)) || bytes.Contains(out, []byte(lab.Password)) {
+		return fmt.Errorf("credential in QA output")
+	}
+	os.Stdout.Write(out)
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(out, []byte("Offline verification passed")) || g.Logins.Load() != 2 || g.Logouts.Load() != 2 ||
+		g.Channels.Load() != 3 || delivered && g.Verifications.Load() != 2 {
+		return fmt.Errorf("unexpected authentication flow login=%d logout=%d channels=%d verifications=%d", g.Logins.Load(), g.Logouts.Load(), g.Channels.Load(), g.Verifications.Load())
+	}
+	return nil
 }
 func run() error {
 	g, err := lab.New()

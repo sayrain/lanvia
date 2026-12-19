@@ -39,7 +39,7 @@ type simulator struct {
 	t                           *testing.T
 	profile                     Profile
 	kind                        string
-	auth, submit, codes, logout atomic.Int32
+	auth, submit, codes, logout, resends atomic.Int32
 	server                      *httptest.Server
 }
 
@@ -77,6 +77,14 @@ func (s *simulator) handle(w http.ResponseWriter, r *http.Request) {
 			io.WriteString(w, "<error>private diagnostics")
 			return
 		}
+		if s.kind == "captcha" {
+			write("<RndImg>1</RndImg>")
+			return
+		}
+		if s.kind == "start-other" {
+			write("<NextService>auth/private_username</NextService><NextAuth>9</NextAuth>")
+			return
+		}
 		write(fmt.Sprintf("<TwfID>initial</TwfID><RSA_ENCRYPT_KEY>%x</RSA_ENCRYPT_KEY><RSA_ENCRYPT_EXP>65537</RSA_ENCRYPT_EXP><CSRF_RAND_CODE>nonce</CSRF_RAND_CODE>", testKey().N))
 	case "/por/login_psw.csp":
 		s.submit.Add(1)
@@ -91,11 +99,13 @@ func (s *simulator) handle(w http.ResponseWriter, r *http.Request) {
 			write("<Result>0</Result><Message>private diagnostics</Message>")
 			return
 		}
+		if strings.HasPrefix(s.kind, "sms") {
+			write(s.deliveredChallenge())
+			return
+		}
 		switch s.kind {
 		case "plain":
 			write("<Result>1</Result><NextAuth>-1</NextAuth><TwfID>" + tokenID + "</TwfID>")
-		case "sms":
-			write("<NextService>auth/sms</NextService><NextAuth>2</NextAuth>")
 		case "unknown":
 			write("<NextService>auth/other</NextService><Result>1</Result>")
 		case "legacy":
@@ -103,7 +113,36 @@ func (s *simulator) handle(w http.ResponseWriter, r *http.Request) {
 		default:
 			write("<NextService>auth/token</NextService><TwfID>challenge</TwfID>")
 		}
+	case "/por/post_sms.csp":
+		if s.kind == "sms-resend-fallback" {
+			w.WriteHeader(404)
+			return
+		}
+		if s.kind != "sms-resend" && s.kind != "sms-cooldown" {
+			s.t.Error("requested an unprompted resend")
+			w.WriteHeader(400)
+			return
+		}
+		n := s.resends.Add(1)
+		if s.kind == "sms-cooldown" && n == 1 {
+			write("<Result>0</Result><Message>短信发送过于频繁，请稍后重试</Message>")
+			return
+		}
+		write("<Result>1</Result><Message>sent</Message>")
+	case "/por/login_sms.csp":
+		if s.kind == "sms-resend-fallback" {
+			s.resends.Add(1)
+			write("<Result>1</Result><Message>sent</Message>")
+			return
+		}
+		s.t.Error("requested an unprompted resend")
+		w.WriteHeader(400)
+	case "/por/login_sms1.csp":
+		s.verifyDelivered(r, id, write)
 	case "/por/login_token.csp":
+		if strings.HasPrefix(s.kind, "sms") {
+			s.t.Error("submitted a delivered code to the token service")
+		}
 		n := s.codes.Add(1)
 		if r.Method != "POST" || id != "challenge" && id != "second" {
 			s.t.Error("unexpected token session")
@@ -244,7 +283,10 @@ func TestPortalStates(t *testing.T) {
 		input string
 	}{
 		{"plain", "", ""}, {"manual", "", correctCode}, {"legacy", "", correctCode}, {"wrong", Code, "00BAD"}, {"expired", Expired, correctCode},
-		{"password", Password, ""}, {"sms", Challenge, ""}, {"unknown", Challenge, ""}, {"redirect", Protocol, ""}, {"garbage", Protocol, ""}, {"auto", "", ""},
+		{"password", Password, ""}, {"sms", "", correctCode}, {"sms-unknown", Challenge, ""}, {"unknown", Challenge, ""}, {"redirect", Protocol, ""}, {"garbage", Protocol, ""}, {"auto", "", ""},
+		{"sms-legacy", "", correctCode}, {"sms-service", "", correctCode}, {"sms-wrong", BadMessage, "00BAD"},
+		{"sms-expired", MessageExpired, correctCode}, {"sms-session", Expired, correctCode}, {"sms-negative", BadMessage, correctCode},
+		{"sms-mixed", Challenge, correctCode}, {"sms-duplicate", Protocol, ""}, {"sms-contradiction", Challenge, ""}, {"captcha", Challenge, ""},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			s := startPortal(t, tc.mode)
@@ -478,6 +520,47 @@ func TestDataPlaneIdentityAndTLSFloor(t *testing.T) {
 	}
 }
 
+func TestExplicitLegacyTLSAllowsOnlyL3DataPlane(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	server.TLS = &tls.Config{MinVersion: tls.VersionTLS11, MaxVersion: tls.VersionTLS11}
+	server.StartTLS()
+	defer server.Close()
+	rawCA := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}))
+	profile := Profile{ID: "p1", Name: "legacy", Type: "easyconnect", Gateway: server.URL, CA: rawCA, LegacyTLS: true}
+	p, err := newPortal(profile, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 门户登录通道（l3=false）仍强制 TLS 1.2+，绝不允许降级。
+	if c, e := p.secure(t.Context(), false); e != Compatibility {
+		if c != nil {
+			c.Close()
+		}
+		t.Fatalf("portal channel should still require TLS 1.2+, got %v", e)
+	}
+	// L3IP 数据隧道在显式开启 LegacyTLS 且证书有效时允许协商 TLS 1.1。
+	c, e := p.secure(t.Context(), true)
+	if e != nil || c == nil {
+		t.Fatalf("explicit legacy L3IP handshake failed: %v", e)
+	}
+	c.Close()
+	// 即使开启 LegacyTLS，未受信任证书依然严格拒绝。
+	bad, err := newPortal(Profile{ID: "p2", Name: "bad", Type: "easyconnect", Gateway: server.URL, LegacyTLS: true}, func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c2, e2 := bad.secure(t.Context(), true); e2 != Certificate {
+		if c2 != nil {
+			c2.Close()
+		}
+		t.Fatalf("legacy L3IP must still verify certificate, got %v", e2)
+	}
+}
+
 func TestPaddedPortDoesNotResetOneTimeCode(t *testing.T) {
 	s := startPortal(t, "manual")
 	m := manager(t)
@@ -502,7 +585,7 @@ func TestNegativeChallengeMessage(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = g.login(t.Context(), user, pass, func(context.Context, bool) (string, error) { return correctCode, nil }); e != Code {
+	if e = g.login(t.Context(), user, pass, func(context.Context, CodeKind, bool) (string, error) { return correctCode, nil }); e != Code {
 		t.Fatal("unconfirmed challenge accepted", e)
 	}
 }

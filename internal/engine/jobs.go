@@ -71,14 +71,8 @@ func (e *Engine) beginFetch(c command) error {
 		if !update {
 			f.ViaSystem = proxied
 		}
-		old := f.Parsed
 		if err == nil {
-			f.Text = text
-			f.Usage = usage
-			err = f.Validate()
-			if update && err == nil && (f.Parsed.Skipped > old.Skipped || len(old.Rules) > 0 && len(f.Parsed.Rules) == 0) {
-				err = catalog.Unsafe
-			}
+			err = parseDownload(&f, text, usage, update)
 		}
 		e.publish(func(e *Engine) {
 			delete(e.running, name)
@@ -138,6 +132,22 @@ type feedBatch struct {
 	tag                            command
 	queue                          []string
 	open, success, failed, skipped int
+}
+
+// Apply downloads to a copy of the existing feed. Only the parsed data and
+// usage come from the provider. Local certificate policy survives refresh.
+func parseDownload(f *catalog.Feed, text string, usage catalog.Usage, update bool) error {
+	next := *f
+	next.Text = text
+	next.Usage = usage
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if update && (next.Parsed.IgnoredCount() > f.Parsed.IgnoredCount() || len(f.Parsed.Rules) > 0 && len(next.Parsed.Rules) == 0) {
+		return catalog.Unsafe
+	}
+	*f = next
+	return nil
 }
 
 func (e *Engine) refreshAll(c command) error {
@@ -212,7 +222,8 @@ func (e *Engine) probe(c command) error {
 		nodes = append(nodes, e.router.Plan().Index.Nodes[id])
 	}
 	tag := command{Op: c.Op, Ticket: c.Ticket}
-	go e.probeBatch(nodes, tag)
+	urlTest := e.doc.Preferences.ProbeMode == "url-test"
+	go e.probeBatch(nodes, tag, urlTest)
 	return deferred
 }
 
@@ -223,7 +234,7 @@ type probeResult struct {
 
 // Six sockets total, even when the user starts several overlapping batches.
 // Publish at most four progress updates per second per batch.
-func (e *Engine) probeBatch(nodes []catalog.Node, tag command) {
+func (e *Engine) probeBatch(nodes []catalog.Node, tag command, urlTest bool) {
 	queue := make(chan catalog.Node, len(nodes))
 	results := make(chan probeResult, len(nodes))
 	for _, node := range nodes {
@@ -239,7 +250,7 @@ func (e *Engine) probeBatch(nodes []catalog.Node, tag command) {
 				case <-e.ctx.Done():
 					return
 				}
-				status := e.router.Check(e.ctx, node)
+				status := e.router.Check(e.ctx, node, urlTest)
 				<-e.probeSlots
 				results <- probeResult{node, status}
 			}
@@ -250,6 +261,7 @@ func (e *Engine) probeBatch(nodes []catalog.Node, tag command) {
 	defer ticker.Stop()
 	var batch []probeResult
 	failed := 0
+	reasons := make(map[string]int)
 	publish := func(done bool) {
 		if !done && len(batch) == 0 {
 			return
@@ -274,7 +286,7 @@ func (e *Engine) probeBatch(nodes []catalog.Node, tag command) {
 				} else {
 					e.book.Log("core", "info", "probe_done")
 				}
-				e.reply(tag, nil, event{"failed": failed})
+				e.reply(tag, nil, event{"failed": failed, "reasons": reasons})
 			}
 		})
 	}
@@ -288,6 +300,7 @@ func (e *Engine) probeBatch(nodes []catalog.Node, tag command) {
 				return
 			}
 			if v.health.Error != "" {
+				reasons[v.health.Error]++
 				failed++
 			}
 			batch = append(batch, v)

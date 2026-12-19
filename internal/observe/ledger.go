@@ -43,6 +43,7 @@ type Entry struct {
 	Process string `json:"process"`
 	Source  string `json:"source"`
 	Rule    string `json:"rule"`
+	Order   int    `json:"order,omitempty"`
 	Group   string `json:"group"`
 	Exit    string `json:"exit"`
 	Node    string `json:"node"`
@@ -241,7 +242,7 @@ func (b *Ledger) Begin(e Entry, close func()) *Session {
 	return s
 }
 func (b *Ledger) Wrap(c net.Conn, d policy.Destination, r policy.Decision, exit, node, feed, ip string) net.Conn {
-	e := Entry{Ingress: d.Ingress, Host: d.Host, IP: ip, Port: d.Port, Network: d.Network, Process: d.Process, Source: r.Source, Rule: r.Rule, Group: r.Target, Exit: exit, Node: node, Feed: feed}
+	e := Entry{Ingress: d.Ingress, Host: d.Host, IP: ip, Port: d.Port, Network: d.Network, Process: d.Process, Source: r.Source, Rule: r.Rule, Order: r.Order, Group: r.Target, Exit: exit, Node: node, Feed: feed}
 	return &counted{c, b.Begin(e, func() { c.Close() })}
 }
 func (b *Ledger) Close(id uint64) bool {

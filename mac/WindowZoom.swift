@@ -86,6 +86,19 @@ extension View {
         }
         return fit.isEmpty ? [Self.steps[0]]:fit
     }
+    var availableSteps:[Int] {
+        options(for:app?.window?.screen ?? NSScreen.main)
+    }
+    func setLevel(_ value:Int) {
+        guard let app,app.core.ready,!app.core.recovery else {return}
+        let available=options(for:app.window?.screen ?? NSScreen.main)
+        guard available.contains(value),value != (requested ?? percent) else {return}
+        requested=value
+        revision &+= 1
+        app.core.setPreference("zoom",value){[weak self,revision] _ in
+            if self?.revision==revision {self?.requested=nil}
+        }
+    }
     private func target(_ item:NSMenuItem)->Int? {
         guard let app,app.core.ready,!app.core.recovery else {return nil}
         let available=options(for:app.window?.screen ?? NSScreen.main)
@@ -136,6 +149,17 @@ extension View {
             lastApplied=window.frame.size
         }
         app.auth.rescale()
+        app.statusPopover.rescale()
+        if let sheet=window.attachedSheet,let content=sheet.contentView {
+            DispatchQueue.main.async {
+                content.layoutSubtreeIfNeeded()
+                let fit=content.fittingSize
+                if fit.width>0 && fit.height>0 {
+                    let clamped=NSSize(width:min(area.width-24,ceil(fit.width)),height:min(area.height-48,ceil(fit.height)))
+                    sheet.setContentSize(clamped)
+                }
+            }
+        }
     }
 }
 extension WindowZoom:NSMenuItemValidation {

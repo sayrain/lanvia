@@ -20,64 +20,95 @@ private struct SidebarRow:View {
     let page:Page
     @ViewState private var hover=false
     var body:some View {
-        let active=nav.page==page
+        let active = page.isActivity ? nav.page.isActivity : nav.page == page
+        let title = page.isActivity ? "网络活动" : page.label
+        let symbol = page.isActivity ? "waveform.path.ecg" : page.icon
         Button {
-            nav.page=page
+            if page.isActivity {
+                if !nav.page.isActivity { nav.page = .connections }
+            } else {
+                nav.page = page
+            }
         } label:{
-            HStack(spacing:11) {
-                Image(systemName:page.icon).font(.system(size:15,weight:.regular))
+            HStack(spacing:10) {
+                Image(systemName:symbol).font(.system(size:14,weight:active ? .medium:.regular))
                     .frame(width:20).foregroundStyle(active ? Ink.blue:Ink.soft)
-                Text(page.label).font(active ? TypeScale.emphasis.font:TypeScale.name.font)
+                Text(title).font(active ? TypeScale.emphasis.font:TypeScale.name.font)
                     .foregroundStyle(active ? Ink.blue:Ink.primary)
                 Spacer(minLength:0)
-                if page == .connections {ActiveConnections(badge:true)}
+                if page.isActivity {ActiveConnections(badge:true)}
                 if page == .vpn {
                     if core.phase == .connected {
-                        Image(systemName:"lock.fill").font(.system(size:11)).foregroundStyle(Ink.teal).accessibilityLabel("已连接")
+                        Circle().fill(Ink.teal).frame(width:7,height:7).accessibilityLabel("已连接")
                     } else if core.phase == .error || core.phase == .otp {
                         Image(systemName:core.phase == .otp ? "key":"exclamationmark.circle")
-                            .font(.system(size:13)).foregroundStyle(Ink.amber).accessibilityLabel(core.phase.label)
+                            .font(.system(size:12)).foregroundStyle(Ink.amber).accessibilityLabel(core.phaseLabel)
                     }
                 }
-            }.padding(.horizontal,11).frame(height:38)
-            .background(active ? Ink.active : hover ? Ink.stroke.opacity(0.64):.clear,in:RoundedRectangle(cornerRadius:9))
+            }.padding(.horizontal,11).frame(height:36)
+            .background(active ? Ink.active : hover ? Ink.stroke.opacity(0.55):.clear,in:RoundedRectangle(cornerRadius:8,style:.continuous))
             .contentShape(Rectangle())
         }.buttonStyle(.plain).onHover{hover=$0}
             .accessibilityAddTraits(active ? [.isSelected]:[]).accessibilityIdentifier("page."+page.rawValue)
+    }
+}
+private struct SidebarRate:View {
+    @EnvironmentObject var meter:TrafficData
+    var body:some View {
+        let rate=meter.snapshot.object("rate")
+        let down=Format.value(rate.number("down"),decimals:0)
+        let up=Format.value(rate.number("up"),decimals:0)
+        HStack(spacing:8) {
+            Text("↓ \(down.amount)\(down.unit)/s").foregroundStyle(Ink.blue)
+            Spacer(minLength:2)
+            Text("↑ \(up.amount)\(up.unit)/s").foregroundStyle(Ink.teal)
+        }.font(TypeScale.caption.font).lineLimit(1)
     }
 }
 struct Sidebar:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
     var body:some View {
-        VStack(alignment:.leading,spacing:2) {
+        VStack(alignment:.leading,spacing:3) {
             HStack(spacing:9) {
-                Image(nsImage:NSApp.applicationIconImage).resizable().interpolation(.high).frame(width:38,height:38)
-                Text(Brand.name).font(TypeScale.brand.font)
-            }.padding(.leading,6).padding(.top,46).padding(.bottom,20).accessibilityElement(children:.combine)
-            SidebarRow(page:.overview)
-            caption("配置")
-            ForEach([Page.proxy,.subscriptions,.vpn,.rules]) {SidebarRow(page:$0)}
-            caption("观察")
-            ForEach([Page.connections,.stats,.logs]) {SidebarRow(page:$0)}
+                Image(nsImage:NSApp.applicationIconImage).resizable().interpolation(.high).frame(width:34,height:34)
+                VStack(alignment:.leading,spacing:1) {
+                    Text(Brand.name).font(TypeScale.brand.font)
+                    Text(core.tun && core.systemProxy ? "TUN · 系统代理" : core.tun ? "TUN 接管中" : core.systemProxy ? "系统代理中" : "待命")
+                        .font(TypeScale.caption.font).foregroundStyle(core.networkActive ? Ink.teal:Ink.soft)
+                }
+            }.padding(.leading,6).padding(.top,44).padding(.bottom,18).accessibilityElement(children:.combine)
+            ForEach(Page.primarySidebar) {SidebarRow(page:$0)}
             Spacer(minLength:4)
             SidebarRow(page:.settings)
-            Hairline().padding(.horizontal,9).padding(.vertical,10)
-            HStack(spacing:7) {
-                Circle().fill(statusColor).frame(width:7,height:7)
-                Text(status).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1)
-            }.padding(.horizontal,10).padding(.bottom,18)
-        }.padding(.horizontal,12).frame(width:185).background(Ink.side)
-    }
-    func caption(_ title:String)->some View {
-        Text(title).font(TypeScale.badge.font).foregroundStyle(Ink.soft)
-            .padding(.top,14).padding(.leading,12).padding(.bottom,4)
+            Hairline().padding(.horizontal,8).padding(.vertical,9)
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing:7) {
+                    Circle().fill(statusColor).frame(width:7,height:7)
+                    Text(status).font(TypeScale.note.font).foregroundStyle(Ink.primary).lineLimit(1)
+                    Spacer(minLength:0)
+                    if core.phase == .connected {
+                        Image(systemName:"lock.shield.fill").font(.system(size:11)).foregroundStyle(Ink.teal).help("企业 VPN 已连接")
+                    }
+                }
+                SidebarRate()
+            }.padding(.horizontal,10).padding(.vertical,8)
+                .background(Ink.page.opacity(0.55),in:RoundedRectangle(cornerRadius:8,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Ink.stroke.opacity(0.8),lineWidth:1))
+                .padding(.bottom,14)
+        }.padding(.horizontal,12).frame(width:186)
+            .background {
+                ZStack {
+                    VisualEffectView(material:.sidebar,blendingMode:.behindWindow)
+                    Ink.side.opacity(0.72)
+                }
+            }
     }
     var status:String {
         if !core.ready {return core.issue.isEmpty ? "正在启动":"内核不可用"}
         if core.recovery {return "待核对配置"}
         if !core.networkActive {return "未接管流量"}
-        return core.key.mode
+        return Format.kind(core.mode)+"模式"
     }
     var statusColor:Color {
         if core.recovery || !core.ready {return Ink.amber}
@@ -94,10 +125,15 @@ struct RootView:View {
             Separator()
             VStack(alignment:.leading,spacing:0) {
                 HStack(spacing:10) {
-                    Text(nav.page.label).font(TypeScale.title.font).accessibilityAddTraits(.isHeader)
+                    Text(nav.page.isActivity ? "网络活动" : nav.page.label).font(TypeScale.title.font).accessibilityAddTraits(.isHeader)
+                    if nav.page.isActivity {
+                        Picker("网络活动",selection:Binding(get:{nav.page},set:{nav.page=$0})) {
+                            ForEach(Page.activityTabs) {tab in Text(tab.shortLabel).tag(tab)}
+                        }.pickerStyle(.segmented).labelsHidden().frame(width:248).padding(.leading,6)
+                    }
                     Spacer()
                     header.font(TypeScale.body.font).disabled(!core.ready)
-                }.padding(.horizontal,24).frame(height:64)
+                }.padding(.horizontal,24).frame(height:60)
                 Hairline()
                 VStack(alignment:.leading,spacing:14) {
                     IssueStrip()
@@ -119,21 +155,31 @@ struct RootView:View {
     }
     @ViewBuilder var header:some View {
         switch nav.page {
-        case .overview: NetworkSwitches()
-        case .proxy: ModePicker()
+        case .overview:
+            ModePicker()
+            NetworkSwitches()
+            IconButton("terminal","复制终端代理命令（⇧⌘C）"){core.copyShellProxy()}
+        case .proxy:
+            ModePicker()
         case .subscriptions:
             Button("全部更新"){core.refreshFeeds()}.disabled(!core.canRefresh)
-            Button {nav.edit(.feed)} label:{Label("导入订阅",systemImage:"plus")}.buttonStyle(.borderedProminent)
+            Button {nav.edit(.feed)} label:{Label("导入订阅",systemImage:"plus")}.buttonStyle(PrimaryButtonStyle())
         case .vpn:
+            Button("局域网配置…"){nav.edit(.lan)}
             Button("公司网络范围…"){nav.edit(.company)}
-            Button {nav.edit(.profile)} label:{Label("添加配置",systemImage:"plus")}.buttonStyle(.borderedProminent)
+            Button {nav.edit(.profile)} label:{Label("添加配置",systemImage:"plus")}.buttonStyle(PrimaryButtonStyle())
         case .rules:
+            Menu {
+                Button("局域网…"){nav.edit(.lan)}
+                Button("公司网络…"){nav.edit(.company)}
+            } label:{ChoiceLabel("内网配置")}.choiceStyle().frame(width:96)
             Button("导入规则…"){nav.edit(.routing)}
             Button("匹配测试"){nav.test()}
-            Button {nav.edit(.rule)} label:{Label("添加规则",systemImage:"plus")}.buttonStyle(.borderedProminent)
+            Button {nav.edit(.rule)} label:{Label("添加规则",systemImage:"plus")}.buttonStyle(PrimaryButtonStyle())
         case .connections:
             ActiveConnections()
-        case .stats: Text("按应用有效载荷计量").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+        case .stats:
+            Text("按应用有效载荷计量").font(TypeScale.note.font).foregroundStyle(Ink.soft)
         case .logs:
             Button("本机诊断…"){nav.test(online:true)}
             Button("导出脱敏日志…"){core.exportLogs()}
@@ -159,8 +205,11 @@ struct RootView:View {
         switch editor {
         case .profile: ProfileEditor(core:core,original:nav.original,close:nav.dismiss)
         case .company: CompanyEditor(core:core,close:nav.dismiss)
+        case .lan: LANEditor()
         case .feed: ImportEditor(core:core,original:nav.original,close:nav.dismiss)
         case .subscription: SubscriptionEditor(feed:nav.original)
+        case .certificates: CertificateEditor(feed:nav.original)
+        case .conflicts: ConflictEditor(original:nav.original)
         case .routing: RoutingEditor()
         case .rule: RuleEditor(original:nav.original)
         case .match,.diagnostics: MatchEditor(original:nav.original,diagnostics:editor == .diagnostics)

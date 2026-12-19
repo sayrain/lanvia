@@ -16,8 +16,21 @@ struct ExitPicker:View {
             }
             if !core.nodes.isEmpty {
                 Divider()
-                ForEach(core.nodes,id:\.id){n in
-                    Text(n.label+" · "+core.name(n.string("feed"))).tag(n.id)
+                if core.nodes.count > 12 && core.feeds.count > 0 {
+                    ForEach(core.feeds.filter { $0.bool("enabled") }, id: \.id) { feed in
+                        let feedNodes = core.index.enabledNodes[feed.id] ?? []
+                        if !feedNodes.isEmpty {
+                            Menu(feed.label + "（\(feedNodes.count)）") {
+                                ForEach(feedNodes, id: \.id) { n in
+                                    Button(n.label) { selected = n.id }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(core.nodes,id:\.id){n in
+                        Text(n.label+" · "+core.name(n.string("feed"))).tag(n.id)
+                    }
                 }
             }
         }
@@ -35,21 +48,41 @@ struct RuleEditor:View {
     @ViewState private var position="1"
     @ViewState private var generation=0
     @ViewState private var pending=false
+    private var isNew:Bool {original.isEmpty || original.bool("quick")}
     private var isIP:Bool {kind.hasPrefix("IP") || kind=="GEOIP"}
-    private var count:Int {core.state.number("localCount")+(original.isEmpty ? 1:0)}
+    private var count:Int {core.state.number("localCount")+(isNew ? 1:0)}
     private var geographic:Bool {kind=="GEOSITE" || kind=="GEOIP"}
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
-            EditorHeader(icon:"slider.horizontal.3",title:original.isEmpty ? "添加本地规则":"编辑本地规则",subtitle:"按位置从上到下匹配。本地规则位于订阅规则之前。")
+            EditorHeader(icon:"slider.horizontal.3",title:isNew ? "添加本地规则":"编辑本地规则",subtitle:"按位置从上到下匹配。本地规则位于订阅规则之前。")
             Grid(alignment:.leading,horizontalSpacing:16,verticalSpacing:13) {
                 GridRow {
                     Text("条件")
-                    Options("匹配条件",$kind,[("DOMAIN-SUFFIX","域名后缀"),("DOMAIN","完整域名"),("DOMAIN-KEYWORD","域名关键字"),("IP-CIDR","IP 或 CIDR"),("IP-RANGE","IP 范围"),("PROCESS-NAME","应用进程"),("GEOSITE","国内域名库"),("GEOIP","国内 IP 库"),("MATCH","匹配所有其余流量")])
+                    Options("匹配条件",$kind,[
+                        ("DOMAIN-SUFFIX","域名后缀"),
+                        ("DOMAIN","完整域名"),
+                        ("DOMAIN-KEYWORD","域名关键字"),
+                        ("IP-CIDR","IP 或 CIDR"),
+                        ("IP-RANGE","IP 范围"),
+                        ("DST-PORT","目标端口 / 范围"),
+                        ("NETWORK","传输协议（TCP/UDP）"),
+                        ("PROCESS-NAME","应用进程名"),
+                        ("PROCESS-PATH","应用进程路径"),
+                        ("GEOSITE","国内域名库"),
+                        ("GEOIP","国内 IP 库"),
+                        ("MATCH","匹配所有其余流量")
+                    ])
                 }
                 if kind != "MATCH" {
                     GridRow {
                         Text("匹配值")
                         if geographic {Text("CN · 内置离线数据").foregroundStyle(Ink.soft)}
+                        else if kind == "NETWORK" {
+                            Picker("协议",selection:Binding(get:{value=="udp" ? "udp":"tcp"},set:{value=$0})) {
+                                Text("TCP").tag("tcp")
+                                Text("UDP").tag("udp")
+                            }.pickerStyle(.segmented).labelsHidden().frame(width:140)
+                        }
                         else { TextField(placeholder,text:$value) }
                     }
                 }
@@ -72,8 +105,8 @@ struct RuleEditor:View {
             }
             if target=="VPN" {Hint("这条规则明确指定企业 VPN。断开时会阻断。希望断开后按原规则处理，请改在「公司网络范围」添加。",true)}
             if kind=="MATCH" {Hint("生效后，后面的普通规则将无法命中。",true)}
-            if target=="SELECTED" && core.selected.isEmpty {Hint("还没有选择默认策略，命中后将阻断。",true)}
-            FormEnd("保存并生效",disabled:pending || !(1...max(1,count)).contains(Int(position) ?? 0) || !geographic && kind != "MATCH" && value.clean.isEmpty) {save()}
+            if target=="SELECTED" && core.selected.isEmpty {Hint("还没有选择默认出口，命中后将阻断。",true)}
+            FormEnd("保存并生效",disabled:pending || !(1...max(1,count)).contains(Int(position) ?? 0) || (!geographic && kind != "MATCH" && kind != "NETWORK" && value.clean.isEmpty)) {save()}
         }.formLayout()
         .onAppear {
             core.issue=""
@@ -85,13 +118,16 @@ struct RuleEditor:View {
                 noResolve=original.bool("noResolve")
                 enabled = !original.bool("disabled")
                 target=original.string("target")
-                position=String(original.number("index"))
+                let idx = original.number("index")
+                position=String(idx > 0 ? idx : 1)
             }
         }
     }
     var placeholder:String {
         switch kind {
         case "PROCESS-NAME":return "Terminal"
+        case "PROCESS-PATH":return "/Applications/Xcode.app/Contents/MacOS/xcodebuild"
+        case "DST-PORT":return "22 或 8000-8080"
         case "IP-CIDR":return "10.20.0.0/16 或单个 IP"
         case "IP-RANGE":return "10.20.0.1~10.20.0.99"
         case "DOMAIN-KEYWORD":return "关键字"
@@ -99,10 +135,11 @@ struct RuleEditor:View {
         }
     }
     func save(){
-        let rule:Fields=["kind":kind,"value":geographic ? "CN":kind=="MATCH" ? "":value.clean,"target":target,"disabled":!enabled,"noResolve":isIP && noResolve]
+        let normalizedValue = geographic ? "CN" : (kind == "MATCH" ? "" : (kind == "NETWORK" ? (value == "udp" ? "udp" : "tcp") : value.clean))
+        let rule:Fields=["kind":kind,"value":normalizedValue,"target":target,"disabled":!enabled,"noResolve":isIP && noResolve]
         core.persist {
             pending=true
-            core.send("editRule",["generation":generation,"id":original.id,"name":"save","position":Int(position) ?? 0,"rules":[rule]]){ r in
+            core.send("editRule",["generation":generation,"id":isNew ? "":original.id,"name":"save","position":Int(position) ?? 0,"rules":[rule]]){ r in
                 pending=false
                 if r["error"]==nil {nav.dismiss();nav.rulesSource="local";core.notice="已保存本地规则。"}
             }
@@ -152,7 +189,7 @@ struct RoutingEditor:View {
                     }.pickerStyle(.radioGroup)
                 }
                 if preview.bool("hasMatch") {Hint("文件含有 MATCH。它会优先于订阅规则匹配剩余流量。",true)}
-                if core.selected.isEmpty && mapping.values.contains("SELECTED") {Hint("当前还没有默认策略。命中该出口将阻断，请先导入节点或指定其他出口。",true)}
+                if core.selected.isEmpty && mapping.values.contains("SELECTED") {Hint("当前还没有默认出口。命中该出口将阻断，请先导入节点或指定其他出口。",true)}
                 if !preview.strings("issues").isEmpty {
                     ScrollView {Text(preview.strings("issues").joined(separator:"\n")).foregroundStyle(Ink.amber).frame(maxWidth:.infinity,alignment:.leading)}.frame(height:70)
                 }

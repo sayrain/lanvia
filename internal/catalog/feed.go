@@ -11,17 +11,19 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"lanvia/internal/policy"
 )
 
 var (
-	FetchFailed  = errors.New("fetch_failed")
-	FeedFakeIP   = errors.New("feed_fake_ip")
-	FeedRedirect = errors.New("feed_redirect")
-	FeedLimited  = errors.New("feed_limited")
-	FeedDenied   = errors.New("feed_denied")
+	FetchFailed     = errors.New("fetch_failed")
+	SyntheticAnswer = errors.New("synthetic_answer")
+	FeedFakeIP      = errors.New("feed_fake_ip")
+	FeedRedirect    = errors.New("feed_redirect")
+	FeedLimited     = errors.New("feed_limited")
+	FeedDenied      = errors.New("feed_denied")
 )
 
 type Usage struct {
@@ -51,13 +53,17 @@ type Feed struct {
 	Remote   bool     `json:"remote"`
 	// Set only after a successful preview through a system loopback proxy.
 	// This approval never comes from the provider or portable backups.
-	ViaSystem bool     `json:"viaSystem,omitempty"`
-	Nodes     int      `json:"nodes"`
-	Skipped   int      `json:"skipped,omitempty"`
-	Issues    []string `json:"issues,omitempty"`
-	Parsed    Parsed   `json:"-"`
-	URL       string   `json:"-"`
-	Text      string   `json:"-"`
+	ViaSystem bool `json:"viaSystem,omitempty"`
+	// StrictTLS belongs to the local subscription, never the provider file.
+	// RequestedSkip is derived from the parsed source even for disabled feeds.
+	StrictTLS     bool     `json:"strictTLS,omitempty"`
+	RequestedSkip int      `json:"requestedSkip"`
+	Nodes         int      `json:"nodes"`
+	Skipped       int      `json:"skipped,omitempty"`
+	Issues        []string `json:"issues,omitempty"`
+	Parsed        Parsed   `json:"-"`
+	URL           string   `json:"-"`
+	Text          string   `json:"-"`
 }
 
 func (f *Feed) Record(result string, now time.Time) {
@@ -89,7 +95,7 @@ func (f Feed) ValidMetadata() bool {
 	if v := u.Balance; v != nil && !(*v >= 0 && *v < 1e15) {
 		return false
 	}
-	if !stamp(f.Next) || !stamp(f.Updated) || len(f.History) > 20 || len(f.Issues) > 36 ||
+	if !stamp(f.Next) || !stamp(f.Updated) || len(f.History) > 20 || len(f.Issues) > maxIssues ||
 		f.Skipped < 0 || f.Skipped > 500000 {
 		return false
 	}
@@ -137,15 +143,26 @@ func (f *Feed) Validate() error {
 		if e != nil || len(reopened.Nodes) != len(p.Nodes) || len(reopened.Groups) != len(p.Groups) || len(reopened.Rules) != len(p.Rules) {
 			return Invalid
 		}
-	} else if f.sealed == f.Text && f.Skipped > p.Skipped {
-		p.Issues = f.Issues
+	}
+	// The sealed subset omits rejected options and replaces blocked groups
+	// with self-references, so a reparse can raise or lower the issue count.
+	// Older persisted sources may predate the current canonical encoding.
+	reopening := f.sealed == f.Text || (f.sealed == "" && (safe == f.Text || f.Skipped >= p.Skipped))
+	if reopening && f.Skipped > 0 {
 		p.Skipped = f.Skipped
+		p.Issues = f.savedIssues()
 	}
 	f.sealed = safe
 	if p.Skipped > 0 {
 		f.Text = safe
 	}
 	f.Parsed = p
+	f.RequestedSkip = 0
+	for _, n := range p.Nodes {
+		if n.Insecure {
+			f.RequestedSkip++
+		}
+	}
 	f.Nodes = len(p.Nodes)
 	f.Skipped = p.Skipped
 	f.Issues = p.Issues
@@ -208,56 +225,89 @@ func sourceURL(s string) (*url.URL, error) {
 }
 
 type Network struct {
-	Dial       func(context.Context, string, string) (net.Conn, error)
-	Lookup     func(context.Context, string) ([]netip.Addr, error)
-	Restricted func(string) bool
-	Self       func(string) bool
+	Dial        func(context.Context, string, string) (net.Conn, error)
+	Lookup      func(context.Context, string) ([]netip.Addr, error)
+	ExchangeDNS func(context.Context, []byte) ([]byte, error)
+	Restricted  func(string) bool
+	Self        func(string) bool
 }
 
-// Resolve once and dial only the checked numeric IP, including after a DNS change.
-func (n Network) External(ctx context.Context, network, endpoint string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(endpoint)
-	if err != nil || !PublicName(host) || n.Restricted != nil && n.Restricted(host) {
+// Node diagnostics are fixed categories. Preserve the original public error
+// contract for callers that are not measuring the first hop.
+func nodeResult(c net.Conn, reason string) (net.Conn, error) {
+	switch reason {
+	case "":
+		return c, nil
+	case "probe_blocked", "probe_fake_ip", "probe_loop":
 		return nil, Unsafe
-	}
-	addresses, err := n.Resolve(ctx, host)
-	if err != nil {
+	default:
 		return nil, FetchFailed
 	}
-	for _, ip := range addresses {
-		if !PublicIP(ip) || n.Restricted != nil && n.Restricted(ip.String()) {
-			return nil, Unsafe
+}
+
+func (n Network) External(ctx context.Context, network, endpoint string) (net.Conn, error) {
+	return nodeResult(n.dialNode(ctx, network, endpoint, true))
+}
+
+// Local files may explicitly name LAN hosts, but not protected names or our listener.
+func (n Network) LocalNode(ctx context.Context, network, endpoint string) (net.Conn, error) {
+	return nodeResult(n.dialNode(ctx, network, endpoint, false))
+}
+
+// Resolve once. Diagnose the same answer that will be used for the connection.
+// Never re-query a different resolver or dial a partially validated answer set.
+func (n Network) dialNode(ctx context.Context, network, endpoint string, remote bool) (net.Conn, string) {
+	host, port, err := net.SplitHostPort(endpoint)
+	if err != nil || remote && !PublicName(host) || n.Restricted != nil && n.Restricted(host) {
+		return nil, "probe_blocked"
+	}
+	addresses, err := n.Resolve(ctx, host)
+	if errors.Is(err, SyntheticAnswer) {
+		return nil, "probe_fake_ip"
+	}
+	if err != nil || len(addresses) == 0 {
+		return nil, "probe_dns"
+	}
+	if remote {
+		for _, ip := range addresses {
+			if policy.Synthetic(ip) {
+				return nil, "probe_fake_ip"
+			}
+			if !PublicIP(ip) || n.Restricted != nil && n.Restricted(ip.String()) {
+				return nil, "probe_blocked"
+			}
 		}
 	}
 	return n.dialNumeric(ctx, network, addresses, port)
 }
 
-// Local subscriptions may explicitly use LAN hosts, but may never point
-// back to our listener or disclose protected names to the public resolver.
-func (n Network) LocalNode(ctx context.Context, network, endpoint string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(endpoint)
-	if err != nil || n.Restricted != nil && n.Restricted(host) {
-		return nil, Unsafe
-	}
-	addresses, err := n.Resolve(ctx, host)
-	if err != nil {
-		return nil, FetchFailed
-	}
-	return n.dialNumeric(ctx, network, addresses, port)
-}
-func (n Network) dialNumeric(ctx context.Context, network string, addresses []netip.Addr, port string) (net.Conn, error) {
+func (n Network) dialNumeric(ctx context.Context, network string, addresses []netip.Addr, port string) (net.Conn, string) {
 	for _, ip := range addresses {
 		ip = ip.Unmap()
-		if !ip.IsValid() || ip.IsMulticast() || ip.IsUnspecified() || ip.Zone() != "" || n.Self != nil && n.Self(net.JoinHostPort(ip.String(), port)) || n.Restricted != nil && n.Restricted(ip.String()) {
-			return nil, Unsafe
+		if !ip.IsValid() || ip.IsMulticast() || ip.IsUnspecified() || ip.Zone() != "" || n.Restricted != nil && n.Restricted(ip.String()) {
+			return nil, "probe_blocked"
+		}
+		if n.Self != nil && n.Self(net.JoinHostPort(ip.String(), port)) {
+			return nil, "probe_loop"
 		}
 	}
+	var last error
 	for _, ip := range addresses {
-		if c, e := n.Direct(ctx, network, net.JoinHostPort(ip.Unmap().String(), port)); e == nil {
-			return c, nil
+		c, err := n.Direct(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if err == nil {
+			return c, ""
 		}
+		last = err
 	}
-	return nil, FetchFailed
+	var netErr net.Error
+	switch {
+	case errors.Is(last, context.DeadlineExceeded), errors.As(last, &netErr) && netErr.Timeout():
+		return nil, "probe_timeout"
+	case errors.Is(last, syscall.ECONNREFUSED):
+		return nil, "probe_refused"
+	default:
+		return nil, "probe_connect"
+	}
 }
 func (n Network) Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
 	normalized, err := policy.Name(host)
@@ -317,7 +367,7 @@ func (n Network) feedTransport(ctx context.Context, u *url.URL, proxy func(strin
 			if splitErr != nil || normalizeErr != nil || normalized != host || p != port {
 				return nil, Unsafe
 			}
-			return n.dialNumeric(ctx, network, addresses, port)
+			return nodeResult(n.dialNumeric(ctx, network, addresses, port))
 		}
 		return tr, nil
 	}
@@ -375,7 +425,10 @@ func fetch(ctx context.Context, u *url.URL, tr http.RoundTripper) (string, Usage
 	if err != nil {
 		return "", Usage{}, Invalid
 	}
-	req.Header.Set("User-Agent", "Lanvia")
+	// Subscription panels pick the response format from the User-Agent. An
+	// unknown client gets base64 share links instead of Clash YAML, so present
+	// a widely recognized Clash client here.
+	req.Header.Set("User-Agent", "ClashforWindows/0.20.39")
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", Usage{}, FetchFailed

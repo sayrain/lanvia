@@ -51,11 +51,15 @@ struct ProfileEditor: View {
     @ViewState private var dns = ""
     @ViewState private var ca = ""
     @ViewState private var automatic = false
+    @ViewState private var legacyTLS = false
     @ViewState private var kind = "easyconnect"
     @ViewState private var address = ""
     @ViewState private var publicKey = ""
     @ViewState private var allowed = ""
     @ViewState private var keepalive = "0"
+    @ViewState private var importedPrivateKey = ""
+    @ViewState private var saveImportedKey = true
+    @ViewState private var importNote = ""
     @ViewState private var pending = false
     var body: some View {
         VStack(alignment:.leading,spacing:16) {
@@ -93,8 +97,8 @@ struct ProfileEditor: View {
                 GridRow { Text("企业 DNS"); TextField("默认使用网关下发的地址",text:$dns) }
                 GridRow {
                     Text("身份验证")
-                    ChoiceMenu("身份验证",selection:$automatic,value:automatic ? "自动生成 TOTP":"按网关要求手动输入口令") {
-                        Text("按网关要求手动输入口令").tag(false)
+                    ChoiceMenu("身份验证",selection:$automatic,value:automatic ? "自动生成 TOTP":"手动输入口令或验证码") {
+                        Text("手动输入口令或验证码").tag(false)
                         Text("自动生成 TOTP").tag(true)
                     }
                 }
@@ -111,7 +115,31 @@ struct ProfileEditor: View {
                         }
                     }
                 }
+                GridRow {
+                    Text("隧道兼容")
+                    Toggle("兼容旧版网关数据隧道（TLS 1.1）",isOn:$legacyTLS)
+                }
                 } else {
+                    GridRow {
+                        Text("快捷导入")
+                        HStack(spacing:8) {
+                            Button("导入 .conf 文件…") {
+                                do {
+                                    if let text = try LocalFile.read(limit:128*1024,fileTypes:[.plainText,.data]) {
+                                        parseWireGuardConf(text)
+                                    }
+                                } catch { core.issue = Message.text("read") }
+                            }
+                            Button("从剪贴板粘贴") {
+                                if let text = NSPasteboard.general.string(forType:.string), !text.clean.isEmpty {
+                                    parseWireGuardConf(text)
+                                } else {
+                                    core.issue = "剪贴板中没有 WireGuard 配置文本。"
+                                }
+                            }
+                            Spacer()
+                        }
+                    }
                     GridRow {Text("对端");TextField("vpn.example.test:51820",text:$gateway)}
                     GridRow {Text("对端公钥");TextField("Base64 格式",text:$publicKey)}
                     GridRow {Text("本机隧道 IP");TextField("10.20.0.2, fd00:12::2",text:$address)}
@@ -121,13 +149,20 @@ struct ProfileEditor: View {
                     }
                     GridRow {Text("企业 DNS");TextField("可选，须位于允许网段内",text:$dns)}
                     GridRow {Text("保活间隔");TextField("0 或 15 至 600 秒",text:$keepalive)}
+                    if !importedPrivateKey.isEmpty {
+                        GridRow {
+                            Text("本机私钥")
+                            Toggle("已解析 PrivateKey，保存时写入本机钥匙串",isOn:$saveImportedKey)
+                        }
+                    }
                 }
             }
             if kind=="easyconnect" {
-            Text("登录和数据隧道均要求 TLS 1.2 或更高版本并校验主机名。企业 CA 仅用于此配置。")
-                .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineSpacing(2).fixedSize(horizontal:false,vertical:true)
+                Hint(legacyTLS
+                    ? "登录门户仍强制 TLS 1.2+ 与证书/主机名校验，仅 L3 数据隧道允许协商 TLS 1.1。"
+                    : "默认要求 TLS 1.2+ 并校验主机名。若旧版深信服网关报加密不兼容，可勾选上方隧道兼容。")
             } else {
-                Hint("单一对端，每行一个 CIDR。请仅添加必要的企业网段，不支持默认路由。")
+                Hint(importNote.isEmpty ? "单一对端，每行一个 CIDR。请仅添加必要的企业网段，不支持默认路由。":importNote, !importNote.isEmpty)
             }
             if !core.issue.isEmpty { Hint(core.issue,true) }
             HStack {
@@ -149,7 +184,7 @@ struct ProfileEditor: View {
                 }
                 Spacer()
                 Button("取消",action:close).keyboardShortcut(.cancelAction)
-                Button("保存",action:save).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                Button("保存",action:save).buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
                     .disabled(name.clean.isEmpty || gateway.clean.isEmpty || pending)
             }
         }.formLayout()
@@ -161,6 +196,7 @@ struct ProfileEditor: View {
             ca = original.string("ca")
             dns = original.strings("dns").joined(separator:", ")
             automatic = original.bool("automatic")
+            legacyTLS = original.bool("legacyTLS")
             if !original.isEmpty {kind=original.string("type")}
             publicKey=original.string("publicKey")
             address=original.string("address")
@@ -174,6 +210,7 @@ struct ProfileEditor: View {
             profile["username"]=username.clean
             profile["ca"]=ca
             profile["automatic"]=automatic
+            profile["legacyTLS"]=legacyTLS
         } else {
             guard let interval=Int(keepalive.clean), !allowed.lines.isEmpty else {core.issue="请检查允许网段和保活间隔。";return}
             profile["publicKey"]=publicKey.clean
@@ -195,13 +232,79 @@ struct ProfileEditor: View {
                         do { try Vault.remove(oldAccount) } catch { core.issue = Message.text("keychain") }
                     }
                 }
+                if kind=="wireguard" && saveImportedKey && !importedPrivateKey.isEmpty {
+                    var savedProfile = profile
+                    let newID = result.string("data")
+                    if !newID.isEmpty { savedProfile["id"] = newID }
+                    let account = Vault.account(savedProfile, username:"")
+                    do { try Vault.save(Data(importedPrivateKey.utf8), account:account) }
+                    catch { core.issue = Message.text("keychain") }
+                    importedPrivateKey = ""
+                }
                 close()
             }
         }
     }
+    /// 解析标准 WireGuard .conf 文本，自动剔除全网默认路由并保护私钥仅存于内存/钥匙串。
+    private func parseWireGuardConf(_ text:String) {
+        core.issue = ""
+        importNote = ""
+        var section = ""
+        var parsedEndpoint = "", parsedPub = "", parsedAddr = "", parsedDNS = "", parsedKeep = "", parsedPriv = ""
+        var parsedAllowed:[String] = []
+        var filteredDefault = false
+        for raw in text.components(separatedBy:.newlines) {
+            let line = raw.split(separator:"#",maxSplits:1).first.map(String.init)?.clean ?? ""
+            if line.isEmpty { continue }
+            if line.hasPrefix("[") && line.hasSuffix("]") {
+                section = line.lowercased()
+                continue
+            }
+            guard let eq = line.firstIndex(of:"=") else { continue }
+            let k = String(line[..<eq]).clean.lowercased()
+            let v = String(line[line.index(after:eq)...]).clean
+            if section == "[interface]" {
+                switch k {
+                case "privatekey": parsedPriv = v
+                case "address": parsedAddr = v.lines.map { String($0.prefix(while:{$0 != "/"})) }.joined(separator:", ")
+                case "dns": parsedDNS = v
+                default: break
+                }
+            } else if section == "[peer]" {
+                switch k {
+                case "publickey": parsedPub = v
+                case "endpoint": parsedEndpoint = v
+                case "persistentkeepalive": parsedKeep = v
+                case "allowedips":
+                    for cidr in v.lines {
+                        if cidr == "0.0.0.0/0" || cidr == "::/0" { filteredDefault = true }
+                        else { parsedAllowed.append(cidr) }
+                    }
+                default: break
+                }
+            }
+        }
+        guard !parsedEndpoint.isEmpty || !parsedPub.isEmpty else {
+            core.issue = "未识别到有效的 WireGuard [Interface] / [Peer] 配置。"
+            return
+        }
+        if name.clean.isEmpty { name = "企业 WireGuard" }
+        if !parsedEndpoint.isEmpty { gateway = parsedEndpoint }
+        if !parsedPub.isEmpty { publicKey = parsedPub }
+        if !parsedAddr.isEmpty { address = parsedAddr }
+        if !parsedDNS.isEmpty { dns = parsedDNS }
+        if !parsedKeep.isEmpty { keepalive = parsedKeep }
+        if !parsedAllowed.isEmpty { allowed = parsedAllowed.joined(separator:"\n") }
+        if !parsedPriv.isEmpty { importedPrivateKey = parsedPriv; saveImportedKey = true }
+        if filteredDefault {
+            importNote = "已自动忽略 0.0.0.0/0 或 ::/0 默认路由，请确认「允许网段」仅包含公司内网 CIDR。"
+        } else {
+            importNote = "已从 WireGuard 配置自动填入字段，请核对后保存。"
+        }
+    }
 }
 
-private struct NetworkLines:View {
+struct NetworkLines:View {
     @Binding var text:String
     var height:CGFloat=88
     @FocusState private var focused:Bool
@@ -221,12 +324,12 @@ struct CompanyEditor: View {
     @ViewState private var networks = ""
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            EditorHeader(icon:"building.2",title:"公司网络范围",subtitle:"VPN 连接后优先匹配。每行一项，也可以用逗号分隔。")
+            EditorHeader(icon:"building.2",title:"公司网络范围",subtitle:"VPN 连接后，这些目标走企业 VPN。每行一项，也可以用逗号分隔。")
             Text("域名及其子域名").font(TypeScale.name.font)
             NetworkLines(text:$domains)
             Text("IP 地址或 CIDR 网段").font(TypeScale.name.font)
             NetworkLines(text:$networks)
-            Text(core.state.bool("recovered") ? "已恢复上一版。核对并保存后恢复联网，VPN 未连接时仍使用普通规则。" : "VPN 断开后，公司域名可能由普通 DNS 解析或交给订阅节点。可在分流规则中单独设置。").font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
+            Text(core.state.bool("recovered") ? "已恢复上一版。核对并保存后恢复联网，VPN 未连接时仍使用普通规则。" : "VPN 断开后，已识别的内网目标按本机配置处理，其余目标按本地与订阅规则分流。").font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
             if !core.issue.isEmpty { Hint(core.issue,true) }
             HStack {
                 Spacer()
@@ -237,7 +340,7 @@ struct CompanyEditor: View {
                             if r["error"] == nil { close() }
                         }
                     }
-                }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
             }
         }.formLayout()
         .onAppear { core.issue = "";domains = core.policy.strings("domains").joined(separator:"\n"); networks = core.policy.strings("networks").joined(separator:"\n") }
@@ -286,11 +389,12 @@ struct ImportEditor: View {
                             }
                         } catch { core.issue = Message.text("read") }
                     }
+                    Text("或直接拖放 .yaml 文件到此窗口").font(TypeScale.caption.font).foregroundStyle(Ink.soft)
                     Spacer()
                     Button("获取预览") {
                         if name.clean.isEmpty {name="新订阅"}
                         load("previewURL",["link":link.address.clean])
-                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(!link.hasAddress)
+                    }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(!link.hasAddress)
                 }.disabled(pending)
                 if pending { ProgressView("正在读取…").controlSize(.small) }
             } else {
@@ -307,17 +411,18 @@ struct ImportEditor: View {
                     Hint("有 \(preview.number("affected")) 个已选出口或规则目标将失效。相关连接会被阻断，需重新选择出口。",true)
                     Toggle("确认替换，稍后重新选择出口",isOn:$acceptRemoval).disabled(pending)
                 }
-                let issues=feed.strings("issues")
-                let certificate=issues.first?.hasPrefix("已保留证书验证")==true ? issues.first:nil
-                if let certificate {Hint(certificate,true)}
-                if preview.number("skipped") > 0 {
-                    let other=issues.dropFirst(certificate==nil ? 0:1)
-                    Text("已忽略 \(preview.number("skipped")) 项设置").foregroundStyle(Ink.amber)
-                    if !other.isEmpty {
-                        ScrollView {
-                            Text(other.joined(separator:"\n")).font(TypeScale.note.font).frame(maxWidth:.infinity,alignment:.leading)
-                        }.frame(height:min(120,CGFloat(other.count)*36))
-                    }
+                let review=SubscriptionReview(feed)
+                if let certificate=review.certificate {Hint(certificate,!review.strict)}
+                if let settings=review.groups[.accepted] {
+                    Text(settings.map(SubscriptionReview.display).joined(separator:"、")+(original.isEmpty ? "将在确认后采用。":"保留本机选择。"))
+                        .font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                }
+                if review.skipped>0 {
+                    let other=review.lines.filter{SubscriptionReview.Section($0) != .accepted}
+                    Text("未采用 \(review.skipped) 项，可在订阅详情中检查与处理").foregroundStyle(Ink.amber)
+                    ScrollView {
+                        Text(other.joined(separator:"\n")).font(TypeScale.note.font).frame(maxWidth:.infinity,alignment:.leading)
+                    }.frame(height:min(120,CGFloat(other.count)*36))
                 }
                 if feed.bool("remote") {
                     HStack {
@@ -344,12 +449,40 @@ struct ImportEditor: View {
                                 if result["error"] == nil { close() }
                             }
                         }
-                    }.buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(name.clean.isEmpty || pending || (preview.number("affected")>0 && !acceptRemoval))
+                    }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(name.clean.isEmpty || pending || (preview.number("affected")>0 && !acceptRemoval))
                 }
             }
         }
         .formLayout()
-        .onAppear { navigation.subscriptionInput=link;active=true;core.issue = "";name = original.string("name");interval = original.number("interval") }
+        .onDrop(of:[.fileURL],isTargeted:nil) { providers in
+            guard preview.isEmpty, !pending,
+                  let provider=providers.first(where:{$0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)}) else {return false}
+            provider.loadItem(forTypeIdentifier:UTType.fileURL.identifier,options:nil) { item,_ in
+                let url:URL? = (item as? Data).flatMap { URL(dataRepresentation:$0,relativeTo:nil) } ?? (item as? URL)
+                guard let url else {return}
+                Task { @MainActor in
+                    do {
+                        let text=try PrivateFile.read(url,limit:6*1024*1024)
+                        if name.clean.isEmpty {
+                            let stem=url.deletingPathExtension().lastPathComponent
+                            name=stem.isEmpty ? "本地订阅":stem
+                        }
+                        load("previewFile",["text":text])
+                    } catch { core.issue=Message.text("read") }
+                }
+            }
+            return true
+        }
+        .onAppear {
+            navigation.subscriptionInput=link;active=true;core.issue = ""
+            name = original.string("name").isEmpty ? original.string("droppedName") : original.string("name")
+            interval = original.number("interval")
+            let dropped = original.string("droppedText")
+            if !dropped.isEmpty && preview.isEmpty {
+                if name.clean.isEmpty { name = "本地订阅" }
+                load("previewFile",["text":dropped])
+            }
+        }
         .onDisappear { active=false;link.clear() }
         .onChange(of:core.ready) { _,ready in if !ready {pending=false} }
     }

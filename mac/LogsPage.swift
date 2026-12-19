@@ -5,7 +5,8 @@ enum LogItem {
     static let level=["info":"信息","warning":"警告","error":"错误"]
     static let messages=[
         "ready":"内核已就绪","listening":"系统代理转发端口已就绪","stopped":"转发端口已关闭",
-        "off":"VPN 已断开","connecting":"正在建立安全连接","otp":"等待动态口令","connected":"企业隧道已建立",
+        "off":"VPN 已断开","connecting":"正在建立安全连接","otp":"等待动态口令","await_message":"等待验证码","connected":"企业隧道已建立",
+        "tun_rechecking":"正在复核物理网卡、DNS 和 TUN 路由","tun_refreshed":"TUN 路径复核通过，已保留服务会话",
         "tun_on":"TUN 已启动","tun_off":"TUN 已关闭","imported":"已导入订阅","updated":"已完成订阅更新",
         "recovery_confirmed":"已核对恢复的公司网络范围","proxy_on":"系统代理已启用","proxy_off":"系统代理已关闭",
         "sleep":"已收到系统休眠事件","wake":"已收到系统唤醒事件","probe_done":"首跳测试完成",

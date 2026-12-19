@@ -8,7 +8,7 @@ final class NetworkSettings {
         return URL(fileURLWithPath:base)
     }
     private let file = directory.appendingPathComponent("fixture.plist")
-    init() throws {}
+    init(grant:Data) throws {}
     func read() throws -> Values {
         try PropertyListSerialization.propertyList(from:Data(contentsOf:file),format:nil) as! Values
     }

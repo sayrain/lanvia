@@ -118,7 +118,8 @@ func (d Document) RestoreBackup(encoded string, password []byte) (Document, erro
 			return Document{}, BackupInvalid
 		}
 		old := next.Feeds[0]
-		f := catalog.Feed{ID: ID(), Name: old.Name, URL: old.URL, Text: old.Text, Usage: old.Usage, Updated: old.Updated}
+		f := catalog.Feed{ID: ID(), Name: old.Name, URL: old.URL, Text: old.Text, Usage: old.Usage, Updated: old.Updated,
+			Skipped: old.Skipped, Issues: old.Issues, StrictTLS: old.StrictTLS}
 		if err := f.Validate(); err != nil {
 			return Document{}, BackupInvalid
 		}

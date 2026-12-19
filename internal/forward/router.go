@@ -25,19 +25,34 @@ var (
 )
 
 type Plan struct {
-	epoch   *byte
-	Table   *policy.Table
-	Index   catalog.Index
-	Remote  map[string]bool
-	Network catalog.Network
-	Expand  func(netip.Addr) string
+	epoch          *byte
+	Table          *policy.Table
+	Index          catalog.Index
+	Remote         map[string]bool
+	Network        catalog.Network
+	Expand         func(netip.Addr) string
+	BlockProxyIPv6 bool
+}
+type exitV4Entry struct {
+	ip      netip.Addr
+	err     error
+	expires int64
+}
+type exitV4Call struct {
+	done chan struct{}
+	ip   netip.Addr
+	err  error
 }
 type Router struct {
-	plan   atomic.Pointer[Plan]
-	vpn    *vpn.Manager
-	Ledger *observe.Ledger
-	mu     sync.RWMutex
-	listen string
+	plan       atomic.Pointer[Plan]
+	vpn        *vpn.Manager
+	Ledger     *observe.Ledger
+	mu         sync.RWMutex
+	listen     string
+	v4mu       sync.Mutex
+	v4Cache    map[string]exitV4Entry
+	v4Inflight map[string]*exitV4Call
+	dohUntil   map[string]int64
 }
 
 func New(plan *Plan, manager *vpn.Manager, b *observe.Ledger) *Router {
@@ -53,20 +68,30 @@ func (r *Router) Update(p *Plan) {
 	next.epoch = r.Plan().epoch
 	r.plan.Store(&next)
 }
+func (r *Router) clearExitV4Cache() {
+	r.v4mu.Lock()
+	r.v4Cache = nil
+	r.v4mu.Unlock()
+}
 func (r *Router) ReplaceNetwork(p *Plan) {
 	next := *p
 	next.epoch = new(byte)
 	r.plan.Store(&next)
+	r.clearExitV4Cache()
 }
 func (r *Router) Install(p *Plan) {
 	next := *p
 	next.epoch = new(byte)
 	p = &next
 	old := r.plan.Swap(p)
+	r.clearExitV4Cache()
 	state, link := r.vpn.Snapshot()
 	// Revoke stale exits, but avoid disrupting ordinary traffic when a
 	// successful authentication adds unrelated company ranges.
 	r.Ledger.DropIf(func(e observe.Entry) bool {
+		if old != nil && old.BlockProxyIPv6 != p.BlockProxyIPv6 && e.Exit == "PROXY" {
+			return true
+		}
 		d := policy.Destination{Host: e.Host, Port: e.Port, Network: e.Network, Process: e.Process}
 		ip, _ := netip.ParseAddr(e.IP)
 		if d.Host == "" {
@@ -95,7 +120,7 @@ func (r *Router) Install(p *Plan) {
 				return true
 			}
 		}
-		for _, target := range p.Index.Candidates(result.Target) {
+		for _, target := range p.Index.CandidatesFor(result.Target, d.Network) {
 			if target == e.Node || target == e.Exit {
 				return false
 			}
@@ -124,6 +149,65 @@ func (r *Router) CaptureRanges() policy.CaptureRanges {
 	state, link := r.vpn.Snapshot()
 	return r.Plan().Table.CaptureRanges(link != nil, state.Grants)
 }
+// ResolveBypass 为命中 Fake-IP 旁路的域名解析真实 IP（企业域走企业 DNS，专用内网域走内网 DNS，其余走物理 DNS）。
+func (r *Router) ResolveBypass(ctx context.Context, host string) ([]netip.Addr, error) {
+	plan := r.Plan()
+	state, link := r.vpn.Snapshot()
+	d := policy.Destination{Host: host, Network: "tcp", Port: 443}
+	decision := plan.Table.MatchSession(d, link != nil, state.Grants)
+	if decision.Target == policy.Block {
+		return nil, Blocked
+	}
+	if decision.Target == policy.Enterprise {
+		if link == nil {
+			return nil, Blocked
+		}
+		return link.Lookup(ctx, plan.Table.LookupName(host))
+	}
+	if servers := plan.Table.LANResolvers(host); len(servers) > 0 {
+		return plan.lookupLocal(ctx, host, servers, link != nil, state.Grants)
+	}
+	if plan.Network.Lookup == nil {
+		return nil, Unavailable
+	}
+	return plan.Network.Lookup(ctx, plan.Table.LookupName(host))
+}
+
+// ForwardDNS 仅将明确属于内网专用 DNS 或明确直连（且非待解析公网域）的非 A/AAAA 查询透传给对应解析器；
+// 凡走代理、走企业 VPN 或待 IP 规则判定的公网域名一律禁止发往物理 DNS，防止浏览器 HTTPS/SVCB 查询造成 DNS 泄漏。
+func (r *Router) ForwardDNS(ctx context.Context, host string, packet []byte) ([]byte, error) {
+	plan := r.Plan()
+	state, link := r.vpn.Snapshot()
+	decision := plan.Table.MatchSession(policy.Destination{Host: host, Network: "udp", Port: 53}, link != nil, state.Grants)
+	if decision.Target == policy.Block {
+		return nil, Blocked
+	}
+	if servers := plan.Table.LANResolvers(host); len(servers) > 0 {
+		for _, srv := range servers {
+			c, err := plan.Network.Direct(ctx, "udp", netip.AddrPortFrom(srv, 53).String())
+			if err != nil {
+				continue
+			}
+			_ = c.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+			_, werr := c.Write(packet)
+			var buf [4096]byte
+			n, rerr := c.Read(buf[:])
+			c.Close()
+			if werr == nil && rerr == nil && n >= 12 {
+				return append([]byte(nil), buf[:n]...), nil
+			}
+		}
+		return nil, Unavailable
+	}
+	if decision.NeedsIP || decision.Target != policy.Direct {
+		return nil, Unavailable
+	}
+	if plan.Network.ExchangeDNS == nil {
+		return nil, Unavailable
+	}
+	return plan.Network.ExchangeDNS(ctx, packet)
+}
+
 func (r *Router) Decide(d policy.Destination) policy.Decision {
 	state, link := r.vpn.Snapshot()
 	p := r.Plan()
@@ -201,13 +285,64 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 	}
 	state, link := r.vpn.Snapshot()
 	result := plan.Table.MatchSession(d, link != nil, state.Grants)
+	lookup := host
+	if plan.Expand != nil {
+		// Only the TUN resolver forces absolute names. The native resolver
+		// already applies the service's own search list outside TUN.
+		lookup = plan.Table.LookupName(host)
+	}
+	servers := plan.Table.LANResolvers(d.Host)
+	resolve := func() ([]netip.Addr, error) {
+		if len(servers) > 0 {
+			return plan.lookupLocal(ctx, d.Host, servers, link != nil, state.Grants)
+		}
+		return plan.Network.Resolve(ctx, lookup)
+	}
+	// Evaluating an IP rule for a proxy-bound name must not expose that name to
+	// the physical network's resolver. Resolve through the selected exit instead;
+	// if the exit cannot answer, the name still reaches it inside the tunnel.
+	resolveExit := func(target string) (string, []netip.Addr, error) {
+		// 出口 DNS 经 TCP 53 / TCP 443 DoH 隧道查询，始终按 tcp 候选查找代理节点，
+		// 避免 UDP（例如 WebRTC STUN / QUIC）在节点不支持 UDP 时误判为无节点而泄漏给物理 DNS。
+		choices := plan.Index.CandidatesFor(target, "tcp")
+		if len(choices) == 0 {
+			return "", nil, Unavailable
+		}
+		// A direct first member must not send the name to a later proxy.
+		node, ok := plan.Index.Nodes[choices[0]]
+		if !ok {
+			return "", nil, Unavailable
+		}
+		safe := plan.Network
+		safe.Self = r.self
+		ips, err := node.ResolveVia(ctx, safe, plan.Remote[node.Feed], lookup)
+		return node.ID, ips, err
+	}
 	if trace != nil {
 		trace.Decision = result
 	}
+	var exitResolvedNode string
+	var exitResolvedIPs []netip.Addr
 	if result.NeedsIP {
 		// Only a reached IP rule without no-resolve may ask for DNS. A
 		// hostname already claimed by the VPN never enters this branch.
-		if ips, err := plan.Network.Resolve(ctx, d.Host); err == nil && len(ips) > 0 {
+		var ips []netip.Addr
+		var err error
+		if len(servers) == 0 && result.Target != policy.Direct && result.Target != policy.Block && result.Target != policy.Enterprise {
+			exitResolvedNode, ips, err = resolveExit(result.Target)
+			exitResolvedIPs = ips
+			// 仅当目标非公网域名、当前完全未配置代理节点或远端公网 DNS 明确返回 NXDOMAIN（可能为内网域）时，
+			// 才回退本机物理 DNS；若代理节点存在但屏蔽 53/443、超时或不支持 UDP，绝不把公网域名泄漏给本机 ISP DNS。
+			noProxyConfigured := len(plan.Index.Nodes) == 0 && errors.Is(err, Unavailable)
+			if (err != nil || len(ips) == 0) && (!catalog.PublicName(d.Host) || errors.Is(err, catalog.ExitNoName) || noProxyConfigured) {
+				exitResolvedNode = ""
+				exitResolvedIPs = nil
+				ips, err = resolve()
+			}
+		} else {
+			ips, err = resolve()
+		}
+		if err == nil && len(ips) > 0 {
 			d.IP = ips[0].Unmap()
 			d.Resolved = true
 			result = plan.Table.MatchSession(d, link != nil, state.Grants)
@@ -215,8 +350,13 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 				trace.IPs = ips
 				trace.Decision = result
 			}
-		} else if trace != nil {
-			trace.LookupFailed = true
+		} else {
+			if trace != nil {
+				trace.LookupFailed = true
+			}
+			if len(servers) > 0 {
+				return nil, Unavailable
+			}
 		}
 		if plan.epoch != r.Plan().epoch {
 			return nil, Unavailable
@@ -225,7 +365,7 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 	if result.Target == policy.Block {
 		return nil, Blocked
 	}
-	choices := plan.Index.Candidates(result.Target)
+	choices := plan.Index.CandidatesFor(result.Target, d.Network)
 	if len(choices) == 0 {
 		return nil, Unavailable
 	}
@@ -255,7 +395,7 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 			}
 			addresses := []netip.Addr{d.IP}
 			if d.Host != "" {
-				addresses, err = link.Lookup(ctx, d.Host)
+				addresses, err = link.Lookup(ctx, plan.Table.LookupName(d.Host))
 				if err != nil {
 					if trace != nil {
 						trace.LookupFailed = true
@@ -287,11 +427,14 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 		case policy.Direct:
 			if trace != nil {
 				trace.Method = "system"
+				if len(servers) > 0 {
+					trace.Method = "lan"
+				}
 			}
 			ips := []netip.Addr{d.IP}
 			if !d.Resolved {
 				var e error
-				ips, e = plan.Network.Resolve(ctx, host)
+				ips, e = resolve()
 				if e != nil {
 					if trace != nil {
 						trace.LookupFailed = true
@@ -302,6 +445,7 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 			if trace != nil {
 				trace.IPs = ips
 			}
+			valid := make([]netip.Addr, 0, len(ips))
 			for _, a := range ips {
 				a = a.Unmap()
 				resolved := d
@@ -315,11 +459,15 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 				if r.self(address) {
 					return nil, Loop
 				}
-				conn, err = plan.Network.Direct(ctx, d.Network, address)
+				valid = append(valid, a)
+			}
+			if len(valid) == 1 {
+				conn, err = plan.Network.Direct(ctx, d.Network, netip.AddrPortFrom(valid[0], d.Port).String())
 				if err == nil {
-					ip = a.String()
-					break
+					ip = valid[0].String()
 				}
+			} else if len(valid) > 1 {
+				conn, ip, err = dialDirectHappy(ctx, valid, d.Network, d.Port, plan.Network.Direct)
 			}
 		default:
 			if trace != nil {
@@ -332,10 +480,45 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 			node, feed, exit = n.ID, n.Feed, "PROXY"
 			safe := plan.Network
 			safe.Self = r.self
+			dialEndpoint := endpoint
+			if plan.BlockProxyIPv6 {
+				if d.Host == "" {
+					if d.IP.IsValid() && d.IP.Is6() {
+						return nil, Blocked
+					}
+				} else {
+					var v4 netip.Addr
+					if exitResolvedNode == n.ID {
+						for _, candidate := range exitResolvedIPs {
+							if candidate = candidate.Unmap(); candidate.Is4() {
+								v4 = candidate
+								break
+							}
+						}
+					}
+					if !v4.IsValid() {
+						var rerr error
+						v4, rerr = r.resolveExitV4(ctx, plan, n, lookup)
+						if errors.Is(rerr, catalog.ExitNoV4) || errors.Is(rerr, catalog.ExitNoName) {
+							return nil, Blocked
+						}
+						if rerr != nil && ctx.Err() != nil {
+							return nil, Unavailable
+						}
+					}
+					if v4.IsValid() {
+						dialEndpoint = net.JoinHostPort(v4.String(), strconv.Itoa(int(d.Port)))
+						ip = v4.String()
+						if trace != nil && len(trace.IPs) == 0 {
+							trace.IPs = []netip.Addr{v4}
+						}
+					}
+				}
+			}
 			if d.Network == "udp" {
-				conn, err = n.OpenDatagram(ctx, safe, plan.Remote[feed], endpoint)
+				conn, err = n.OpenDatagram(ctx, safe, plan.Remote[feed], dialEndpoint)
 			} else {
-				conn, err = n.Open(ctx, safe, plan.Remote[feed], endpoint)
+				conn, err = n.Open(ctx, safe, plan.Remote[feed], dialEndpoint)
 			}
 		}
 		if err == nil && conn != nil {
@@ -366,25 +549,202 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 	}
 	return nil, Unavailable
 }
-func (r *Router) Check(ctx context.Context, expected catalog.Node) catalog.Health {
+func (r *Router) resolveExitV4(ctx context.Context, plan *Plan, n catalog.Node, host string) (netip.Addr, error) {
+	key := n.ID + "\x00" + host
+	now := time.Now().Unix()
+	r.v4mu.Lock()
+	if entry, ok := r.v4Cache[key]; ok && now < entry.expires {
+		r.v4mu.Unlock()
+		return entry.ip, entry.err
+	}
+	if inflight, ok := r.v4Inflight[key]; ok {
+		r.v4mu.Unlock()
+		select {
+		case <-inflight.done:
+			return inflight.ip, inflight.err
+		case <-ctx.Done():
+			return netip.Addr{}, ctx.Err()
+		}
+	}
+	preferDoH := r.dohUntil[n.ID] > now
+	call := &exitV4Call{done: make(chan struct{})}
+	if r.v4Inflight == nil {
+		r.v4Inflight = make(map[string]*exitV4Call, 16)
+	}
+	r.v4Inflight[key] = call
+	r.v4mu.Unlock()
+
+	go func() {
+		qctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		safe := plan.Network
+		safe.Self = r.self
+		ips, ttl, usedDoH, err := n.ResolveV4Via(qctx, safe, plan.Remote[n.Feed], host, preferDoH)
+		var chosen netip.Addr
+		if err == nil {
+			for _, candidate := range ips {
+				if candidate = candidate.Unmap(); candidate.Is4() {
+					chosen = candidate
+					break
+				}
+			}
+			if !chosen.IsValid() {
+				err = catalog.ExitNoV4
+			}
+		}
+		call.ip = chosen
+		call.err = err
+
+		doneAt := time.Now().Unix()
+		r.v4mu.Lock()
+		delete(r.v4Inflight, key)
+		if usedDoH && (err == nil || errors.Is(err, catalog.ExitNoV4) || errors.Is(err, catalog.ExitNoName)) {
+			if r.dohUntil == nil {
+				r.dohUntil = make(map[string]int64, 8)
+			}
+			r.dohUntil[n.ID] = doneAt + 600
+		}
+		if r.Plan().epoch == plan.epoch && qctx.Err() == nil {
+			var cacheFor int64
+			switch {
+			case err == nil && chosen.IsValid():
+				cacheFor = max(int64(ttl/time.Second), 60)
+			case errors.Is(err, catalog.ExitNoV4), errors.Is(err, catalog.ExitNoName):
+				cacheFor = 60
+			default:
+				// 节点屏蔽 1.1.1.1 / 8.8.8.8 时短冷却 30s，避免每次建连重复等待解析超时。
+				cacheFor = 30
+			}
+			if r.v4Cache == nil {
+				r.v4Cache = make(map[string]exitV4Entry, 64)
+			}
+			if len(r.v4Cache) >= 2048 {
+				for k, v := range r.v4Cache {
+					if doneAt >= v.expires {
+						delete(r.v4Cache, k)
+					}
+				}
+				if len(r.v4Cache) >= 2048 {
+					for k := range r.v4Cache {
+						delete(r.v4Cache, k)
+						break
+					}
+				}
+			}
+			r.v4Cache[key] = exitV4Entry{ip: chosen, err: err, expires: doneAt + cacheFor}
+		}
+		r.v4mu.Unlock()
+		close(call.done)
+	}()
+
+	select {
+	case <-call.done:
+		return call.ip, call.err
+	case <-ctx.Done():
+		return netip.Addr{}, ctx.Err()
+	}
+}
+
+func dialDirectHappy(ctx context.Context, ips []netip.Addr, network string, port uint16, direct func(context.Context, string, string) (net.Conn, error)) (net.Conn, string, error) {
+	ordered := make([]netip.Addr, 0, len(ips))
+	var v4, v6 []netip.Addr
+	for _, a := range ips {
+		if a.Is4() {
+			v4 = append(v4, a)
+		} else {
+			v6 = append(v6, a)
+		}
+	}
+	for i := 0; i < len(v4) || i < len(v6); i++ {
+		if i < len(v4) {
+			ordered = append(ordered, v4[i])
+		}
+		if i < len(v6) {
+			ordered = append(ordered, v6[i])
+		}
+	}
+	type res struct {
+		c   net.Conn
+		ip  string
+		err error
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	limit := min(len(ordered), 4)
+	ch := make(chan res, limit)
+	started := 0
+	launch := func(a netip.Addr) {
+		started++
+		go func() {
+			c, err := direct(raceCtx, network, netip.AddrPortFrom(a, port).String())
+			select {
+			case ch <- res{c, a.String(), err}:
+			case <-raceCtx.Done():
+				if c != nil {
+					c.Close()
+				}
+			}
+		}()
+	}
+	launch(ordered[0])
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	var lastErr error
+	done := 0
+	for done < limit {
+		if started < limit {
+			select {
+			case r := <-ch:
+				done++
+				if r.err == nil && r.c != nil {
+					cancel()
+					return r.c, r.ip, nil
+				}
+				lastErr = r.err
+				if started < limit {
+					launch(ordered[started])
+					timer.Reset(250 * time.Millisecond)
+				}
+			case <-timer.C:
+				launch(ordered[started])
+				if started < limit {
+					timer.Reset(250 * time.Millisecond)
+				}
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			}
+		} else {
+			select {
+			case r := <-ch:
+				done++
+				if r.err == nil && r.c != nil {
+					cancel()
+					return r.c, r.ip, nil
+				}
+				lastErr = r.err
+			case <-ctx.Done():
+				return nil, "", ctx.Err()
+			}
+		}
+	}
+	return nil, "", lastErr
+}
+
+func (r *Router) Check(ctx context.Context, expected catalog.Node, urlTest bool) catalog.Health {
 	p := r.Plan()
 	n, exists := p.Index.Nodes[expected.ID]
-	h := catalog.Health{Checked: time.Now().Unix()}
-	if !exists || n != expected || r.self(n.Endpoint()) {
-		h.Error = "invalid_node"
-		return h
+	if !exists || n != expected {
+		return catalog.Health{Checked: time.Now().Unix(), Error: "invalid_node"}
+	}
+	if r.self(n.Endpoint()) {
+		return catalog.Health{Checked: time.Now().Unix(), Error: "probe_loop"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	start := time.Now()
 	safe := p.Network
 	safe.Self = r.self
-	c, e := n.Reach(ctx, safe, p.Remote[n.Feed])
-	if e != nil {
-		h.Error = "unreachable"
-	} else {
-		h.Latency = max(1, int(time.Since(start).Milliseconds()))
-		c.Close()
+	if urlTest {
+		return n.ProbeURL(ctx, safe, p.Remote[n.Feed])
 	}
-	return h
+	return n.Probe(ctx, safe, p.Remote[n.Feed])
 }

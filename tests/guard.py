@@ -12,6 +12,7 @@ import tempfile
 root=Path(__file__).resolve().parents[1]
 guard=root/'.build/guard-test'
 key=base64.b64encode(os.urandom(32)).decode()
+grant=base64.b64encode(os.urandom(32)).decode()
 
 def line(p):
     assert select.select([p.stdout],[],[],5)[0],"guard did not respond"
@@ -19,7 +20,7 @@ def line(p):
 
 def start(op='enable',status='on',**extra):
     p=subprocess.Popen([guard,'--stdio'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,cwd=d)
-    p.stdin.write(json.dumps(dict(dict(api="1",op=op,key=key,port=40821),**extra)).encode()+b'\n')
+    p.stdin.write(json.dumps(dict(dict(api="1",op=op,key=key,port=40821,authorization=grant),**extra)).encode()+b'\n')
     p.stdin.flush()
     result=line(p)
     assert result==status,(result,status)

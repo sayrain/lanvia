@@ -3,63 +3,77 @@ package policy
 import (
 	"net/netip"
 	"strings"
+
+	"lanvia/internal/vpn"
 )
 
-// Only report a conflict when a prior condition covers the entire rule.
-// Keep raw-address matches separate from fall-through DNS decisions.
+// Coverage is a structural fact, not a warning. A page compares effective
+// exits against the current choices and checks the actual match separately.
 type coverage struct {
 	exact         map[string]int
 	suffix        map[string]int
+	keywords      keywordIndex
 	raw, resolved prefixIndex
 	match         int
 	resolve       bool
 }
 
 func (c *coverage) check(e entry, order int) int {
-	if c.match != 0 {
-		return c.match
-	}
 	kind, key := e.rule.Kind, e.rule.Value
-	if kind == "MATCH" {
-		c.match = order
-		return 0
+	best := order
+	if c.match != 0 {
+		// A catch-all ends the search, but an earlier condition may win.
+		best = c.match
 	}
 	if !e.rule.NoResolve && (kind == "IP-CIDR" || kind == "GEOIP" || kind == "IP-RANGE") {
 		c.resolve = true
 	}
 	switch kind {
-	case "DOMAIN", "DOMAIN-SUFFIX":
-		if prev := suffixFirst(c.suffix, key, order); prev < order {
-			return prev
+	case "MATCH":
+		c.match = best
+	case "DOMAIN-KEYWORD":
+		best = c.keywords.first(key, best)
+		if best == order {
+			c.keywords.insert(key, order)
 		}
-		if kind == "DOMAIN-SUFFIX" {
+	case "DOMAIN", "DOMAIN-SUFFIX":
+		// A literal keyword in the suffix occurs in every subdomain.
+		best = c.keywords.first(key, suffixFirst(c.suffix, key, best))
+		if kind == "DOMAIN" {
+			best = c.same(kind, key, best, order)
+		} else if best == order {
 			insert(&c.suffix, key, order)
-			return 0
 		}
 	case "IP-CIDR":
-		prefix := e.prefix
-		prior := c.raw.cover(prefix, order)
+		// A no-resolve rule before the first resolving rule only sees raw IPs.
 		if c.resolve {
-			prior = c.resolved.cover(prefix, order)
-			c.resolved.insert(prefix, order)
+			best = c.resolved.cover(e.prefix, best)
+			c.resolved.insert(e.prefix, order)
+		} else {
+			best = c.raw.cover(e.prefix, best)
 		}
-		c.raw.insert(prefix, order)
-		if prior < order {
-			return prior
-		}
-		return 0
-	case "GEOIP", "IP-RANGE":
-		if !c.resolve {
+		c.raw.insert(e.prefix, order)
+	default:
+		if !c.resolve && (kind == "GEOIP" || kind == "IP-RANGE") {
 			key = "raw:" + key
 		}
-	case "DOMAIN-KEYWORD":
-		key = strings.ToLower(key)
+		best = c.same(kind, key, best, order)
 	}
-	tag := kind + "\x00" + key
-	prior := c.exact[tag]
-	insert(&c.exact, tag, order)
-	return prior
+	if best == order {
+		return 0
+	}
+	return best
 }
+
+func (c *coverage) same(kind, key string, best, order int) int {
+	tag := kind + "\x00" + key
+	if prev := c.exact[tag]; prev != 0 {
+		return min(best, prev)
+	}
+	insert(&c.exact, tag, order)
+	return best
+}
+
 func (p *prefixIndex) cover(prefix netip.Prefix, best int) int {
 	for _, bits := range p.lengths[family(prefix.Addr())] {
 		if bits > prefix.Bits() {
@@ -77,4 +91,48 @@ func (p *prefixIndex) cover(prefix netip.Prefix, best int) int {
 
 func (t *Table) CoveredBy(position int) int {
 	return t.shadow[position]
+}
+
+// ordinaryAt translates the visible order, including the reserved loopback
+// and LAN positions, into the compact list of enabled user and feed rules.
+func (t *Table) ordinaryAt(order int) (entry, bool) {
+	i := order - len(t.protected) - 2
+	if t.scene == Follow && i >= t.localCount {
+		if i == t.localCount {
+			return entry{}, false
+		}
+		i--
+	}
+	if i < 0 || i >= len(t.rules) || t.mode != "rule" {
+		return entry{}, false
+	}
+	return t.rules[i], true
+}
+
+// Review compares a listed rule with the winner for a concrete TCP example.
+// Without a concrete host it returns only the provable covering condition.
+// The caller must not present such a condition as an observed connection.
+func (t *Table) Review(order int, online bool, grants map[vpn.Resource]bool) (requested, winner Decision, host string) {
+	current, ok := t.ordinaryAt(order)
+	if !ok {
+		return
+	}
+	requested = t.decide(current.action(order), online)
+	switch current.rule.Kind {
+	case "DOMAIN", "DOMAIN-SUFFIX":
+		host = current.rule.Value
+		if current.rule.Kind == "DOMAIN-SUFFIX" && !strings.Contains(host, ".") {
+			host = "www." + host
+		}
+	case "IP-CIDR", "IP-RANGE":
+		host = current.prefix.Addr().String()
+	default:
+		earlier := t.CoveredBy(order)
+		if prior, ok := t.ordinaryAt(earlier); ok {
+			winner = t.decide(prior.action(earlier), online)
+		}
+		return
+	}
+	winner = t.MatchSession(Destination{Host: host, Network: "tcp", Port: 443}, online, grants)
+	return
 }

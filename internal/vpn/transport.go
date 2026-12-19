@@ -22,27 +22,54 @@ func (g *portal) secure(ctx context.Context, l3 bool) (*tls.UConn, error) {
 	if err != nil {
 		return nil, transportFailure(err)
 	}
-	cfg := &tls.Config{ServerName: g.host, RootCAs: g.roots, MinVersion: tls.VersionTLS12, DynamicRecordSizingDisabled: true}
+	minVer := uint16(tls.VersionTLS12)
+	if l3 && g.legacyTLS {
+		// 仅在用户为旧版深信服网关显式开启兼容模式时，允许 L3IP 数据隧道协商 TLS 1.1；
+		// 门户登录与证书链/主机名校验仍严格执行。
+		minVer = tls.VersionTLS11
+	}
+	cfg := &tls.Config{ServerName: g.host, RootCAs: g.roots, MinVersion: minVer, DynamicRecordSizingDisabled: true}
 	conn := tls.UClient(raw, cfg, tls.HelloGolang)
 	if l3 {
 		conn = tls.UClient(raw, cfg, tls.HelloCustom)
-		spec := tls.ClientHelloSpec{
-			TLSVersMin: tls.VersionTLS12, TLSVersMax: tls.VersionTLS13,
-			CipherSuites: []uint16{
-				tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256,
-				tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-				tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-			},
-			Extensions: []tls.TLSExtension{
-				&tls.SNIExtension{}, &tls.ExtendedMasterSecretExtension{},
-				&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}},
-				&tls.SupportedPointsExtension{SupportedPoints: []byte{0}},
-				&tls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
-					tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256, tls.Ed25519, tls.PSSWithSHA384, tls.ECDSAWithP384AndSHA384, tls.PSSWithSHA512, tls.PKCS1WithSHA256, tls.PKCS1WithSHA384, tls.PKCS1WithSHA512}},
-				&tls.SupportedVersionsExtension{Versions: []uint16{tls.VersionTLS13, tls.VersionTLS12}},
-				&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519}}},
-				&tls.GenericExtension{Id: 15, Data: []byte{1}},
-			},
+		var spec tls.ClientHelloSpec
+		if g.legacyTLS {
+			spec = tls.ClientHelloSpec{
+				TLSVersMin: tls.VersionTLS11, TLSVersMax: tls.VersionTLS12,
+				CipherSuites: []uint16{
+					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+					tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+					tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA, tls.TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
+					tls.TLS_RSA_WITH_AES_128_GCM_SHA256, tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+					tls.TLS_RSA_WITH_AES_128_CBC_SHA, tls.TLS_RSA_WITH_AES_256_CBC_SHA,
+				},
+				Extensions: []tls.TLSExtension{
+					&tls.SNIExtension{}, &tls.ExtendedMasterSecretExtension{},
+					&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}},
+					&tls.SupportedPointsExtension{SupportedPoints: []byte{0}},
+					&tls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
+						tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256, tls.Ed25519, tls.PSSWithSHA384, tls.ECDSAWithP384AndSHA384, tls.PSSWithSHA512, tls.PKCS1WithSHA256, tls.PKCS1WithSHA384, tls.PKCS1WithSHA512}},
+				},
+			}
+		} else {
+			spec = tls.ClientHelloSpec{
+				TLSVersMin: tls.VersionTLS12, TLSVersMax: tls.VersionTLS13,
+				CipherSuites: []uint16{
+					tls.TLS_AES_128_GCM_SHA256, tls.TLS_AES_256_GCM_SHA384, tls.TLS_CHACHA20_POLY1305_SHA256,
+					tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256, tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+					tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+				},
+				Extensions: []tls.TLSExtension{
+					&tls.SNIExtension{}, &tls.ExtendedMasterSecretExtension{},
+					&tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}},
+					&tls.SupportedPointsExtension{SupportedPoints: []byte{0}},
+					&tls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []tls.SignatureScheme{
+						tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256, tls.Ed25519, tls.PSSWithSHA384, tls.ECDSAWithP384AndSHA384, tls.PSSWithSHA512, tls.PKCS1WithSHA256, tls.PKCS1WithSHA384, tls.PKCS1WithSHA512}},
+					&tls.SupportedVersionsExtension{Versions: []uint16{tls.VersionTLS13, tls.VersionTLS12}},
+					&tls.KeyShareExtension{KeyShares: []tls.KeyShare{{Group: tls.X25519}}},
+					&tls.GenericExtension{Id: 15, Data: []byte{1}},
+				},
+			}
 		}
 		if err := conn.ApplyPreset(&spec); err != nil {
 			raw.Close()
@@ -60,7 +87,7 @@ func (g *portal) secure(ctx context.Context, l3 bool) (*tls.UConn, error) {
 		return nil, transportFailure(err)
 	}
 	state := conn.ConnectionState()
-	if state.Version < tls.VersionTLS12 || len(state.VerifiedChains) == 0 {
+	if state.Version < minVer || len(state.VerifiedChains) == 0 {
 		raw.Close()
 		return nil, Certificate
 	}

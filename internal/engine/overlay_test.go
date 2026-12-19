@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lanvia/internal/lab"
+	"lanvia/internal/observe"
 	"lanvia/internal/policy"
 	"lanvia/internal/vpn"
 )
@@ -86,7 +87,24 @@ func TestConnectionPolicyOnWire(t *testing.T) {
 		}
 		return c
 	}
+	// Verify the actual active flow, not just the offline prediction. The
+	// installed rules acquire new positions when the lab grants resources.
+	checkFlow := func(exit string) {
+		t.Helper()
+		v := s.call(command{Op: "match", Destination: policy.Destination{Host: "git.corp.test", Port: 22, Network: "tcp"}}).(map[string]any)
+		q := observe.Query{Section: "connections", Limit: 5, Search: fmt.Sprintf("#%.0f", v["order"])}
+		page := s.call(command{Op: "view", Query: q}).(map[string]any)
+		rows, _ := page["connections"].([]any)
+		if len(rows) != 1 {
+			t.Fatal("missing active flow", exit, len(rows))
+		}
+		flow := rows[0].(map[string]any)
+		if flow["exit"] != exit || flow["rule"] != v["rule"] || flow["order"] != v["order"] || flow["source"] != v["source"] || flow["group"] != v["target"] {
+			t.Fatal("live flow disagrees with matcher", flow, v)
+		}
+	}
 	before := open("proxy")
+	checkFlow("PROXY")
 	p := vpn.Profile{Type: "easyconnect", Name: "Lab", Gateway: g.URL, CA: g.CA, Username: lab.User}
 	p.ID = s.call(command{Op: "saveProfile", Profile: p}).(string)
 	s.call(command{Op: "connect", ID: p.ID, Profile: p, Password: lab.Password})
@@ -101,6 +119,7 @@ func TestConnectionPolicyOnWire(t *testing.T) {
 		}
 	}
 	active := open("probe")
+	checkFlow("VPN")
 	if routed.Load() != 2 || g.Queries.Load() != 1 {
 		t.Fatal("name or traffic escaped", routed.Load(), g.Queries.Load())
 	}

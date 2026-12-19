@@ -10,6 +10,15 @@ typedef struct {
     char name[IFNAMSIZ];
 } lv_link;
 
+typedef struct {
+    void *client;
+    int wake;
+} lv_proxy_link;
+
 int lv_open(lv_link *link,const char *service,const char *requirement,const void *ticket);
 int lv_commit(void *client);
+int lv_refresh(void *client,lv_link *link);
 void lv_close(void *client);
+
+int lv_proxy_open(lv_proxy_link *link,const char *service,const char *requirement,unsigned port);
+void lv_proxy_close(void *client);

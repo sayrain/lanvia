@@ -35,9 +35,13 @@ type Preferences struct {
 	HideDock   bool   `json:"hideDock,omitempty"`
 	HideMenu   bool   `json:"hideMenu,omitempty"`
 	ShowRate   bool   `json:"showRate,omitempty"`
-	ShowVPN    bool   `json:"showVPN,omitempty"`
-	Hotkey     bool   `json:"hotkey,omitempty"`
-	Appearance string `json:"appearance,omitempty"`
+	ShowVPN      bool   `json:"showVPN,omitempty"`
+	Hotkey       bool   `json:"hotkey,omitempty"`
+	Appearance   string `json:"appearance,omitempty"`
+	ProbeMode    string `json:"probeMode,omitempty"`
+	AutoTakeover bool   `json:"autoTakeover,omitempty"`
+	ClassicMenu  bool   `json:"classicMenu,omitempty"`
+	ProxyIPv6    bool   `json:"proxyIPv6,omitempty"`
 }
 type Document struct {
 	Schema      int               `json:"schema"`
@@ -65,9 +69,11 @@ func Default() Document {
 	return d
 }
 func (d Document) Clone() Document {
+	d.Policy.LAN = d.Policy.LAN.Clone()
 	d.Policy.Domains = slices.Clone(d.Policy.Domains)
 	d.Policy.Networks = slices.Clone(d.Policy.Networks)
 	d.Policy.Local = slices.Clone(d.Policy.Local)
+	d.Policy.Exceptions = slices.Clone(d.Policy.Exceptions)
 	d.Policy.Learned = slices.Clone(d.Policy.Learned)
 	d.Profiles = slices.Clone(d.Profiles)
 	d.Feeds = slices.Clone(d.Feeds)
@@ -103,6 +109,9 @@ func Decode(raw []byte) (Document, error) {
 		return Document{}, Invalid
 	}
 	d := wrapper.Document
+	if d.Policy.LAN == nil {
+		d.Policy.LAN = policy.DefaultLAN()
+	}
 	if d.Schema == 1 {
 		d.Schema = Schema
 		if d.Preferences.Days == 0 {
@@ -131,17 +140,10 @@ func Decode(raw []byte) (Document, error) {
 		if !ok {
 			return Document{}, Invalid
 		}
-		issues, skipped := f.Issues, f.Skipped
 		f.URL = s.URL
 		f.Text = s.Text
 		if err := f.Validate(); err != nil {
 			return Document{}, Invalid
-		}
-		if skipped >= f.Skipped && skipped > 0 && len(issues) <= 36 {
-			f.Issues = issues
-			f.Skipped = skipped
-			f.Parsed.Issues = issues
-			f.Parsed.Skipped = skipped
 		}
 	}
 	if _, _, _, e := d.Compile(nil); e != nil {
@@ -155,7 +157,7 @@ func (d Document) Validate() error {
 	if !slices.Contains([]int{0, 80, 90, 100, 110, 125, 150}, p.Zoom) {
 		return Invalid
 	}
-	if p.HideDock && p.HideMenu || !slices.Contains([]string{"", "system", "light", "dark"}, p.Appearance) {
+	if p.HideDock && p.HideMenu || !slices.Contains([]string{"", "system", "light", "dark"}, p.Appearance) || !slices.Contains([]string{"", "first-hop", "url-test"}, p.ProbeMode) {
 		return Invalid
 	}
 	if !slices.Contains([]string{"", "all", "exits", "summary"}, p.Scope) || p.Space < 0 || p.Space > 32 || d.Schema != Schema || len(d.Feeds) > 64 || len(d.Profiles) > 64 || p.Days < 1 || p.Days > 366 || p.Logs < 0 || p.Logs > 5000 || p.Port != 0 && p.Port < 1024 || p.Port > 65535 {
@@ -192,6 +194,14 @@ func (d Document) Validate() error {
 			return Invalid
 		}
 	}
+	if len(d.Policy.Exceptions) > policy.MaxExceptions {
+		return Invalid
+	}
+	for _, x := range d.Policy.Exceptions {
+		if !claim(x.ID) || d.Feed(x.Feed) < 0 || x.Category() == "" || len(x.PriorValue) > 512 || len(x.Value) > 253 {
+			return Invalid
+		}
+	}
 	return nil
 }
 func (d Document) Compile(health map[string]catalog.Health) (*policy.Table, catalog.Index, map[string]bool, error) {
@@ -207,6 +217,11 @@ func (d Document) Compile(health map[string]catalog.Health) (*policy.Table, cata
 		}
 		remote[f.ID] = f.Remote
 		for _, n := range f.Parsed.Nodes {
+			// Project onto a value copy. Probes, UDP and stream forwarding all
+			// share this index. The sealed provider data stays unchanged.
+			if f.StrictTLS {
+				n.Insecure = false
+			}
 			idx.Nodes[n.ID] = n
 		}
 		for _, group := range f.Parsed.Groups {
@@ -214,7 +229,25 @@ func (d Document) Compile(health map[string]catalog.Health) (*policy.Table, cata
 		}
 		sub = append(sub, f.Parsed.Rules...)
 	}
-	t, e := policy.Compile(d.Policy, sub)
+	config := d.Policy
+	// A group may have been changed to REJECT since the review. Never use
+	// an exception to override an explicit block or a missing exit.
+	if len(config.Exceptions) > 0 {
+		unavailable := map[string]bool{}
+		config.Exceptions = slices.DeleteFunc(slices.Clone(config.Exceptions), func(x policy.Exception) bool {
+			for _, target := range []string{x.PriorTarget, x.Target} {
+				if _, ok := unavailable[target]; !ok {
+					path := idx.Candidates(target)
+					unavailable[target] = len(path) == 0 || slices.Contains(path, policy.Block)
+				}
+				if unavailable[target] {
+					return true
+				}
+			}
+			return false
+		})
+	}
+	t, e := policy.Compile(config, sub)
 	return t, idx, remote, e
 }
 
@@ -223,6 +256,7 @@ func (d Document) Compile(health map[string]catalog.Health) (*policy.Table, cata
 func (d Document) Export() ([]byte, error) {
 	out := d.Clone()
 	out.Policy.Learned = nil
+	out.Policy.Exceptions = nil
 	out.Stars = nil
 	out.Choices = nil
 	for i := range out.Profiles {
@@ -248,6 +282,9 @@ func (d Document) Restore(raw []byte) (Document, error) {
 		return Document{}, Invalid
 	}
 	// Routing files cannot name a keychain entry or install a trust anchor.
+	if imported.Policy.LAN == nil {
+		imported.Policy.LAN = policy.DefaultLAN()
+	}
 	imported.resetIdentities()
 	for i := range imported.Profiles {
 		p := &imported.Profiles[i]
@@ -255,6 +292,7 @@ func (d Document) Restore(raw []byte) (Document, error) {
 		p.CA = ""
 	}
 	imported.Feeds = slices.Clone(d.Feeds)
+	imported.Policy.Exceptions = slices.Clone(d.Policy.Exceptions)
 	imported.Stars = maps.Clone(d.Stars)
 	imported.Choices = maps.Clone(d.Choices)
 	imported.Policy.Learned = nil

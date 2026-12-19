@@ -44,7 +44,8 @@ struct MenuKey: Hashable {
         case (true,true): return "TUN + 系统代理"
         }
     }
-    var label: String { "Lanvia · VPN " + phase.label + " · " + (mode == "均关闭" ? "TUN 和系统代理均关闭" : mode) }
+    var label: String { label(for: phase.label) }
+    func label(for status:String) -> String { "Lanvia · VPN " + status + " · " + (mode == "均关闭" ? "TUN 和系统代理均关闭" : mode) }
 }
 
 @MainActor

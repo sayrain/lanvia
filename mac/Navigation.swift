@@ -4,6 +4,12 @@ import SwiftUI
 enum Page:String, CaseIterable, Identifiable {
     case overview, proxy, subscriptions, vpn, rules, connections, stats, logs, settings
     var id:String { rawValue }
+    /// 侧栏主导航保留 6 个核心入口，网络连接 / 流量统计 / 日志诊断整合在「网络活动」内以原生分段切换。
+    static let primarySidebar:[Page] = [.overview, .proxy, .vpn, .subscriptions, .rules, .connections]
+    static let activityTabs:[Page] = [.connections, .stats, .logs]
+    var isActivity:Bool { Self.activityTabs.contains(self) }
+    var sidebarLabel:String { isActivity ? "网络活动" : label }
+    var sidebarIcon:String { isActivity ? "waveform.path.ecg" : icon }
     var label:String {
         switch self {
         case .overview: return "总览"
@@ -15,6 +21,14 @@ enum Page:String, CaseIterable, Identifiable {
         case .stats: return "流量统计"
         case .logs: return "日志诊断"
         case .settings: return "设置"
+        }
+    }
+    var shortLabel:String {
+        switch self {
+        case .connections: return "实时连接"
+        case .stats: return "流量统计"
+        case .logs: return "日志诊断"
+        default: return label
         }
     }
     var icon:String {
@@ -33,7 +47,7 @@ enum Page:String, CaseIterable, Identifiable {
 }
 
 enum Editor:String, Identifiable {
-    case profile, company, feed, subscription, routing, rule, match, diagnostics, backup, restore, shortcuts, subscriptionExport, help
+    case profile, company, lan, feed, subscription, certificates, conflicts, routing, rule, match, diagnostics, backup, restore, shortcuts, subscriptionExport, help
     var id:String { rawValue }
 }
 
@@ -63,9 +77,25 @@ final class Navigation:ObservableObject {
     @Published var focusSignal = 0
     @Published var selectedFeed = ""
     @Published var selectedGroup = ""
+    var pendingNode = ""
+    func inspectPolicy(group:String,node:String="") {
+        selectedGroup=group
+        pendingNode=group.isEmpty ? node:""
+        page = .proxy
+    }
     @Published var rulesSource = ""
     @Published var selectedProfile = ""
-    @Published var connectionSearch = ""
+    private var connectionRule:Fields=[:]
+    @Published var connectionSearch = "" {
+        didSet {connectionRule=[:]}
+    }
+    func showRuleConnections(_ order:Int,hit:Fields) {
+        connectionSearch="#\(order)"
+        if !hit.string("rule").isEmpty {
+            connectionRule=["rule":hit.string("rule"),"source":hit.string("source")]
+        }
+        page = .connections
+    }
     @Published var settingsSearch = ""
     private(set) var query: Fields = ["section":"summary"]
     var refresh: (() -> Void)?
@@ -77,7 +107,10 @@ final class Navigation:ObservableObject {
     var quit: (() -> Void)?
     var defaultQuery:Fields {
         switch page {
-        case .connections: return ["section":"connections","limit":100]
+        case .connections:
+            var initial:Fields=["section":"connections","limit":100,"search":String(connectionSearch.clean.prefix(62))]
+            initial.merge(connectionRule){_,new in new}
+            return initial
         case .stats,.vpn,.proxy: return ["section":"stats","period":"today"]
         case .logs: return ["section":"logs","limit":160]
         default: return ["section":"summary"]
@@ -118,6 +151,9 @@ final class Navigation:ObservableObject {
         closeMenu?()
         bringForward?()
         edit(online ? .diagnostics : .match,destination)
+    }
+    func quickRule(kind:String,value:String,target:String) {
+        edit(.rule,["kind":kind,"value":value,"target":target,"disabled":false,"index":1,"quick":true])
     }
     func search() {
         if page == .overview { page = .settings }

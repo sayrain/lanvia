@@ -6,11 +6,18 @@ struct RulesPage:View {
     @ViewState private var search=""
     @ViewState private var warning=false
     @ViewState private var offset=0
+    @ViewState private var expanded=0
     @ViewState private var result:Fields=[:]
     @ViewState private var request=0
     @ViewState private var remove:Fields=[:]
     private let limit=80
     var items:[Fields] {result.rows("rows")}
+    var reviewWidth:CGFloat {result.number("local")>0 && ["","local"].contains(nav.rulesSource) ? 202:154}
+    var explanation:String {
+        if core.mode != "rule" {return "当前使用"+Format.kind(core.mode)+"模式，本地和订阅规则暂不参与匹配。"}
+        if ["company","gateway"].contains(nav.rulesSource) {return "公司范围随 VPN 连接生效，网关授权以本次连接为准。"}
+        return "按顺序匹配。实际出口以活跃连接为准。"
+    }
     var body:some View {
         VStack(alignment:.leading,spacing:13) {
             HStack(spacing:12) {
@@ -23,56 +30,81 @@ struct RulesPage:View {
                     Text("系统").tag("system")
                 }.labelsHidden().pickerStyle(.segmented).frame(maxWidth:396)
                 Spacer(minLength:2)
-                FinderField("搜索条件、目标或策略组",$search)
+                FinderField("搜索 #编号、条件或策略组",$search)
             }
             HStack {
-                Text(core.mode=="rule" ? "VPN 已连接时公司范围优先，其余按顺序首条命中。" : "当前使用"+Format.kind(core.mode)+"模式，本地和订阅规则暂不参与匹配。")
-                    .font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                Text(explanation)
+                    .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(2)
                 Spacer()
+                if core.state.number("exceptionCount")>0 {
+                    LinkButton("本地例外 \(core.state.number("exceptionCount"))…"){nav.edit(.conflicts,["active":true])}
+                }
+                if result.number("conflicts")>0 {
+                    LinkButton("处理策略冲突…"){
+                        nav.edit(.conflicts,["group":nav.rulesSource,"search":String(search.clean.prefix(110))])
+                    }.accessibilityIdentifier("review-conflicts")
+                }
                 if result.number("conflicts")>0 || warning {
-                    Toggle("仅看冲突 \(result.number("conflicts"))",isOn:$warning).toggleStyle(.checkbox)
-                        .font(TypeScale.note.font).foregroundStyle(Ink.amber)
-                        .help("重复条件、更宽的后缀或网段、提前出现的 MATCH 可能使后续规则失效")
+                    Toggle("仅看策略冲突 \(result.number("conflicts"))",isOn:$warning).toggleStyle(.checkbox)
+                        .font(TypeScale.note.font).foregroundStyle(result.number("conflicts")>0 ? Ink.amber:Ink.soft)
+                        .help("完整覆盖且当前 TCP 首选出口不同才提示。同一出口不计冲突，待解析的结果需在连接中确认。")
                 }
             }
             HeaderLine {
                 Text("顺序").cell(44)
-                Text("来源").cell(93)
+                Text("来源").cell(84)
                 Text("条件与匹配值").cell()
-                Text("目标").cell(126)
-                Text("状态与编辑").cell(148,.trailing)
+                Text("规则目标").cell(118)
+                Text("命中与出口 · 预判").cell(reviewWidth,.trailing)
             }
             if items.isEmpty {
                 empty
             } else {
-                ScrollView {
-                    LazyVStack(spacing:2) {
-                        ForEach(items.indices,id:\.self) {i in
-                            row(items[i])
-                            Hairline()
+                ScrollViewReader {reader in
+                    ScrollView {
+                        LazyVStack(spacing:2) {
+                            ForEach(items.indices,id:\.self) {i in
+                                let r=items[i]
+                                let order=r.number("order")
+                                VStack(spacing:0) {
+                                    row(r)
+                                    if order>0 && expanded==order && !r.object("hit").isEmpty {
+                                        RuleHitDetail(row:r)
+                                    }
+                                    Hairline()
+                                }.id(i)
+                            }
+                        }
+                    }.id(offset)
+                    .onChange(of:expanded){
+                        if expanded>0,let index=items.firstIndex(where:{$0.number("order")==expanded}) {
+                            DispatchQueue.main.async{reader.scrollTo(index)}
                         }
                     }
-                }.id(offset)
+                }
             }
             HStack {
-                if core.state.bool("canUndo") {
+                if !core.state.string("undoStrict").isEmpty {CertificateUndoButton()}
+                else if core.state.bool("canUndo") {
                     Button("撤销上次配置修改"){core.send("undo")}.disabled(core.isBusy || !core.busyJobs.isEmpty)
                 }
                 if nav.rulesSource=="company" || nav.rulesSource=="gateway" {LinkButton("公司网络范围…"){nav.edit(.company)}}
                 Spacer()
-                PageBar(start:offset,count:limit,total:result.number("count")){offset=$0;fetch()}
+                PageBar(start:offset,count:limit,total:result.number("count")){expanded=0;offset=$0;fetch()}
             }
         }.onAppear{fetch()}
-        .onChange(of:core.revision){fetch()}
-        .onChange(of:nav.rulesSource){offset=0;fetch()}
-        .onChange(of:warning){offset=0;fetch()}
-        .onChange(of:search){offset=0;fetch(delayed:true)}
+        .onChange(of:core.revision){expanded=0;fetch()}
+        .onChange(of:nav.rulesSource){expanded=0;offset=0;fetch()}
+        .onChange(of:warning){expanded=0;offset=0;fetch()}
+        .onChange(of:search){expanded=0;offset=0;fetch(delayed:true)}
         .confirmationDialog("删除这条本地规则？",isPresented:Binding(get:{!remove.isEmpty},set:{if !$0 {remove=[:]}}),titleVisibility:.visible) {
             Button("删除规则",role:.destructive){edit(remove,"delete")}
         } message: {Text(remove.string("kind")+" "+remove.string("value"))}
     }
     @ViewBuilder var empty:some View {
-        if !search.isEmpty || warning {
+        if warning && search.isEmpty {
+            EmptyState("checkmark.circle","当前筛选下没有策略冲突","重复规则和指向相同出口的规则不会触发提示。","显示全部规则"){warning=false;nav.rulesSource=""}
+        } else if !search.isEmpty {
             EmptyState("magnifyingglass","没有匹配的规则","试试更短的名称或显示全部来源。","清除筛选"){search="";warning=false;nav.rulesSource=""}
         } else if nav.rulesSource=="subscription" {
             EmptyState("tray","暂无订阅规则","启用含有 rules 的订阅，保留其中的先后顺序。","管理订阅"){nav.page = .subscriptions}
@@ -88,21 +120,43 @@ struct RulesPage:View {
         let enabled = !r.bool("disabled")
         let group=r.string("group")
         let source=["system":"系统","company":"公司范围","local":"本地","gateway":"网关授权"][group] ?? core.rowName(r.string("source"))
+        let target=r.string("target")
+        let resolved=target=="SELECTED" ? core.selected:target
+        let routeGroup=core.groupID(resolved)
         let category=r.string("kind")+(r.bool("noResolve") ? " · no-resolve":"")
         let grants=r.object("resource")
-        let covered=r.number("covered")
+        let hit=r.object("hit")
+        let order=r.number("order")
         let extra = grants.isEmpty ? "" : " · "+grants.string("protocol").uppercased()+" \(grants.number("from"))–\(grants.number("to"))"
         return HStack(spacing:12) {
-            Text(enabled ? String(r.number("order")):"—").foregroundStyle(Ink.soft).cell(44)
-            Text(source).cell(93).help(source)
+            Text(enabled && r.number("order")>0 ? String(r.number("order")):"—").foregroundStyle(Ink.soft).cell(44)
+            Text(source).cell(84).help(source)
             NameDetail(r.string("value").isEmpty ? "其余目标":r.string("value"),category+extra,enabled ? Ink.primary:Ink.soft).cell()
-            Text(core.name(r.string("target"))).cell(126).help(core.name(r.string("target")))
+            if !routeGroup.isEmpty {
+                let path=core.groupPath(routeGroup)
+                let detail=path.last.map{core.name($0)} ?? "暂无可用出口"
+                Button {nav.inspectPolicy(group:routeGroup)} label:{
+                    NameDetail(core.name(routeGroup),hit.strings("path").last==path.last && !hit.bool("needsIP") ? "":detail,Ink.blue)
+                }.buttonStyle(.plain).cell(118).help(core.pathLabel(path))
+            } else {
+                let name=target=="SELECTED" && !resolved.isEmpty ? core.name(resolved):core.name(target)
+                Text(name).cell(118).help(name)
+            }
             HStack(spacing:6) {
                 Spacer(minLength:0)
-                if covered>0 {
-                    Pill("被 #\(covered) 覆盖",Ink.amber).help("条件已被第 \(covered) 条规则覆盖")
+                if !hit.isEmpty {
+                    RuleHitButton(hit:hit,conflict:r.bool("conflict"),exception:!r.string("exception").isEmpty,open:order==expanded){
+                        expanded=order==expanded ? 0:order
+                    }
                 } else if r.bool("inactive") {
                     Pill(["company","gateway"].contains(group) ? "未连接或未授权":"暂未生效")
+                } else if !enabled {
+                    Pill("已停用")
+                } else if r.string("kind")=="LAN" {
+                    LinkButton("配置…"){nav.edit(.lan)}
+                } else {
+                    Button("匹配测试…"){nav.test(Format.example(r))}
+                        .buttonStyle(.plain).font(TypeScale.note.font).foregroundStyle(Ink.blue)
                 }
                 if local {
                     Toggle("启用规则",isOn:Binding(get:{enabled},set:{edit(r,"toggle",on:$0)})).labelsHidden().selectStyle()
@@ -115,23 +169,27 @@ struct RulesPage:View {
                         Divider()
                         Button("删除…",role:.destructive){remove=r}
                     } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize().help("编辑优先级或删除规则")
-                } else if covered==0 && !r.bool("inactive") {
-                    Pill("生效中",Ink.teal)
                 }
-            }.frame(width:148)
-        }.rowsStyle()
-        .onTapGesture(count:2){if local {nav.edit(.rule,r)}}
+            }.frame(width:reviewWidth)
+        }.rowsStyle(order>0 && expanded==order)
+        .onTapGesture(count:2){if local {nav.edit(.rule,r)} else if r.string("kind")=="LAN"{nav.edit(.lan)}}
         .contextMenu {
             if local {
                 Button("编辑…"){nav.edit(.rule,r)}
                 Button("置顶"){edit(r,"move",position:1)}.disabled(index==1)
                 Button("删除…",role:.destructive){remove=r}
+            } else if r.string("kind")=="LAN" {
+                Button("配置局域网…"){nav.edit(.lan)}
             } else if group=="company" || group=="gateway" {
                 Button("公司网络范围…"){nav.edit(.company)}
             } else if group=="subscription" {
                 Button("查看订阅"){nav.selectedFeed=r.string("source");nav.page = .subscriptions}
             }
             Button("匹配测试…"){nav.test(Format.example(r))}
+            let n=hit.isEmpty ? order:hit.number("order")
+            if n>0 && !r.bool("inactive") {
+                Button("查看命中 #\(n) 的活跃连接"){nav.showRuleConnections(n,hit:hit)}
+            }
         }
     }
     func fetch(delayed:Bool=false){
@@ -143,7 +201,7 @@ struct RulesPage:View {
             core.send("rulePage",["query":q]) { r in
                 guard serial==request, r["error"]==nil else {return}
                 result=r.object("data")
-                if offset>0 && offset>=result.number("count"){offset=0;fetch()}
+                if offset>0 && offset>=result.number("count"){expanded=0;offset=0;fetch()}
             }
         }
     }
@@ -154,8 +212,81 @@ struct RulesPage:View {
     }
 }
 
+private struct RuleHitButton:View {
+    @EnvironmentObject var core:Core
+    let hit:Fields
+    let conflict,exception,open:Bool
+    let action:()->Void
+
+    var body:some View {
+        let n=hit.number("order")
+        let label=hit.string("host").isEmpty ? "较早规则":"命中"
+        let title=(conflict ? "冲突 · ":(exception ? "本地例外 · ":""))+(n>0 ? "\(label) #\(n)":hit.string("rule"))
+        let leaf=hit.strings("path").last.map{core.name($0)} ?? "暂无可用出口"
+        let value=hit.bool("needsIP") ? "待解析 IP":(hit.bool("automatic") ? "首选 "+leaf:leaf)
+        let help=title+"  "+hit.string("rule")+"\n"+core.pathLabel(hit.strings("path"))
+        let toggle=open ? "收起详情":"展开详情"
+        let accessibility="\(title)，\(value)，\(toggle)"
+        return Button(action:action) {
+            HStack(spacing:7) {
+                VStack(alignment:.trailing,spacing:3) {
+                    Text(title).font(TypeScale.action.font).foregroundStyle(conflict ? Ink.amber:Ink.soft)
+                    Text(value).font(TypeScale.note.font).foregroundStyle(Ink.primary)
+                }.lineLimit(1).truncationMode(.middle)
+                Image(systemName:open ? "chevron.down":"chevron.right")
+                    .font(.system(size:10,weight:.medium)).foregroundStyle(Ink.soft).frame(width:10)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).help(help).accessibilityLabel(accessibility)
+    }
+}
+
+private struct RuleHitDetail:View {
+    @EnvironmentObject var core:Core
+    @EnvironmentObject var nav:Navigation
+    let row:Fields
+    var hit:Fields {row.object("hit")}
+    var body:some View {
+        let n=hit.number("order")
+        let host=hit.string("host")
+        let path=hit.strings("path")
+        let group=core.groupID(hit.string("target"))
+        let condition=(n>0 ? "#\(n)  ":"")+hit.string("rule")+" · "+core.sourceName(hit.string("source"))
+        VStack(alignment:.leading,spacing:7) {
+            KeyValue(host.isEmpty ? "覆盖条件":"命中规则",condition)
+            KeyValue(hit.bool("needsIP") ? "暂定出口":"预判出口",core.pathLabel(path))
+            if n != row.number("order") {
+                KeyValue("本条目标",core.pathLabel(hit.strings("requested")))
+            }
+            if row.bool("conflict") {
+                Text(row.string("group")=="subscription" && hit.string("source")==row.string("source") ?
+                     "同一订阅内，较早规则完整覆盖本条，当前 TCP 首选出口不同。":"已有其他规则完整覆盖本条，当前 TCP 首选出口不同。")
+                    .foregroundStyle(Ink.amber)
+            } else if !row.string("exception").isEmpty {
+                Text("本机已选择这条例外。订阅中的原始顺序保持不变。").foregroundStyle(Ink.teal)
+            }
+            if hit.bool("needsIP") {
+                Text("还有依赖 IP 的规则，解析后可能改走其他出口。").foregroundStyle(Ink.soft)
+            } else if hit.bool("automatic") {
+                Text("显示当前首选节点，连接失败时可能切换到其他成员。").foregroundStyle(Ink.soft)
+            }
+            HStack(spacing:14) {
+                Text(host.isEmpty ? "需指定目标才能验证命中":host+" · TCP 443").lineLimit(1).truncationMode(.middle).foregroundStyle(Ink.soft).help(host)
+                Spacer(minLength:4)
+                if !group.isEmpty {LinkButton("查看策略"){nav.inspectPolicy(group:group)}}
+                LinkButton("匹配测试…"){nav.test(Format.example(row))}
+                if n>0 {
+                    LinkButton("查看 #\(n) 活跃连接",arrow:true){nav.showRuleConnections(n,hit:hit)}
+                }
+            }
+        }.font(TypeScale.note.font).padding(.horizontal,14).padding(.vertical,10)
+            .background(Ink.subtle,in:RoundedRectangle(cornerRadius:7))
+    }
+}
+
 extension Format {
     static func example(_ r:Fields)->Fields {
+        let host=r.object("hit").string("host")
+        if !host.isEmpty {return ["host":host]}
         let v=r.string("value")
         switch r.string("kind") {
         case "PROCESS-NAME":return ["process":v]

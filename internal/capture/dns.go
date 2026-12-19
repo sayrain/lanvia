@@ -3,6 +3,7 @@
 package capture
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"io"
@@ -21,34 +22,74 @@ var fake6 = policy.Virtual6
 
 const slots = 1<<17 - 8
 
-// Slots are never reused for a different host within a core lifetime.
-// A stale address can therefore never turn into an unrelated public target.
-// Unknown addresses from a previous client or after restart fail closed.
+// Names 维护双栈 Fake-IP 双向映射；接近满载时安全淘汰超过 1 小时未活跃的最旧槽位，避免长期运行后永久 SERVFAIL。
 type Names struct {
 	mu      sync.RWMutex
 	forward map[string]uint32
 	reverse map[uint32]string
+	usedAt  map[uint32]int64
 	cursor  uint32
 }
 
 func NewNames() *Names {
 	var seed [4]byte
 	rand.Read(seed[:])
-	return &Names{forward: map[string]uint32{}, reverse: map[uint32]string{}, cursor: binary.BigEndian.Uint32(seed[:]) % slots}
+	return &Names{
+		forward: map[string]uint32{},
+		reverse: map[uint32]string{},
+		usedAt:  map[uint32]int64{},
+		cursor:  binary.BigEndian.Uint32(seed[:]) % slots,
+	}
+}
+func (n *Names) evictOldestLocked(now int64) (uint32, bool) {
+	var oldestID uint32
+	var oldestTS int64 = 1<<62 - 1
+	for id, ts := range n.usedAt {
+		if ts < oldestTS {
+			oldestTS = ts
+			oldestID = id
+		}
+	}
+	if oldestID == 0 {
+		return 0, false
+	}
+	// 优先仅淘汰远超 20s TTL（>= 1 小时）的陈旧映射；表完全写满时保底淘汰最旧项。
+	if now-oldestTS < 3600 && len(n.reverse) < slots {
+		return 0, false
+	}
+	if host, ok := n.reverse[oldestID]; ok {
+		delete(n.forward, host)
+		delete(n.reverse, oldestID)
+	}
+	delete(n.usedAt, oldestID)
+	return oldestID, true
 }
 func (n *Names) assign(host string, v6 bool) (netip.Addr, bool) {
+	now := time.Now().Unix()
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	index, ok := n.forward[host]
 	if !ok {
 		if len(n.reverse) >= slots {
-			return netip.Addr{}, false
+			evicted, ok := n.evictOldestLocked(now)
+			if !ok {
+				return netip.Addr{}, false
+			}
+			index = evicted
+		} else {
+			for {
+				candidate := 4 + n.cursor
+				n.cursor = (n.cursor + 1) % slots
+				if _, taken := n.reverse[candidate]; !taken {
+					index = candidate
+					break
+				}
+			}
 		}
-		index = 4 + n.cursor
-		n.cursor = (n.cursor + 1) % slots
 		n.forward[host] = index
 		n.reverse[index] = host
 	}
+	n.usedAt[index] = now
 	if v6 {
 		b := fake6.Addr().As16()
 		binary.BigEndian.PutUint32(b[12:], index)
@@ -72,14 +113,45 @@ func (n *Names) lookup(ip netip.Addr) string {
 		return ""
 	}
 	n.mu.RLock()
-	defer n.mu.RUnlock()
-	return n.reverse[id]
+	host := n.reverse[id]
+	n.mu.RUnlock()
+	return host
 }
 
-// DNS is a policy decision. Resolution for the selected exit is delayed until
-// the original name is recovered and rechecked at connection time. Never
-// forward an unknown record or client-supplied ECS option to public resolvers.
+// needsAsyncDNS 判断该查询是否需要访问上游真实解析器（命中 Fake-IP 旁路，或明确直连/内网的非 A/AAAA 记录）。
+func needsAsyncDNS(router *forward.Router, packet []byte) bool {
+	var in dnsmessage.Message
+	if len(packet) > 4096 || len(packet) < 12 || in.Unpack(packet) != nil || in.Response || len(in.Questions) != 1 {
+		return false
+	}
+	q := in.Questions[0]
+	if q.Class != dnsmessage.ClassINET || in.OpCode != 0 {
+		return false
+	}
+	host, err := policy.Name(q.Name.String())
+	if err != nil {
+		return false
+	}
+	if q.Type != dnsmessage.TypeA && q.Type != dnsmessage.TypeAAAA {
+		if len(router.Plan().Table.LANResolvers(host)) > 0 {
+			return true
+		}
+		d := router.Decide(policy.Destination{Host: host, Network: "udp", Port: 53})
+		return !d.NeedsIP && d.Target == policy.Direct
+	}
+	return router.Plan().Table.BypassFakeIP(host)
+}
+
 func (n *Names) answer(router *forward.Router, packet []byte, process string) []byte {
+	return n.answerCtx(context.Background(), router, packet, process)
+}
+
+// answerCtx 按策略应答 TUN DNS：
+// 1. 被阻断域名直接 REFUSED；
+// 2. 命中 Fake-IP 旁路（LAN / Captive Portal / 核心校时 / 用户自定义例外）时返回真实解析 IP；
+// 3. 仅明确直连/内网的非 A/AAAA 查询透传上游，走代理或待判定公网域返回空 NOERROR 防止 DNS 泄漏；
+// 4. 普通域名（含 STUN/WebRTC）返回低延迟双栈 Fake-IP，实际建连时再按最新规则与 VPN 状态决定出口。
+func (n *Names) answerCtx(ctx context.Context, router *forward.Router, packet []byte, process string) []byte {
 	var in dnsmessage.Message
 	if len(packet) > 4096 || len(packet) < 12 || in.Unpack(packet) != nil || in.Response || len(in.Questions) != 1 {
 		return nil
@@ -88,13 +160,42 @@ func (n *Names) answer(router *forward.Router, packet []byte, process string) []
 	res := dnsmessage.Message{Header: dnsmessage.Header{ID: in.ID, Response: true, RecursionDesired: in.RecursionDesired, RecursionAvailable: true}, Questions: in.Questions}
 	host, err := policy.Name(q.Name.String())
 	_, numeric := netip.ParseAddr(host)
+	var decision policy.Decision
+	if err == nil && numeric != nil && q.Class == dnsmessage.ClassINET && in.OpCode == 0 {
+		decision = router.Decide(policy.Destination{Host: host, Process: process})
+	}
 	switch {
 	case err != nil || numeric == nil || q.Class != dnsmessage.ClassINET || in.OpCode != 0:
 		res.RCode = dnsmessage.RCodeRefused
-	case router.Decide(policy.Destination{Host: host, Process: process}).Target == policy.Block:
+	case decision.Target == policy.Block:
 		res.RCode = dnsmessage.RCodeRefused
 	case q.Type == dnsmessage.TypeA || q.Type == dnsmessage.TypeAAAA:
 		v6 := q.Type == dnsmessage.TypeAAAA
+		plan := router.Plan()
+		if plan.Table.BypassFakeIP(host) {
+			if ips, err := router.ResolveBypass(ctx, host); err == nil {
+				for _, ip := range ips {
+					ip = ip.Unmap()
+					if v6 != ip.Is6() || Synthetic(ip) {
+						continue
+					}
+					record := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: q.Name, Class: q.Class, Type: q.Type, TTL: 20}}
+					if v6 {
+						record.Body = &dnsmessage.AAAAResource{AAAA: ip.As16()}
+					} else {
+						record.Body = &dnsmessage.AResource{A: ip.As4()}
+					}
+					res.Answers = append(res.Answers, record)
+				}
+				break
+			}
+		}
+		// 关闭代理 IPv6（默认）时，对走代理或待 IP 判定的公网域名返回空 AAAA（NOERROR），
+		// 引导浏览器优先使用 IPv4 出口，避免机场随机 IPv6 池导致出口 IP 频繁漂移；
+		// 明确直连与企业 VPN 域名仍保留完整双栈解析。
+		if v6 && plan.BlockProxyIPv6 && (decision.NeedsIP || (decision.Target != policy.Direct && decision.Target != policy.Enterprise)) {
+			break
+		}
 		ip, ok := n.assign(host, v6)
 		if !ok {
 			res.RCode = dnsmessage.RCodeServerFailure
@@ -107,6 +208,10 @@ func (n *Names) answer(router *forward.Router, packet []byte, process string) []
 			record.Body = &dnsmessage.AResource{A: ip.As4()}
 		}
 		res.Answers = []dnsmessage.Resource{record}
+	default:
+		if raw, err := router.ForwardDNS(ctx, host, packet); err == nil && len(raw) >= 12 && len(raw) <= 4096 {
+			return raw
+		}
 	}
 	data, err := res.Pack()
 	if err != nil {
@@ -130,7 +235,9 @@ func (s *Stack) dnsTCP(c net.Conn, process string) {
 		if _, e := io.ReadFull(c, packet[:size]); e != nil {
 			return
 		}
-		response := s.names.answer(s.router, packet[:size], process)
+		qctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+		response := s.names.answerCtx(qctx, s.router, packet[:size], process)
+		cancel()
 		if len(response) == 0 {
 			return
 		}

@@ -42,9 +42,11 @@ const (
 )
 
 type Gateway struct {
-	SplitAddress atomic.Bool
-	Renewals     atomic.Int32
-	Expired      atomic.Bool
+	SplitAddress  atomic.Bool
+	Delivered     atomic.Bool
+	Verifications atomic.Int32
+	Renewals      atomic.Int32
+	Expired       atomic.Bool
 	net.Listener
 	CA, URL                                              string
 	cfg                                                  *tls.Config
@@ -177,9 +179,24 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 			write("<Result>0</Result>")
 			return
 		}
-		write("<NextAuth>7</NextAuth><TwfID>challenge</TwfID>")
+		if g.Delivered.Load() {
+			write("<NextAuth>2</NextAuth><NextService>auth/sms</NextService><TwfID>delivery</TwfID>")
+		} else {
+			write("<NextAuth>7</NextAuth><TwfID>challenge</TwfID>")
+		}
+	case "/por/login_sms1.csp":
+		g.Verifications.Add(1)
+		if !g.Delivered.Load() || r.Method != "POST" || r.URL.RawQuery != "apiversion=1" || id != "delivery" && id != "retry" {
+			w.WriteHeader(403)
+			return
+		}
+		if r.PostFormValue("svpn_inputsms") != OTP {
+			write("<Result>0</Result><NextService>auth/sms</NextService><TwfID>retry</TwfID>")
+			return
+		}
+		write("<Result>1</Result><TwfID>" + cookie + "</TwfID>")
 	case "/por/login_token.csp":
-		if id != "challenge" || r.FormValue("svpn_inputtoken") != OTP {
+		if g.Delivered.Load() || id != "challenge" || r.FormValue("svpn_inputtoken") != OTP {
 			write("<Result>0</Result><NextAuth>7</NextAuth>")
 			return
 		}

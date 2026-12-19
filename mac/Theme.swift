@@ -27,6 +27,41 @@ struct Separator:View {
     var body:some View { Rectangle().fill(Ink.stroke).frame(width:1).accessibilityHidden(true) }
 }
 
+/// 封装原生 macOS NSVisualEffectView，用于侧边栏与菜单栏弹出面板的磨砂材质。
+struct VisualEffectView: NSViewRepresentable {
+    var material: NSVisualEffectView.Material
+    var blendingMode: NSVisualEffectView.BlendingMode = .behindWindow
+    var state: NSVisualEffectView.State = .followsWindowActiveState
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = state
+        return view
+    }
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = state
+    }
+}
+
+/// 统一 macOS 分组圆角卡片容器，支持高亮语义边框与微弱底色。
+struct CardSurface: ViewModifier {
+    var fill: Color = Ink.subtle
+    var border: Color = Ink.stroke
+    var cornerRadius: CGFloat = 11
+    var padding: CGFloat = 14
+    var lineWidth: CGFloat = 1
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .padding(padding)
+            .background(fill, in: shape)
+            .overlay(shape.strokeBorder(border, lineWidth: lineWidth).allowsHitTesting(false))
+    }
+}
+
 // Keep the hit area and outline identical across toolbar actions, menus and search.
 private struct ControlSurface:ViewModifier {
     @Environment(\.isEnabled) private var enabled
@@ -65,6 +100,67 @@ struct ActionButtonStyle:ButtonStyle {
             .foregroundStyle(destructive ? Ink.bad:Ink.primary)
             .padding(.horizontal,11)
             .modifier(ControlSurface(pressed:configuration.isPressed,destructive:destructive))
+    }
+}
+
+/// 统一主操作按钮样式（蓝底白字），与 ActionButtonStyle 严格同高同圆角，且在 Popover 或非焦点窗口不会意外退化为灰色块。
+struct PrimaryButtonStyle:ButtonStyle {
+    var compact:Bool=false
+    func makeBody(configuration:Configuration)->some View {
+        PrimaryButtonBody(configuration:configuration,compact:compact)
+    }
+    private struct PrimaryButtonBody:View {
+        @Environment(\.isEnabled) private var enabled
+        @ViewState private var hovering=false
+        let configuration:Configuration
+        let compact:Bool
+        var body:some View {
+            let destructive = configuration.role == .destructive
+            let base = destructive ? Ink.bad : Ink.blue
+            let shape = RoundedRectangle(cornerRadius:7,style:.continuous)
+            configuration.label
+                .font(compact ? TypeScale.note.font : TypeScale.action.font).lineLimit(1)
+                .foregroundStyle(.white)
+                .padding(.horizontal,compact ? 10 : 12)
+                .frame(minHeight:compact ? 24 : 28)
+                .background(base.opacity(configuration.isPressed ? 0.82 : hovering ? 0.92 : 1.0),in:shape)
+                .contentShape(Rectangle())
+                .opacity(enabled ? 1 : 0.45)
+                .onHover{hovering=$0}
+        }
+    }
+}
+
+/// 极简通透悬停按钮：专为菜单栏控制中心底栏与工具栏轻量操作设计，默认无灰底块，悬停浮现柔和圆角高亮。
+struct GhostButtonStyle:ButtonStyle {
+    var compact:Bool=false
+    func makeBody(configuration:Configuration)->some View {
+        GhostButtonBody(configuration:configuration,compact:compact)
+    }
+    private struct GhostButtonBody:View {
+        @Environment(\.isEnabled) private var enabled
+        @ViewState private var hovering=false
+        let configuration:Configuration
+        let compact:Bool
+        var body:some View {
+            let destructive = configuration.role == .destructive
+            let shape = RoundedRectangle(cornerRadius:6,style:.continuous)
+            let fg:Color = destructive ? (hovering ? Ink.bad : Ink.soft) : (hovering ? Ink.primary : Ink.soft)
+            let bg:Color = configuration.isPressed
+                ? (destructive ? Ink.bad.opacity(0.14) : Ink.blue.opacity(0.12))
+                : hovering
+                    ? (destructive ? Ink.bad.opacity(0.08) : Ink.stroke.opacity(0.65))
+                    : .clear
+            configuration.label
+                .font(compact ? TypeScale.note.font : TypeScale.action.font).lineLimit(1)
+                .foregroundStyle(enabled ? fg : Ink.soft.opacity(0.55))
+                .padding(.horizontal,compact ? 7 : 9)
+                .frame(minHeight:compact ? 24 : 26)
+                .background(bg,in:shape)
+                .contentShape(Rectangle())
+                .opacity(enabled ? 1 : 0.45)
+                .onHover{hovering=$0}
+        }
     }
 }
 
@@ -118,26 +214,38 @@ struct GroupTitle:View {
     }
 }
 struct LinkButton:View {
+    @Environment(\.isEnabled) private var enabled
+    @ViewState private var hovering=false
     var title:String
     var arrow:Bool
     var action:()->Void
     init(_ title:String,arrow:Bool=false,action:@escaping ()->Void) {self.title=title;self.arrow=arrow;self.action=action}
     var body:some View {
         Button(action:action) {
-            HStack(spacing:6) {
-                Text(title)
+            HStack(spacing:5) {
+                Text(title).underline(hovering && enabled)
                 if arrow {Image(systemName:"chevron.right").font(.system(size:10,weight:.medium))}
-            }.padding(.vertical,4).foregroundStyle(Ink.blue).contentShape(Rectangle())
-        }.buttonStyle(.plain).font(TypeScale.action.font)
+            }.padding(.vertical,4).foregroundStyle(hovering && enabled ? Ink.blue.opacity(0.82) : Ink.blue).contentShape(Rectangle())
+        }.buttonStyle(.plain).font(TypeScale.action.font).opacity(enabled ? 1 : 0.45).onHover{hovering=$0}
     }
 }
 struct IconButton:View {
+    @Environment(\.isEnabled) private var enabled
+    @ViewState private var hovering=false
     var icon,title:String
     var action:()->Void
     init(_ icon:String,_ title:String,action:@escaping ()->Void) {self.icon=icon;self.title=title;self.action=action}
     var body:some View {
-        Button(action:action) {Image(systemName:icon).font(.system(size:13)).frame(minWidth:22,minHeight:24).contentShape(Rectangle())}
-            .accessibilityLabel(title).help(title).buttonStyle(.borderless)
+        Button(action:action) {
+            Image(systemName:icon).font(.system(size:13,weight:.medium))
+                .foregroundStyle(hovering && enabled ? Ink.primary : Ink.soft)
+                .frame(minWidth:26,minHeight:26)
+                .background(hovering && enabled ? Ink.stroke.opacity(0.62) : .clear,in:RoundedRectangle(cornerRadius:6,style:.continuous))
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(title).help(title).buttonStyle(.plain)
+        .opacity(enabled ? 1 : 0.45)
+        .onHover{hovering=$0}
     }
 }
 struct Pill:View {
@@ -204,7 +312,7 @@ struct EmptyState:View {
             Image(systemName:icon).font(.system(size:30,weight:.light)).foregroundStyle(Ink.soft).padding(.bottom,5)
             Text(title).font(TypeScale.section.font)
             Text(detail).foregroundStyle(Ink.soft).multilineTextAlignment(.center).lineSpacing(2).frame(maxWidth:360)
-            if let action { Button(actionTitle,action:action).controlSize(.large).buttonStyle(.borderedProminent).padding(.top,8) }
+            if let action { Button(actionTitle,action:action).buttonStyle(PrimaryButtonStyle()).padding(.top,8) }
         }.padding(22).frame(maxWidth:.infinity,maxHeight:.infinity)
     }
 }
@@ -276,15 +384,24 @@ struct IssueStrip:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
     var body:some View {
-        let error = !core.issue.isEmpty
-        let value = error ? core.issue:core.notice
-        if !value.isEmpty {
+        let value = core.issue.isEmpty ? core.notice:core.issue
+        let error = !core.issue.isEmpty || value==core.lastProbeWarning
+        let inlineTunnel=nav.page == .settings && value==core.tunnelIssue &&
+            (nav.settingsSearch.clean.isEmpty || nav.settingsSearch.clean.uppercased()=="TUN")
+        if !value.isEmpty && !inlineTunnel {
             let color=error ? Ink.amber:Ink.teal
             HStack(spacing:8) {
                 Image(systemName:error ? "exclamationmark.triangle":"checkmark.circle")
                 Text(value).font(TypeScale.note.font).lineSpacing(2).fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:4)
                 if core.recovery {LinkButton("核对范围"){nav.edit(.company)}}
+                else if error && value==core.tunnelIssue && nav.page != .settings {
+                    if core.canRepairService {
+                        LinkButton("网络服务"){nav.settingsSearch="TUN";nav.page = .settings}
+                    } else {
+                        LinkButton("查看诊断"){nav.test(online:true)}
+                    }
+                }
                 if !error && core.updates.busy && core.updates.status==value {
                     LinkButton("稍后更新"){core.updates.cancel()}
                 } else {
@@ -307,7 +424,7 @@ struct FormEnd:View {
         HStack {
             Spacer()
             Button("取消"){nav.dismiss()}.keyboardShortcut(.cancelAction)
-            Button(label,action:save).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction).disabled(disabled)
+            Button(label,action:save).buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(disabled)
         }
     }
 }
@@ -328,11 +445,49 @@ private struct FormLayout:ViewModifier {
             content.font(TypeScale.body.font).buttonStyle(ActionButtonStyle())
                 .frame(maxWidth:.infinity,alignment:.leading)
                 .fixedSize(horizontal:false,vertical:true).padding(FormMetrics.inset)
-                .onGeometryChange(for:CGFloat.self) {ceil($0.size.height)} action:{ next in
+                .onGeometryChange(for:CGFloat.self) {ceil($0.size.height) + 4} action:{ next in
                     if next>0 && next != height { height=next }
                 }
         }.scrollBounceBehavior(.basedOnSize)
             .frame(width:FormMetrics.width,height:min(limit,height)).controlSize(.regular).background(Ink.page)
+    }
+}
+/// 统一列表行悬停与选中态表面，贴近原生 macOS Finder / 系统设置列表手感。
+private struct RowSurface:ViewModifier {
+    let chosen:Bool
+    @ViewState private var hovering=false
+    func body(content:Content)->some View {
+        let shape = RoundedRectangle(cornerRadius:6,style:.continuous)
+        content
+            .padding(.horizontal,10).padding(.vertical,9)
+            .background(chosen ? Ink.active : (hovering ? Ink.subtle : Color.clear),in:shape)
+            .contentShape(Rectangle())
+            .onHover{hovering=$0}
+    }
+}
+/// 统一可交互卡片表面（节点卡、时段卡、快捷磁贴）：默认柔和描边，悬停语义提亮，选中态高对比度边框。
+private struct InteractiveCard:ViewModifier {
+    let selected:Bool
+    var accent:Color=Ink.blue
+    var cornerRadius:CGFloat=10
+    var paddingH:CGFloat=11
+    var paddingV:CGFloat=9
+    var baseFill:Color=Ink.subtle
+    @ViewState private var hovering=false
+    func body(content:Content)->some View {
+        let shape = RoundedRectangle(cornerRadius:cornerRadius,style:.continuous)
+        let fill:Color = selected
+            ? (accent == Ink.blue ? Ink.active : accent.opacity(0.11))
+            : (hovering ? Ink.page : baseFill)
+        let border:Color = selected
+            ? accent.opacity(0.75)
+            : (hovering ? accent.opacity(0.45) : Ink.stroke)
+        content
+            .padding(.horizontal,paddingH).padding(.vertical,paddingV)
+            .background(fill,in:shape)
+            .overlay(shape.strokeBorder(border,lineWidth:selected ? 1.4 : 1).allowsHitTesting(false))
+            .contentShape(Rectangle())
+            .onHover{hovering=$0}
     }
 }
 extension View {
@@ -340,11 +495,16 @@ extension View {
         lineLimit(1).truncationMode(.middle).frame(minWidth:w,maxWidth:w ?? .infinity,alignment:a)
     }
     func rowsStyle(_ chosen:Bool=false)->some View {
-        self.padding(.horizontal,10).padding(.vertical,9).background(chosen ? Ink.active : Color.clear,in:RoundedRectangle(cornerRadius:6))
-            .contentShape(Rectangle())
+        modifier(RowSurface(chosen:chosen))
+    }
+    func interactiveCard(selected:Bool,accent:Color=Ink.blue,cornerRadius:CGFloat=10,paddingH:CGFloat=11,paddingV:CGFloat=9,baseFill:Color=Ink.subtle)->some View {
+        modifier(InteractiveCard(selected:selected,accent:accent,cornerRadius:cornerRadius,paddingH:paddingH,paddingV:paddingV,baseFill:baseFill))
     }
     func formLayout()->some View {
         modifier(FormLayout())
+    }
+    func cardSurface(fill: Color = Ink.subtle, border: Color = Ink.stroke, cornerRadius: CGFloat = 11, padding: CGFloat = 14, lineWidth: CGFloat = 1) -> some View {
+        modifier(CardSurface(fill: fill, border: border, cornerRadius: cornerRadius, padding: padding, lineWidth: lineWidth))
     }
     func selectStyle()->some View {toggleStyle(.switch).controlSize(.small)}
 }

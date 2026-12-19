@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <sys/socket.h>
+#include "../internal/capture/wake_darwin.h"
 
 static _Atomic int delivered;
 static const char *wrong="identifier \"local.lanvia.qa.xpc\" and cdhash H\"0000000000000000000000000000000000000000\"";
@@ -30,6 +31,13 @@ static int attempt(const char *server_requirement,const char *client_requirement
             xpc_dictionary_set_fd(response,"device",data[0]);
             if(write(data[1],"x",1)!=1)exit(13);
             close(data[1]);close(data[0]);
+            if(expect==1) {
+                xpc_object_t note=xpc_dictionary_create_empty();
+                xpc_dictionary_set_uint64(note,"api",LV_API);
+                xpc_dictionary_set_bool(note,"pathChanged",true);
+                xpc_connection_send_message(peer,note);
+                xpc_release(note);
+            }
             xpc_connection_send_message(peer,response);
             xpc_release(response);
         });
@@ -40,7 +48,14 @@ static int attempt(const char *server_requirement,const char *client_requirement
     xpc_connection_t client=xpc_connection_create_from_endpoint(endpoint);
     xpc_release(endpoint);
     if(!client || xpc_connection_set_peer_code_signing_requirement(client,client_requirement))return 5;
-    xpc_connection_set_event_handler(client,^(xpc_object_t event){(void)event;});
+    int events[2];
+    if(!lv_event_pipe(events))return 9;
+    int writer=events[1];
+    dispatch_semaphore_t notified=dispatch_semaphore_create(0);
+    xpc_connection_set_event_handler(client,^(xpc_object_t event){
+        if(event==XPC_ERROR_CONNECTION_INVALID)close(writer);
+        else if(lv_notify(writer,event))dispatch_semaphore_signal(notified);
+    });
     xpc_connection_activate(client);
     dispatch_semaphore_t done=dispatch_semaphore_create(0);
     __block int ok=0;
@@ -57,7 +72,15 @@ static int attempt(const char *server_requirement,const char *client_requirement
     });
     xpc_release(req);
     long timeout=dispatch_semaphore_wait(done,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC*2));
+    if(expect==1) {
+        char byte=0;
+        if(dispatch_semaphore_wait(notified,dispatch_time(DISPATCH_TIME_NOW,NSEC_PER_SEC)) ||
+           read(events[0],&byte,1)!=1 || byte!=1)return 10;
+    }
+    close(events[0]);
     xpc_connection_cancel(client);xpc_release(client);
+    if(expect==1)dispatch_release(notified);
+    if(!timeout)dispatch_release(done);
     xpc_connection_cancel(listener);xpc_release(listener);
     printf("XPC scenario %d: delivered=%d result=%d timeout=%ld\n",expect,delivered,ok,timeout);
     if(expect==1 && (delivered!=1 || ok!=1 || timeout))return 6;
@@ -69,6 +92,16 @@ int main(int argc,char **argv){
     if(argc!=2 || strlen(argv[1])!=40 || geteuid()==0)return 1;
     char valid[128];
     snprintf(valid,sizeof(valid),"identifier \"local.lanvia.qa.xpc\" and cdhash H\"%s\"",argv[1]);
+    // Stale writes must not terminate the core after the session is closed.
+    int p[2];
+    if(!lv_event_pipe(p))return 14;
+    xpc_object_t note=xpc_dictionary_create_empty();
+    xpc_dictionary_set_bool(note,"pathChanged",true);
+    if(lv_notify(p[1],note))return 15;
+    xpc_dictionary_set_uint64(note,"api",LV_API);
+    close(p[0]);
+    if(lv_notify(p[1],note))return 16;
+    close(p[1]);xpc_release(note);
     int code=attempt(valid,valid,1);
     if(!code)code=attempt(wrong,valid,2);
     if(!code)code=attempt(valid,wrong,3);

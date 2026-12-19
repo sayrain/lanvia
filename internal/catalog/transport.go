@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -21,25 +22,101 @@ import (
 	"github.com/sagernet/sing/protocol/socks/socks5"
 )
 
-// Reach measures transport establishment only; no third-party test URL is fetched.
-func (n Node) Reach(ctx context.Context, netw Network, remote bool) (net.Conn, error) {
-	dial := netw.LocalNode
-	if remote {
-		dial = netw.External
+// Probe uses the actual first-hop handshake. No third-party URL, proxy
+// authentication request or additional DNS check is involved.
+func (n Node) Probe(ctx context.Context, netw Network, remote bool) Health {
+	start := time.Now()
+	c, reason := n.transport(ctx, netw, remote)
+	h := Health{Checked: start.Unix(), Error: reason}
+	if c != nil {
+		h.Latency = max(1, int(time.Since(start).Milliseconds()))
+		c.Close()
 	}
-	c, e := dial(ctx, "tcp", n.Endpoint())
-	if e != nil {
+	return h
+}
+
+// ProbeURL 通过节点隧道执行标准 HTTP 204 端到端真延迟探测（Clash 风格 url-test）。
+func (n Node) ProbeURL(ctx context.Context, netw Network, remote bool) Health {
+	start := time.Now()
+	c, reason := n.transport(ctx, netw, remote)
+	if reason != "" {
+		return Health{Checked: start.Unix(), Error: reason}
+	}
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
+	until := time.Now().Add(6 * time.Second)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(until) {
+		until = limit
+	}
+	_ = c.SetDeadline(until)
+	stream, err := n.request(c, "www.gstatic.com:80")
+	if err != nil || stream == nil {
+		c.Close()
+		return Health{Checked: start.Unix(), Error: probeError(ctx, err)}
+	}
+	defer stream.Close()
+	req := &http.Request{
+		Method:     http.MethodGet,
+		URL:        &url.URL{Path: "/generate_204"},
+		Proto:      "HTTP/1.1",
+		ProtoMajor: 1,
+		ProtoMinor: 1,
+		Host:       "www.gstatic.com",
+		Header:     http.Header{"Connection": {"close"}, "User-Agent": {"Lanvia"}},
+	}
+	if err := req.Write(stream); err != nil {
+		return Health{Checked: start.Unix(), Error: probeError(ctx, err)}
+	}
+	br := bufio.NewReader(io.LimitReader(stream, 8<<10))
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		return Health{Checked: start.Unix(), Error: probeError(ctx, err)}
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMovedPermanently && resp.StatusCode != http.StatusFound {
+		return Health{Checked: start.Unix(), Error: "probe_connect"}
+	}
+	return Health{Checked: start.Unix(), Latency: max(1, int(time.Since(start).Milliseconds()))}
+}
+
+func probeError(ctx context.Context, err error) string {
+	var netErr net.Error
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return "probe_timeout"
+	}
+	return "probe_connect"
+}
+
+func (n Node) Reach(ctx context.Context, netw Network, remote bool) (net.Conn, error) {
+	c, reason := n.transport(ctx, netw, remote)
+	if reason != "" {
 		return nil, FetchFailed
+	}
+	return c, nil
+}
+
+func (n Node) transport(ctx context.Context, netw Network, remote bool) (net.Conn, string) {
+	c, reason := netw.dialNode(ctx, "tcp", n.Endpoint(), remote)
+	if reason != "" {
+		return nil, reason
 	}
 	if n.TLS {
 		host := n.SNI
 		if host == "" {
 			host = n.Server
 		}
-		tc := tls.Client(c, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: n.Insecure}
+		if alpn := n.alpnList(); len(alpn) > 0 {
+			cfg.NextProtos = alpn
+		}
+		tc := tls.Client(c, cfg)
 		if err := tc.HandshakeContext(ctx); err != nil {
 			c.Close()
-			return nil, FetchFailed
+			var cert *tls.CertificateVerificationError
+			if errors.As(err, &cert) {
+				return nil, "probe_certificate"
+			}
+			return nil, "probe_tls"
 		}
 		c = tc
 	}
@@ -47,11 +124,11 @@ func (n Node) Reach(ctx context.Context, netw Network, remote bool) (net.Conn, e
 		stream, err := n.upgrade(ctx, c)
 		if err != nil {
 			c.Close()
-			return nil, FetchFailed
+			return nil, "probe_websocket"
 		}
 		c = stream
 	}
-	return c, nil
+	return c, ""
 }
 func (n Node) Open(ctx context.Context, netw Network, remote bool, addr string) (net.Conn, error) {
 	c, err := n.Reach(ctx, netw, remote)
@@ -129,7 +206,7 @@ func (n Node) request(c net.Conn, addr string) (net.Conn, error) {
 	}
 }
 
-// Standard Trojan request over a verified TLS stream.
+// Standard Trojan request over the node's TLS stream.
 func (n Node) trojanHeader(c net.Conn, dest M.Socksaddr, command byte) error {
 	digest := sha256.Sum224([]byte(n.Password))
 	if _, err := io.WriteString(c, hex.EncodeToString(digest[:])+"\r\n"+string([]byte{command})); err != nil {

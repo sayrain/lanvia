@@ -14,6 +14,8 @@ type Query struct {
 	Section   string            `json:"section"` // summary, stats, connections, logs, full
 	Period    string            `json:"period"`  // today, yesterday, week, month, total
 	Search    string            `json:"search"`
+	Rule      string            `json:"rule,omitempty"`
+	Source    string            `json:"source,omitempty"`
 	Exit      string            `json:"exit"`
 	Network   string            `json:"network"`
 	Group     string            `json:"group"`
@@ -32,7 +34,7 @@ type Aggregate struct {
 }
 
 func (q Query) Valid() bool {
-	return len(q.Search) <= 256 && len(q.Sort) <= 16 && len(q.Group) <= 32 && len(q.Level) <= 16 &&
+	return len(q.Rule) <= 1024 && len(q.Source) <= 256 && len(q.Search) <= 256 && len(q.Sort) <= 16 && len(q.Group) <= 32 && len(q.Level) <= 16 &&
 		len(q.Kind) <= 32 && len(q.Exit) <= 32 && len(q.Network) <= 16 &&
 		slices.Contains([]string{"", "today", "yesterday", "week", "month", "total"}, q.Period) &&
 		slices.Contains([]string{"", "summary", "stats", "connections", "logs", "full"}, q.Section) &&
@@ -40,11 +42,20 @@ func (q Query) Valid() bool {
 }
 
 func (q Query) matches(e Entry) bool {
+	// A configuration change can reuse the position of a still-live flow.
+	if q.Rule != "" && e.Rule != q.Rule || q.Source != "" && e.Source != q.Source {
+		return false
+	}
 	if q.Exit != "" && e.Exit != q.Exit || q.Network != "" && e.Network != q.Network {
 		return false
 	}
 	if q.Search == "" {
 		return true
+	}
+	if n, ok := strings.CutPrefix(q.Search, "#"); ok {
+		if order, err := strconv.Atoi(n); err == nil && order > 0 {
+			return e.Order == order
+		}
 	}
 	for _, word := range []string{e.Process, e.Host, e.IP, strconv.Itoa(int(e.Port)), e.Rule, e.Source, e.Group, e.Exit, e.Node, e.Feed, e.Network, e.Ingress} {
 		if strings.Contains(strings.ToLower(word), q.Search) || strings.Contains(q.Aliases[word], q.Search) {

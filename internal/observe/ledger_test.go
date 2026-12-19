@@ -1,9 +1,12 @@
 package observe
 
 import (
+	"net"
 	"sync"
 	"testing"
 	"time"
+
+	"lanvia/internal/policy"
 )
 
 func TestAccountingAndRotation(t *testing.T) {
@@ -61,5 +64,43 @@ func BenchmarkConnectionQuery(b *testing.B) {
 				l.View(query)
 			}
 		})
+	}
+}
+
+func TestConnectionPreservesMatchedOrderAndActualExit(t *testing.T) {
+	book := New(Archive{})
+	left, right := net.Pipe()
+	defer right.Close()
+	d := policy.Destination{Host: "example.test", Network: "tcp", Port: 443}
+	decision := policy.Decision{Rule: "DOMAIN-SUFFIX example.test", Order: 137, Source: "fixture", Target: "failover"}
+	flow := book.Wrap(left, d, decision, "PROXY", "second", "fixture", "")
+	defer flow.Close()
+	decision.Order = 1370
+	another := book.Begin(Entry{Order: decision.Order, Rule: decision.Rule, Exit: policy.Direct}, func() {})
+	defer another.Finish()
+	q := Query{Section: "connections", Search: "#137", Limit: 10}
+	view := book.View(q)
+	if view.Matches != 1 || len(view.Connections) != 1 {
+		t.Fatal("expected exact order", view.Matches)
+	}
+	row := view.Connections[0]
+	if row.Order != 137 || row.Rule != decision.Rule || row.Source != "fixture" || row.Group != "failover" || row.Node != "second" || row.Exit != "PROXY" {
+		t.Fatal(row)
+	}
+	q.Search = "example.test"
+	if book.View(q).Matches != 2 {
+		t.Fatal("lost text search")
+	}
+	other := book.Begin(Entry{Order: 137, Rule: decision.Rule, Source: "other"}, func() {})
+	defer other.Finish()
+	moved := book.Begin(Entry{Order: 137, Rule: "MATCH", Source: decision.Source}, func() {})
+	defer moved.Finish()
+	q.Search = "#137"
+	if book.View(q).Matches != 3 {
+		t.Fatal("typed search must retain old positions")
+	}
+	q.Rule, q.Source = decision.Rule, decision.Source
+	if book.View(q).Matches != 1 {
+		t.Fatal("link included unrelated flows which reused the number")
 	}
 }

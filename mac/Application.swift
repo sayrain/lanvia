@@ -8,6 +8,14 @@ struct LanviaApp {
         signal(SIGPIPE,SIG_IGN)
         let app = NSApplication.shared
         let images = try MenuImages()
+        #if LANVIA_QA && !LANVIA_UPDATE_TEST
+        if CommandLine.arguments.contains("--offline-routes") || CommandLine.arguments.contains("--offline-auth") {
+            app.setActivationPolicy(.prohibited)
+            NativeChecks.offlineRoutes(authentication:CommandLine.arguments.contains("--offline-auth"))
+            app.run()
+            return
+        }
+        #endif
         if CommandLine.arguments.contains("--check-assets") {
             guard images.validate(), TypeScale.verify() else { exit(1) }
             print(Brand.title + " " + Brand.version + " · 20/20 · Google Sans + PingFang SC")
@@ -40,7 +48,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     static let minimumWindow=WindowZoom.base
     lazy var statusMenu=StatusMenu(core:core,navigation:navigation)
+    lazy var statusPopover=StatusPopover(core:core,navigation:navigation)
     private var lastRate=false
+    private var lastClassicMenu:Bool?
     private var look=""
     private var lastWatch:NSDictionary?
     private var mainWindowClosed=false
@@ -66,11 +76,15 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength)
         item.button?.imagePosition = .imageLeading
         item.button?.imageScaling = .scaleNone
-        item.menu=statusMenu.menu
+        syncStatusInteraction()
         statusMenu.tracking = { [weak self] _ in self?.watch() }
+        statusPopover.tracking = { [weak self] _ in self?.watch() }
         navigation.bringForward = { [weak self] in self?.show() }
         navigation.refresh = { [weak self] in self?.watch() }
-        navigation.closeMenu = { [weak self] in self?.statusMenu.menu.cancelTracking() }
+        navigation.closeMenu = { [weak self] in
+            self?.statusMenu.menu.cancelTracking()
+            self?.statusPopover.close()
+        }
         navigation.authenticate = { [weak self] profile,action in self?.auth.start(profile,action:action) }
         navigation.enterCode = { [weak self] in self?.auth.raise() }
         navigation.quit = { [weak self] in self?.quit() }
@@ -83,6 +97,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         core.updates.safe = { [weak self] in self?.canInstallUpdate == true }
         core.updates.notice = { [weak self] text in self?.core.notice=text }
         core.firstState = { [weak self] in
+            self?.core.inspectService()
+            self?.workspace.dns.refresh()
             self?.watch(force:true)
             self?.core.updates.launched()
         }
@@ -107,13 +123,22 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return n.amount+String(n.unit.prefix(1))
         }
         var text=speeds ? "  ↓"+value("down")+" ↑"+value("up"):""
-        if vpn {text+="  VPN "+[VPNPhase.off:"未连",.connecting:"连接中",.otp:"待口令",.connected:"已连",.error:"异常"][core.phase,default:"—"]}
+        if vpn {text+="  VPN "+[VPNPhase.off:"未连",.connecting:"连接中",.otp:core.awaitingMessage ? "待验证码":"待口令",.connected:"已连",.error:"异常"][core.phase,default:"—"]}
         if text != button.title {
             button.attributedTitle=NSAttributedString(string:text,attributes:[.font:TypeScale.badge.native])
         }
-        let width:CGFloat = !speeds && !vpn ? NSStatusItem.variableLength:28+(speeds ? 118:0)+(vpn ? 80:0)
+        // Size to the actual title instead of a fixed reservation, which left a
+        // wide empty gap before the next menu-bar item. Quantize to a small grid
+        // so the item does not resize on every per-second digit change.
+        let width:CGFloat
+        if !speeds && !vpn {
+            width = NSStatusItem.variableLength
+        } else {
+            let textWidth = button.attributedTitle.size().width
+            width = 28 + ceil(textWidth/6)*6 + 6
+        }
         if item.length != width {item.length=width}
-        let described=core.key.label+(speeds ? " · 下载 "+Format.size(rate.number("down"))+"/s · 上传 "+Format.size(rate.number("up"))+"/s":"")
+        let described=core.key.label(for:core.phaseLabel)+(speeds ? " · 下载 "+Format.size(rate.number("down"))+"/s · 上传 "+Format.size(rate.number("up"))+"/s":"")
         if button.toolTip != described {
             button.toolTip=described
             button.setAccessibilityLabel(described)
@@ -133,6 +158,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSApp.appearance=look=="light" ? NSAppearance(named:.aqua) : look=="dark" ? NSAppearance(named:.darkAqua):nil
         }
         syncPresence()
+        syncStatusInteraction()
         statusText()
         workspace.sync()
         if !workspace.sleeping { auth.update() }
@@ -162,7 +188,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func watch(force:Bool=false) {
         guard core.ready, !closing else {return}
         let visible = !mainWindowClosed && window.isVisible && !window.isMiniaturized && !NSApp.isHidden
-        let live = !workspace.sleeping && (visible || statusMenu.isOpen || lastRate)
+        let live = !workspace.sleeping && (visible || statusMenu.isOpen || statusPopover.isOpen || lastRate)
         let query:Fields=visible ? navigation.query:["section":"summary"]
         let intent:NSDictionary=["live":live,"query":query]
         if !force, lastWatch?.isEqual(intent)==true {return}
@@ -221,7 +247,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var canInstallUpdate:Bool {
         !closing && !workspace.sleeping && core.readyToRestart && !auth.isPresenting &&
         !navigation.unsavedPort && navigation.editor==nil && window.attachedSheet==nil && NSApp.modalWindow==nil &&
-        !statusMenu.isOpen && !(window.firstResponder is NSTextView)
+        !statusMenu.isOpen && !statusPopover.isOpen && !(window.firstResponder is NSTextView)
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
         show()
@@ -239,6 +265,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         if closing { return .terminateLater }
         closing = true
+        statusPopover.close()
+        statusMenu.menu.cancelTracking()
         core.updates.stop()
         workspace.stop()
         DispatchQueue.main.async { [weak self] in
@@ -268,6 +296,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle:"搜索",action:#selector(search),keyEquivalent:"f").target=self
+        let copyProxy=editMenu.addItem(withTitle:"复制终端代理命令",action:#selector(copyShellProxy),keyEquivalent:"C")
+        copyProxy.keyEquivalentModifierMask=[.command,.shift]
+        copyProxy.target=self
         let sections=NSMenu(title:"前往")
         let top=NSMenuItem()
         bar.addItem(top)
@@ -303,7 +334,45 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func settings() {navigation.settingsSearch="";navigation.show(.settings)}
     @objc func search() {show();navigation.search()}
+    @objc func copyShellProxy() {core.copyShellProxy()}
     @objc func visit(_ sender:NSMenuItem){navigation.show(Page.allCases[sender.tag])}
     @objc func vpn() { if core.isBusy { core.send("disconnect") } else { navigation.signIn(core.current) } }
     @objc func quit() {NSApp.terminate(nil)}
+
+    private func syncStatusInteraction() {
+        #if LANVIA_QA
+        guard lastClassicMenu != true, let button = item?.button else { return }
+        lastClassicMenu = true
+        statusPopover.close()
+        button.target = nil
+        button.action = nil
+        button.sendAction(on: [])
+        item.menu = statusMenu.menu
+        #else
+        let classic = core.preferences.bool("classicMenu")
+        guard lastClassicMenu != classic, let button = item?.button else { return }
+        lastClassicMenu = classic
+        if classic {
+            statusPopover.close()
+            button.target = nil
+            button.action = nil
+            button.sendAction(on: [])
+            item.menu = statusMenu.menu
+        } else {
+            item.menu = nil
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        }
+        #endif
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        if NSApp.currentEvent?.type == .rightMouseUp {
+            statusPopover.close()
+            statusMenu.menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        } else {
+            statusPopover.toggle(relativeTo: sender)
+        }
+    }
 }

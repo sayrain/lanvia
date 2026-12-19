@@ -34,6 +34,7 @@ type portal struct {
 	roots                   *x509.CertPool
 	dial                    Dialer
 	client                  *http.Client
+	legacyTLS               bool
 }
 
 func concealed(s string) bool {
@@ -119,6 +120,9 @@ func ValidateProfile(p Profile) error {
 		}
 	}
 	if p.Type == "wireguard" {
+		if p.LegacyTLS {
+			return Invalid
+		}
 		_, err := parseWG(p)
 		return err
 	}
@@ -152,7 +156,7 @@ func newPortal(p Profile, dial Dialer) (*portal, error) {
 	tr := &http.Transport{DialContext: dial, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, RootCAs: roots},
 		TLSHandshakeTimeout: 10 * time.Second, DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32768}
 	client := &http.Client{Transport: tr, Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &portal{host: host, endpoint: endpoint, roots: roots, dial: dial, client: client}, nil
+	return &portal{host: host, endpoint: endpoint, roots: roots, dial: dial, client: client, legacyTLS: p.LegacyTLS}, nil
 }
 
 func transportFailure(err error) error {
@@ -234,15 +238,15 @@ func (g *portal) request(ctx context.Context, path string, form url.Values) ([]b
 }
 
 type reply struct {
-	ID       string `xml:"TwfID"`
-	Modulus  string `xml:"RSA_ENCRYPT_KEY"`
-	Exponent string `xml:"RSA_ENCRYPT_EXP"`
-	Nonce    string `xml:"CSRF_RAND_CODE"`
-	Captcha  string `xml:"RndImg"`
-	Next     string `xml:"NextAuth"`
-	Service  string `xml:"NextService"`
-	Result   string `xml:"Result"`
-	Message  string `xml:"Message"`
+	ID       string     `xml:"TwfID"`
+	Modulus  string     `xml:"RSA_ENCRYPT_KEY"`
+	Exponent string     `xml:"RSA_ENCRYPT_EXP"`
+	Nonce    string     `xml:"CSRF_RAND_CODE"`
+	Captcha  string     `xml:"RndImg"`
+	Next     authMarker `xml:"NextAuth"`
+	Service  authMarker `xml:"NextService"`
+	Result   authMarker `xml:"Result"`
+	Message  string     `xml:"Message"`
 }
 
 func (g *portal) exchange(ctx context.Context, path string, form url.Values) (reply, error) {
@@ -254,31 +258,22 @@ func (g *portal) exchange(ctx context.Context, path string, form url.Values) (re
 	if xml.Unmarshal(raw, &r) != nil {
 		return reply{}, Protocol
 	}
-	r.Next = strings.TrimSpace(r.Next)
-	r.Service = strings.TrimSpace(r.Service)
 	if r.ID != "" {
 		if !cookiePattern.MatchString(r.ID) {
 			return reply{}, Protocol
 		}
 		g.session = r.ID
 	}
-	if strings.Contains(strings.ToLower(r.Message), "expired") || strings.Contains(r.Message, "会话过期") {
+	message := strings.ToLower(r.Message)
+	if strings.HasPrefix(path, "login_sms1.csp") && (strings.Contains(message, "验证码已过期") ||
+		strings.Contains(message, "验证码过期") || strings.Contains(message, "验证码已失效") ||
+		strings.Contains(message, "code expired") || strings.Contains(message, "code has expired")) {
+		return reply{}, MessageExpired
+	}
+	if strings.Contains(message, "expired") || strings.Contains(message, "会话过期") || strings.Contains(message, "会话已过期") {
 		return reply{}, Expired
 	}
 	return r, nil
-}
-func (r reply) token() (bool, error) {
-	if r.Service != "" && r.Service != "auth/token" && r.Service != "auth/none" {
-		return false, Challenge
-	}
-	switch r.Next {
-	case "7":
-		return true, nil
-	case "", "-1":
-		return r.Service == "auth/token", nil
-	default:
-		return false, Challenge
-	}
 }
 func (g *portal) login(ctx context.Context, user, password string, prompt Prompt) error {
 	if strings.TrimSpace(user) == "" || len(user) > 256 || concealed(user) || password == "" {
@@ -288,8 +283,8 @@ func (g *portal) login(ctx context.Context, user, password string, prompt Prompt
 	if err != nil {
 		return err
 	}
-	if hello.Captcha == "1" {
-		return Challenge
+	if !hello.allowsPassword() {
+		return hello.unsupported("start")
 	}
 	if hello.ID == "" || len(hello.Modulus) > 2048 {
 		return Protocol
@@ -314,39 +309,22 @@ func (g *portal) login(ctx context.Context, user, password string, prompt Prompt
 	if err != nil {
 		return err
 	}
-	token, err := r.token()
+	kind, err := r.nextCode("password")
 	if err != nil {
 		return err
 	}
-	if !token {
-		if r.Result != "1" {
+	if kind == "" {
+		if r.Result.value != "1" {
 			return Password
 		}
 		return nil
 	}
-	for n := 0; n < 3; n++ {
-		code, err := prompt(ctx, n > 0)
-		if err != nil {
-			return err
-		}
-		r, err = g.exchange(ctx, "login_token.csp", url.Values{"svpn_inputtoken": {code}})
-		code = ""
-		if err != nil {
-			return err
-		}
-		retry, err := r.token()
-		if err != nil {
-			return err
-		}
-		if !retry {
-			message := strings.ToLower(strings.TrimSpace(r.Message))
-			if r.Result == "1" || r.Result == "" && r.ID != "" && (message == "totp auth succ" || message == "totp auth success") {
-				return nil
-			}
-			return Code
+	if kind == DeliveredCode {
+		if hook, ok := ctx.Value(smsHookKey{}).(func(func(context.Context) error, string)); ok && hook != nil {
+			hook(g.resendSMS, r.deliveryNote())
 		}
 	}
-	return Code
+	return g.verifyCode(ctx, kind, prompt)
 }
 func (g *portal) logout() {
 	if g.session == "" {

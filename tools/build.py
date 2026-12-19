@@ -16,9 +16,11 @@ import tempfile
 def run(*args):
     subprocess.run([str(a) for a in args], check=True, cwd=ROOT)
 
+SIGN_IDENTITY = os.environ.get('LANVIA_SIGN_IDENTITY', '').strip() or '-'
+
 def sign(path,role=None):
     options = ['--identifier',BUNDLE+'.'+role] if role else []
-    run('/usr/bin/codesign','--force','--sign','-','--timestamp=none','--options','runtime',*options,path)
+    run('/usr/bin/codesign','--force','--sign',SIGN_IDENTITY,'--timestamp=none','--options','runtime',*options,path)
     run('/usr/bin/codesign','--verify','--strict',path)
     report=subprocess.check_output(['/usr/bin/codesign','-d','-vvv',path],stderr=subprocess.STDOUT,text=True)
     return re.search(r'^CDHash=([a-f0-9]{40})$',report,re.MULTILINE).group(1)
@@ -149,6 +151,6 @@ def main():
         if args.dmg:
             disk_image(stage,out)
         replace_app(app,out/app.name)
-    print('ARM64 · ad hoc · '+str(out/app.name))
+    print('ARM64 · ' + ('ad hoc' if SIGN_IDENTITY == '-' else SIGN_IDENTITY) + ' · ' + str(out/app.name))
 
 if __name__=='__main__': main()

@@ -119,7 +119,7 @@ func TestWireGuardActualPeers(t *testing.T) {
 		}
 		return raw, nil
 	}
-	link, err := Open(dial)(ctx, profile, Credentials{Password: credential}, func(context.Context, bool) (string, error) { t.Fatal("OTP requested"); return "", Invalid })
+	link, err := Open(dial)(ctx, profile, Credentials{Password: credential}, func(context.Context, CodeKind, bool) (string, error) { t.Fatal("OTP requested"); return "", Invalid })
 	if err != nil {
 		t.Fatal(err)
 	}

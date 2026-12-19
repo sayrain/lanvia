@@ -40,7 +40,7 @@ func (t *Table) CaptureRanges(online bool, grants map[vpn.Resource]bool) Capture
 }
 
 // Do not claim protection if a more specific physical or existing route
-// could win over either of the tunnel's /1 routes.
+// could win over one of the tunnel's split routes.
 func (scope CaptureRanges) Conflicts(prefix netip.Prefix) bool {
 	prefix = prefix.Masked()
 	for _, rule := range scope.entries {

@@ -22,23 +22,27 @@ type Failure string
 func (f Failure) Error() string { return string(f) }
 
 const (
-	Invalid       Failure = "invalid"
-	Busy          Failure = "busy"
-	Network       Failure = "network"
-	Certificate   Failure = "certificate"
-	Compatibility Failure = "tls"
-	Password      Failure = "password"
-	Challenge     Failure = "unsupported"
-	Code          Failure = "otp"
-	Reused        Failure = "reused"
-	TimedOut      Failure = "timeout"
-	Expired       Failure = "expired"
-	Protocol      Failure = "protocol"
-	Refused       Failure = "refused"
-	NoDNS         Failure = "dns"
-	Denied        Failure = "denied"
-	RouteConflict Failure = "tun_conflict"
-	Stale         Failure = "stale"
+	Invalid        Failure = "invalid"
+	Busy           Failure = "busy"
+	Network        Failure = "network"
+	Certificate    Failure = "certificate"
+	Compatibility  Failure = "tls"
+	Password       Failure = "password"
+	Challenge      Failure = "unsupported"
+	Code           Failure = "otp"
+	BadMessage     Failure = "message_code"
+	MessageExpired Failure = "message_expired"
+	ResendLimited  Failure = "resend_limited"
+	ResendFailed   Failure = "resend_failed"
+	Reused         Failure = "reused"
+	TimedOut       Failure = "timeout"
+	Expired        Failure = "expired"
+	Protocol       Failure = "protocol"
+	Refused        Failure = "refused"
+	NoDNS          Failure = "dns"
+	Denied         Failure = "denied"
+	RouteConflict  Failure = "tun_conflict"
+	Stale          Failure = "stale"
 )
 
 func failure(err error) Failure {
@@ -61,6 +65,7 @@ type Profile struct {
 	CA        string   `json:"ca,omitempty"`
 	DNS       []string `json:"dns,omitempty"`
 	Automatic bool     `json:"automatic,omitempty"`
+	LegacyTLS bool     `json:"legacyTLS,omitempty"`
 	Address   string   `json:"address,omitempty"`
 	PublicKey string   `json:"publicKey,omitempty"`
 	Allowed   []string `json:"allowed,omitempty"`
@@ -85,14 +90,17 @@ type Info struct {
 	Grants    map[Resource]bool `json:"-"`
 }
 type State struct {
-	Phase     string  `json:"phase"`
-	Profile   string  `json:"profile,omitempty"`
-	Failure   Failure `json:"failure,omitempty"`
-	Challenge uint64  `json:"challenge,omitempty"`
-	Deadline  int64   `json:"deadline,omitempty"`
-	Since     int64   `json:"since,omitempty"`
-	Test      bool    `json:"test,omitempty"`
-	Verified  bool    `json:"verified,omitempty"`
+	Phase        string     `json:"phase"`
+	Profile      string     `json:"profile,omitempty"`
+	Failure      Failure    `json:"failure,omitempty"`
+	Challenge    uint64     `json:"challenge,omitempty"`
+	CodeKind     CodeKind   `json:"codeKind,omitempty"`
+	DeliveryNote string     `json:"deliveryNote,omitempty"`
+	AuthIssue    *AuthIssue `json:"authIssue,omitempty"`
+	Deadline     int64      `json:"deadline,omitempty"`
+	Since        int64      `json:"since,omitempty"`
+	Test         bool       `json:"test,omitempty"`
+	Verified     bool       `json:"verified,omitempty"`
 	Info
 }
 type Link interface {
@@ -103,15 +111,21 @@ type Link interface {
 	Err() error
 	Close()
 }
-type Prompt func(context.Context, bool) (string, error)
+type Prompt func(context.Context, CodeKind, bool) (string, error)
 type Connector func(context.Context, Profile, Credentials, Prompt) (Link, error)
 type Dialer func(context.Context, string, string) (net.Conn, error)
 
+type smsHookKey struct{}
+
 type attempt struct {
-	scope  string
-	cancel context.CancelFunc
-	done   chan struct{}
-	code   chan string
+	scope        string
+	cancel       context.CancelFunc
+	done         chan struct{}
+	code         chan string
+	resend       func(context.Context) error
+	deliveryNote string
+	lastResend   time.Time
+	resending    bool
 }
 
 type Manager struct {
@@ -129,7 +143,7 @@ type Manager struct {
 }
 
 func New(connector Connector) *Manager {
-	m := &Manager{open: connector, state: State{Phase: "off"}, change: make(chan struct{}, 1), otpTTL: 90 * time.Second, used: make(map[[32]byte]time.Time)}
+	m := &Manager{open: connector, state: State{Phase: "off"}, change: make(chan struct{}, 1), otpTTL: 180 * time.Second, used: make(map[[32]byte]time.Time)}
 	rand.Read(m.nonce[:])
 	return m
 }
@@ -165,9 +179,20 @@ func (m *Manager) Start(profile Profile, creds Credentials, test bool) error {
 
 func (m *Manager) execute(ctx context.Context, a *attempt, p Profile, c Credentials) {
 	// Release login-only state before waiting on a long-lived tunnel.
-	connectCtx, end := context.WithTimeout(ctx, 4*time.Minute)
-	link, err := m.open(connectCtx, p, c, func(challenge context.Context, retry bool) (string, error) {
-		if p.Automatic {
+	connectCtx, end := context.WithTimeout(ctx, 6*time.Minute)
+	hookCtx := context.WithValue(connectCtx, smsHookKey{}, func(resend func(context.Context) error, note string) {
+		m.mu.Lock()
+		if m.run == a {
+			a.resend = resend
+			a.deliveryNote = note
+		}
+		m.mu.Unlock()
+	})
+	link, err := m.open(hookCtx, p, c, func(challenge context.Context, kind CodeKind, retry bool) (string, error) {
+		if kind != TokenCode && kind != DeliveredCode {
+			return "", Challenge
+		}
+		if p.Automatic && kind == TokenCode {
 			if retry {
 				return "", Code
 			}
@@ -182,7 +207,7 @@ func (m *Manager) execute(ctx context.Context, a *attempt, p Profile, c Credenti
 			}
 			return code, nil
 		}
-		return m.prompt(challenge, a, retry)
+		return m.prompt(challenge, a, kind, retry)
 	})
 	c = Credentials{}
 	var info Info
@@ -234,6 +259,10 @@ func (m *Manager) execute(ctx context.Context, a *attempt, p Profile, c Credenti
 	if ctx.Err() == nil {
 		if err != nil {
 			m.state = State{Phase: "error", Profile: p.ID, Test: test, Failure: failure(err)}
+			var issue *AuthIssue
+			if errors.As(err, &issue) {
+				m.state.AuthIssue = issue
+			}
 		} else if test {
 			m.state = State{Phase: "off", Profile: p.ID, Test: true, Verified: true}
 		}
@@ -244,7 +273,7 @@ func (m *Manager) execute(ctx context.Context, a *attempt, p Profile, c Credenti
 	m.notify()
 	m.mu.Unlock()
 }
-func (m *Manager) prompt(ctx context.Context, a *attempt, retry bool) (string, error) {
+func (m *Manager) prompt(ctx context.Context, a *attempt, kind CodeKind, retry bool) (string, error) {
 	m.mu.Lock()
 	if ctx.Err() != nil || m.run != a {
 		m.mu.Unlock()
@@ -253,27 +282,42 @@ func (m *Manager) prompt(ctx context.Context, a *attempt, retry bool) (string, e
 	m.serial++
 	ch := make(chan string, 1)
 	a.code = ch
-	ttl := m.otpTTL
+	deadline := time.Now().Add(m.otpTTL)
+	if end, ok := ctx.Deadline(); ok && end.Before(deadline) {
+		deadline = end
+	}
 	m.state.Phase = "otp"
+	m.state.CodeKind = kind
+	m.state.DeliveryNote = a.deliveryNote
 	m.state.Challenge = m.serial
-	m.state.Deadline = time.Now().Add(ttl).UnixMilli()
+	m.state.Deadline = deadline.UnixMilli()
 	if retry {
-		m.state.Failure = Code
+		m.state.Failure = kind.rejected()
 	}
 	m.notify()
 	m.mu.Unlock()
-	timer := time.NewTimer(ttl)
+	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case <-timer.C:
-		return "", TimedOut
-	case val := <-ch:
-		if ctx.Err() != nil {
+	for {
+		select {
+		case <-ctx.Done():
 			return "", ctx.Err()
+		case <-timer.C:
+			m.mu.Lock()
+			stillLater := m.run == a && m.state.Deadline > time.Now().UnixMilli()
+			nextWait := time.Until(time.UnixMilli(m.state.Deadline))
+			m.mu.Unlock()
+			if stillLater && nextWait > 0 {
+				timer.Reset(nextWait)
+				continue
+			}
+			return "", TimedOut
+		case val := <-ch:
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			return val, nil
 		}
-		return val, nil
 	}
 }
 
@@ -318,11 +362,60 @@ func (m *Manager) Submit(serial uint64, code string) error {
 	m.run.code <- code
 	m.run.code = nil
 	m.state.Phase = "connecting"
+	m.state.CodeKind = ""
+	m.state.DeliveryNote = ""
 	m.state.Challenge = 0
 	m.state.Deadline = 0
 	m.state.Failure = ""
 	m.notify()
 	return nil
+}
+
+// Resend 仅在当前会话正等待消息验证码且用户显式点击「重新发送」时，向同一网关发起一次重发请求。
+func (m *Manager) Resend(ctx context.Context, serial uint64) error {
+	m.mu.Lock()
+	if m.run == nil || m.run.code == nil || m.state.Phase != "otp" || m.state.CodeKind != DeliveredCode || m.state.Challenge != serial || m.run.resend == nil {
+		m.mu.Unlock()
+		return Stale
+	}
+	if m.run.resending || !m.run.lastResend.IsZero() && time.Since(m.run.lastResend) < 30*time.Second {
+		m.mu.Unlock()
+		return ResendLimited
+	}
+	a := m.run
+	fn := a.resend
+	a.resending = true
+	m.mu.Unlock()
+
+	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	err := fn(callCtx)
+	cancel()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a.resending = false
+	if m.run != a || m.state.Phase != "otp" || m.state.Challenge != serial {
+		return Stale
+	}
+	if err == nil {
+		a.lastResend = time.Now()
+		a.deliveryNote = ""
+		m.state.DeliveryNote = ""
+		nextDeadline := time.Now().Add(m.otpTTL).UnixMilli()
+		if nextDeadline > m.state.Deadline {
+			m.state.Deadline = nextDeadline
+		}
+		m.notify()
+		return nil
+	}
+	if errors.Is(err, ResendLimited) {
+		a.lastResend = time.Now()
+		a.deliveryNote = DeliveryCooldown
+		m.state.DeliveryNote = DeliveryCooldown
+		m.notify()
+		return ResendLimited
+	}
+	return failure(err)
 }
 func (m *Manager) Disconnect() {
 	m.mu.Lock()

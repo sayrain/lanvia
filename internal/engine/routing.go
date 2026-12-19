@@ -3,7 +3,6 @@ package engine
 import (
 	"net/netip"
 	"slices"
-	"strings"
 	"time"
 
 	"lanvia/internal/catalog"
@@ -51,16 +50,19 @@ func (e *Engine) mapRules(c command, d *store.Document) error {
 	return nil
 }
 func (e *Engine) inspectMatch(d policy.Destination) event {
-	result := e.router.Decide(d)
+	return e.inspectDecision(e.router.Decide(d), d)
+}
+
+func (e *Engine) inspectDecision(result policy.Decision, d policy.Destination) event {
 	plan := e.router.Plan()
-	candidates := plan.Index.Candidates(result.Target)
-	if strings.EqualFold(d.Network, "udp") {
-		candidates = slices.DeleteFunc(candidates, func(id string) bool { node, ok := plan.Index.Nodes[id]; return ok && !node.UDP })
-	}
+	candidates, path := plan.Index.Inspect(result.Target, d.Network)
 	if len(candidates) > 0 {
 		switch candidates[0] {
 		case policy.Direct:
 			result.DNS = "system"
+			if len(plan.Table.LANResolvers(d.Host)) > 0 {
+				result.DNS = "lan"
+			}
 		case policy.Block:
 			result.DNS = "blocked"
 		case policy.Enterprise:
@@ -68,7 +70,7 @@ func (e *Engine) inspectMatch(d policy.Destination) event {
 		}
 	}
 	return event{"source": result.Source, "rule": result.Rule, "order": result.Order, "protected": result.Protected,
-		"target": result.Target, "dns": result.DNS, "needsIP": result.NeedsIP, "candidates": candidates}
+		"target": result.Target, "dns": result.DNS, "needsIP": result.NeedsIP, "candidates": candidates, "path": path}
 }
 
 // Examples are computed against the installed table without opening a
@@ -84,7 +86,22 @@ func (e *Engine) projections() []event {
 	}
 	add("international", "www.google.com", netip.Addr{})
 	add("domestic", "www.baidu.com", netip.Addr{})
-	add("lan", "", netip.MustParseAddr("192.168.1.1"))
+	ip, host := e.router.Plan().Table.LANExamples()
+	if ip.IsValid() {
+		add("lan", "", ip)
+	} else if host != "" {
+		add("lan", host, netip.Addr{})
+	} else {
+		rows = append(rows, event{"example": "lan"})
+	}
+	lan := rows[len(rows)-1]
+	if ip.IsValid() && host != "" {
+		name := policy.Destination{Host: host, Network: "tcp", Port: 443}
+		byName := e.inspectMatch(name)
+		byName["destination"] = name
+		lan["byName"] = byName
+	}
+	lan["localDNS"] = e.localDNS
 	// Represent only a user-configured example. A gateway resource can be
 	// conditional on port/protocol, and a disconnected VPN has no active grants.
 	if domains := e.doc.Policy.Domains; len(domains) > 0 {

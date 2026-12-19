@@ -26,6 +26,14 @@ type Stack struct {
 	cancel    context.CancelFunc
 	once      sync.Once
 	datagrams atomic.Int32
+	dnsSlots  chan struct{}
+}
+
+var datagramBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65535)
+		return &b
+	},
 }
 
 func New(router *forward.Router, names *Names, lookup LookupProcess) (*Stack, error) {
@@ -37,7 +45,7 @@ func New(router *forward.Router, names *Names, lookup LookupProcess) (*Stack, er
 	if names == nil {
 		names = NewNames()
 	}
-	s := &Stack{link: stack, router: router, names: names, process: lookup, ctx: ctx, cancel: cancel}
+	s := &Stack{link: stack, router: router, names: names, process: lookup, ctx: ctx, cancel: cancel, dnsSlots: make(chan struct{}, 128)}
 	if _, err = mipstack.NewTCPForwarder(stack, mipstack.TCPForwarderOptions{MaxInFlight: 256}, s.tcp); err == nil {
 		_, err = mipstack.NewUDPForwarder(stack, mipstack.UDPForwarderOptions{}, s.udp)
 	}
@@ -125,14 +133,34 @@ func (s *Stack) tcp(req *mipstack.TCPForwarderRequest) {
 func (s *Stack) udp(req *mipstack.UDPForwarderRequest) {
 	flow := req.Flow()
 	if flow.Destination.Port() == 53 {
-		if data := s.names.answer(s.router, req.Payload(), ""); len(data) > 0 {
+		payload := req.Payload()
+		if needsAsyncDNS(s.router, payload) {
+			buf := append([]byte(nil), payload...)
+			select {
+			case s.dnsSlots <- struct{}{}:
+				go func() {
+					defer func() { <-s.dnsSlots }()
+					qctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+					defer cancel()
+					if data := s.names.answerCtx(qctx, s.router, buf, ""); len(data) > 0 {
+						req.Reply(data)
+					} else {
+						req.Drop()
+					}
+				}()
+			default:
+				req.Drop()
+			}
+			return
+		}
+		if data := s.names.answer(s.router, payload, ""); len(data) > 0 {
 			req.Reply(data)
 		} else {
 			req.Drop()
 		}
 		return
 	}
-	if s.datagrams.Add(1) > 512 {
+	if s.datagrams.Add(1) > 2048 {
 		s.datagrams.Add(-1)
 		req.Drop()
 		return
@@ -168,7 +196,9 @@ func (s *Stack) udp(req *mipstack.UDPForwarderRequest) {
 
 // A stream copy would merge datagrams. Bound idle time and preserve each boundary.
 func relayDatagrams(from, to net.Conn) {
-	buffer := make([]byte, 65535)
+	ptr := datagramBufPool.Get().(*[]byte)
+	defer datagramBufPool.Put(ptr)
+	buffer := *ptr
 	for {
 		from.SetReadDeadline(time.Now().Add(90 * time.Second))
 		n, e := from.Read(buffer)

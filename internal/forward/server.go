@@ -34,7 +34,19 @@ func Listen(r *Router, port int, process func(netip.AddrPort, netip.AddrPort, st
 	if port < 0 || port > 65535 || port > 0 && port < 1024 {
 		return nil, Blocked
 	}
-	l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	var l net.Listener
+	var err error
+	if port == 0 {
+		// 默认优先使用 Clash 行业惯例端口 7890，冲突时自动顺延或回退系统随机空闲端口，兼顾终端脚本复用与零冲突。
+		for _, candidate := range []int{7890, 7891, 7892, 0} {
+			l, err = net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(candidate)))
+			if err == nil {
+				break
+			}
+		}
+	} else {
+		l, err = net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	}
 	if err != nil {
 		return nil, err
 	}

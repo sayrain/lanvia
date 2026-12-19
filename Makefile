@@ -41,6 +41,8 @@ service-test:
 	mkdir -p .build
 	xcrun clang -std=c17 -Wall -Wextra -Werror tests/contract.c -o .build/contract
 	.build/contract
+	xcrun clang -std=c17 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -fblocks tests/physical.c -framework CoreFoundation -o .build/physical-test
+	.build/physical-test
 	xcrun clang -std=gnu17 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -fblocks -fsyntax-only internal/capture/peer_darwin.c
 	xcrun clang -std=c17 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -fblocks tests/xpc.c -o .build/xpc-test
 	codesign --force --sign - --timestamp=none --options runtime --identifier local.lanvia.qa.xpc .build/xpc-test
@@ -52,7 +54,7 @@ file-test:
 	xcrun swiftc -parse-as-library -swift-version 5 -module-cache-path .build/clang mac/PrivateFile.swift tests/FileChecks.swift -o .build/file-test
 	.build/file-test
 
-.PHONY: uninstall-test native-test design-test
+.PHONY: uninstall-test native-test offline-routes-test design-test
 uninstall-test:
 	mkdir -p .build
 	xcrun swiftc -typecheck -swift-version 5 -module-cache-path .build/clang tools/Uninstall.swift
@@ -60,6 +62,11 @@ uninstall-test:
 	python3 tests/uninstall.py
 native-test:
 	sh tests/native.sh
+offline-routes-test:
+	sh tests/native.sh --offline-routes
+.PHONY: offline-auth-test
+offline-auth-test:
+	sh tests/native.sh --offline-auth
 design-test:
 	node tests/design.mjs
 

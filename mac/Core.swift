@@ -82,6 +82,34 @@ enum Vault {
 }
 
 enum Message {
+    static func codeInput(_ key:String,delivered:Bool)->String {
+        switch key {
+        case "invalid":return delivered ? "请检查验证码格式，再输入一次。":"请检查口令格式，再输入一次。"
+        case "reused":return delivered ? "此验证码已使用。请使用本次收到的新验证码。":"这条口令已使用，请等待令牌刷新后重新输入。"
+        default:return text(key)
+        }
+    }
+    static func vpnFailure(_ state:Fields) -> String {
+        let key=state.string("failure")
+        if key=="message_code" && state.string("phase")=="otp" {return "验证码未通过，请核对本次收到的验证码。"}
+        if key=="reused" && state.string("phase")=="otp" {return codeInput(key,delivered:state.string("codeKind")=="message")}
+        let issue=state.object("authIssue")
+        guard key=="unsupported",!issue.isEmpty else {return text(key)}
+        let stage=["start":"提交账号前","password":"提交账号密码后","token":"提交动态口令后","message":"提交验证码后"][issue.string("stage")] ?? "登录时"
+        let service=issue.string("service")
+        let types=["captcha":"图形验证码","auth/cert":"证书认证","auth/email":"邮箱验证","auth/mail":"邮件验证",
+                   "auth/radius":"RADIUS","auth/psw":"密码验证","auth/sso":"单点登录","auth/challenge":"交互验证",
+                   "auth/smsCheckCode":"手机号验证","auth/token":"手机令牌","auth/sms":"消息验证码","auth/none":"无后续验证"]
+        let number=issue.string("number")
+        var kind=types[service] ?? (service=="unspecified" && number=="0" ? "证书认证":"未知验证方式")
+        if (1...2).contains(number.utf8.count) && number.utf8.allSatisfy({(48...57).contains($0)}) {
+            kind+="（类型 \(number)）"
+        }
+        if service=="auth/token" && number=="2" || service=="auth/sms" && number=="7" {
+            return "\(stage)，网关返回的验证方式不一致，已停止。请向管理员核对\(kind)。"
+        }
+        return "\(stage)，网关要求\(kind)。当前流程不支持，已停止。请向管理员确认验证方式。"
+    }
     static func text(_ key: String) -> String {
         switch key {
         case "": return ""
@@ -89,12 +117,16 @@ enum Message {
         case "busy": return "另一个连接或操作正在进行，请等待完成或先断开。"
         case "password": return "账号或密码未通过验证，请检查后重试。"
         case "certificate": return "证书不受信任、已过期或主机名不匹配。连接已停止，请核对网关和企业 CA。"
-        case "tls": return "网关加密方式不兼容。需要 TLS 1.2 或更高版本及受支持的密钥，已停止连接。"
+        case "tls": return "网关加密方式不兼容（默认要求 TLS 1.2 及以上）。若为旧版深信服网关，可在「编辑」中勾选「兼容旧版网关数据隧道（TLS 1.1）」后重试。"
         case "protocol": return "网关返回了无法识别的数据，连接已停止。请核对网关及客户端兼容性。"
         case "network": return "网关连接中断。请检查网络，恢复后手动重新连接。"
         case "otp": return "动态口令不正确。请使用令牌当前显示的新口令。"
+        case "message_code": return "验证码未通过，本次验证已结束。请重新连接并使用新验证码。"
+        case "message_expired": return "验证码已过期。请重新连接，使用本次登录收到的新验证码。"
+        case "resend_limited": return "验证码发送过于频繁，请稍候再试。"
+        case "resend_failed": return "网关未能重新发送验证码，请稍候再试或重新连接。"
         case "stale": return "配置已更改或验证已结束，请核对网关后重新连接。"
-        case "reused": return "这条口令已使用，请等待令牌刷新后重新输入。"
+        case "reused": return "这组验证信息已使用，请使用新的口令或验证码。"
         case "expired": return "VPN 会话已过期，请重新认证。"
         case "timeout": return "验证超时，请重新连接。"
         case "unsupported": return "网关要求的验证方式尚不支持，未继续提交凭据。"
@@ -102,11 +134,28 @@ enum Message {
         case "blocked": return "访问被保护规则阻断。请检查公司网络范围和 VPN 会话。"
         case "refused": return "网关暂未分配隧道，请确认其他设备是否仍在连接。"
         case "dns": return "企业 DNS 不可用，已阻止向其他解析器回退。"
-        case "tun_conflict": return "TUN 与已有路由、虚拟地址或公司网段重叠。请检查其他隧道和内网范围。"
-        case "tun_resolver": return "无法确认 TUN 独立 DNS 或原网络的解析器，已停止启用。"
-        case "tun_lost": return "网络路径或辅助服务已变化。TUN 已停止，请检查网络后手动重试。"
-        case "tun_permission": return "系统授权或组件身份校验未通过，未启用 TUN。"
-        case "tun_unavailable": return "网络服务不可用。请检查应用位置、签名、服务注册和系统设置中的后台授权。"
+        case "tun_other_tunnel": return "另一条隧道正在接管路由，Lanvia 的 TUN 已关闭。请先在原客户端关闭 TUN，再重试。"
+        case "tun_route_read": return "无法读取系统路由表，已停止接管。请稍后重试。"
+        case "tun_route_install": return "macOS 未能添加 TUN 路由，已撤回本次设置。请检查其他隧道。"
+        case "tun_route_verify": return "TUN 路由未全部生效，已撤回接管。请检查是否有其他网络工具正在修改路由。"
+        case "tun_no_path": return "未找到可用的物理网卡和默认路由。等 Wi-Fi 或有线网络就绪后再试。"
+        case "tun_conflict": return "TUN 与现有路由、虚拟地址或受保护的公司网段重叠。请核对内网配置和其他隧道。"
+        case "tun_uplink": return "原网络的出口不可达。TUN 已停止，请确认当前网络能正常连接后再试。"
+        case "tun_dns_missing": return "当前网卡没有可用的 DNS 服务器。请在系统网络设置中核对 DNS 后重试。"
+        case "tun_dns_virtual": return "当前 DNS 只剩本机或虚拟地址。请检查其他代理的 DNS 接管，再开启 TUN。"
+        case "tun_dns_scope": return "DNS 地址与当前网卡或 IP 协议不匹配。请核对该网卡的 IPv4 和 IPv6 DNS 设置。"
+        case "tun_dns_install": return "macOS 未接受临时 DNS 配置。TUN 已停止，请检查其他 DNS 工具。"
+        case "tun_dns_verify": return "系统默认 DNS 没有切换到 Lanvia，已撤回 TUN。请检查其他 DNS 或 VPN 配置。"
+        case "tun_resolver": return "当前网卡没有可用的 DNS。请检查系统网络设置中的 DNS 后重试。"
+        case "tun_interface": return "macOS 未能建立虚拟网卡。请确认没有其他程序占用相同的隧道地址。"
+        case "tun_stack": return "虚拟网卡的数据处理组件未能启动。请在日志诊断中查看本次错误。"
+        case "tun_lost": return "网络服务连接已中断，TUN 已关闭。请稍后重新开启 TUN。"
+        case "tun_path_changed": return "当前网络路径未能恢复。TUN 已停止，网络稳定后可重新开启。"
+        case "tun_permission": return "macOS 未允许本次网络设置更改。请重新开启 TUN 并完成系统授权。"
+        case "tun_identity": return "网络服务与当前应用版本的签名不匹配。请在设置中修复网络服务。"
+        case "tun_service_down": return "已登记的网络服务没有响应。请稍后重试，持续失败可在设置中修复服务。"
+        case "tun_service_busy": return "网络服务仍被另一个 Lanvia 会话使用。请等原会话结束后重试。"
+        case "tun_unavailable": return "此版本无法使用 TUN 网络组件。请检查应用是否完整。"
         case "proxy_permission": return "系统未授权修改网络偏好设置。请确认权限后重试。"
         case "proxy_inactive": return "当前网络服务不可用或存在多个主服务。已保留系统设置。"
         case "proxy_conflict": return "当前服务已有代理或自动配置。请先在原应用中关闭，再交由 Lanvia 管理。"
@@ -195,18 +244,27 @@ final class Core: ObservableObject {
     private(set) var index = Directory()
     private(set) var samples: [SpeedSample] = []
     private(set) var revision = 0
+    var lastProbeWarning = ""
     @Published var notice = ""
     @Published var issue = ""
     @Published var ready = false
     @Published var systemProxy = false
     @Published var proxyChanging = false
+    var proxyViaService = false
     var proxyGuard: ProxyControl?
     var proxyReleased: (() -> Void)?
     @Published var requestingTunnel = false
+    @Published var tunnelStep = ""
+    @Published var networkServiceChanging = false
+    @Published var tunnelFailure = ""
     @Published var hotkeyActive = false
     @Published var alertStatus = "unknown"
     @Published var loginStatus = "unknown"
     @Published var serviceState = "unknown"
+    // One network-preference authorization per session, shared by fallback
+    // proxy guard when the SMAppService network daemon is not registered.
+    var networkGrant: TunnelGrant?
+    private var cachedMaster: String?
     private let wire = Wire()
     private let process = Process()
     #if LANVIA_QA
@@ -225,6 +283,8 @@ final class Core: ObservableObject {
     var profiles: [Fields] { index.profiles }
     var vpn: Fields { state.object("vpn") }
     var phase: VPNPhase { VPNPhase(rawValue: vpn.string("phase")) ?? .off }
+    var awaitingMessage:Bool {phase == .otp && vpn.string("codeKind")=="message"}
+    var phaseLabel:String {awaitingMessage ? "等待验证码":phase.label}
     var key: MenuKey { MenuKey(phase: phase, tun: tun, system: systemProxy) }
     var current: Fields { profiles.first { $0.string("id") == config.string("current") } ?? profiles.first ?? [:] }
     var activeProfile: Fields { profiles.first { $0.string("id") == vpn.string("profile") } ?? current }
@@ -237,9 +297,10 @@ final class Core: ObservableObject {
     var readyToRestart:Bool {
         ready && !stopping && completions.isEmpty && !recovery && !hasRecovery &&
         !isBusy && busyJobs.isEmpty && !tun && !tunChanging && !systemProxy &&
-        !proxyChanging && proxyGuard==nil && proxy.isEmpty && traffic.number("active")==0
+        !proxyChanging && !state.bool("sysProxy") && !state.bool("sysProxyChanging") &&
+        proxyGuard==nil && proxy.isEmpty && traffic.number("active")==0
     }
-    var lastError: String { Message.text(vpn.string("failure")) }
+    var lastError: String { Message.vpnFailure(vpn) }
 
     func name(_ id: String) -> String {
         switch id {
@@ -247,7 +308,7 @@ final class Core: ObservableObject {
         case "DIRECT": return "直连"
         case "REJECT": return "阻断"
         case "VPN": return "企业 VPN"
-        case "SELECTED": return "当前策略"
+        case "SELECTED": return "默认出口"
         default: return index.entries[id]?.string("name") ?? "不可用"
         }
     }
@@ -276,6 +337,7 @@ final class Core: ObservableObject {
     private func ended() {
         if !ready && !stopping {updates.failedToStart()}
         releaseProxy()
+        cachedMaster = nil
         ready = false
         index = Directory()
         samples.removeAll()
@@ -284,6 +346,8 @@ final class Core: ObservableObject {
         completions.removeAll()
         requestingTunnel = false
         proxyChanging = false
+        proxyViaService = false
+        systemProxy = false
         if !stopping { issue = Message.text("core"); updated?() }
         completion?()
         completion = nil
@@ -293,6 +357,7 @@ final class Core: ObservableObject {
             releaseProxy { [weak self] in self?.stop(done) }
             return
         }
+        cachedMaster = nil
         guard process.isRunning else { done(); return }
         stopping = true
         completion = done
@@ -321,6 +386,13 @@ final class Core: ObservableObject {
         }
         wire.send(request)
     }
+    func cachedMasterKey() throws -> String {
+        if let cachedMaster { return cachedMaster }
+        let key = try Vault.master(create: false)
+        cachedMaster = key
+        return key
+    }
+
     func persist(onFailure: ((Fields)->Void)? = nil, _ perform: @escaping () -> Void) {
         #if LANVIA_QA
         if qaDenyStorage {
@@ -332,7 +404,8 @@ final class Core: ObservableObject {
         #else
         guard !state.bool("persistent") else { perform(); return }
         do {
-            let key = try Vault.master(create: true)
+            let key = try cachedMaster ?? Vault.master(create: true)
+            cachedMaster = key
             send("persist", ["key":key]) { result in
                 if result["error"] == nil {perform()} else {onFailure?(result)}
             }
@@ -359,15 +432,30 @@ final class Core: ObservableObject {
             do {
                 var args: Fields = [:]
                 if ["settings.lv","previous.lv"].contains(where: { FileManager.default.fileExists(atPath: Brand.data.appendingPathComponent($0).path) }) {
-                    args["key"] = try Vault.master(create:false)
+                    let key = try Vault.master(create:false)
+                    cachedMaster = key
+                    args["key"] = key
                 }
                 send("initialize",args)
             } catch { issue = Message.text("keychain") }
             #endif
         case "state":
+            let previousPhase = phase
             let first = !ready
             if !f.string("tunFailure").isEmpty && f.string("tunFailure") != state.string("tunFailure") {
-                issue = Message.text(f.string("tunFailure"))
+                reportTunnelFailure(f.string("tunFailure"))
+            } else if !f.string("tun").isEmpty && !f.bool("tunChanging") {
+                clearTunnelFailure()
+            }
+            if !f.string("sysProxyFailure").isEmpty && f.string("sysProxyFailure") != state.string("sysProxyFailure") {
+                issue = Message.text(f.string("sysProxyFailure"))
+            }
+            if proxyGuard == nil {
+                systemProxy = f.bool("sysProxy")
+                if proxyViaService && !f.bool("sysProxyChanging") && proxyChanging {
+                    proxyViaService = false
+                    proxyChanging = false
+                }
             }
             index = Directory(f)
             revision &+= 1
@@ -379,6 +467,15 @@ final class Core: ObservableObject {
                 firstState?()
             }
             if proxy.isEmpty && proxyGuard != nil && !proxyChanging { releaseProxy() }
+            // 当用户启用「连上 VPN 自动开启网络接管」时，优先使用已就绪的免密 TUN，否则开启系统代理。
+            if !first && previousPhase != .connected && phase == .connected &&
+                preferences.bool("autoTakeover") && !networkActive && canToggleNetwork {
+                if serviceState == "enabled" {
+                    toggleTunnel(true)
+                } else {
+                    setSystemProxy(true)
+                }
+            }
             updated?()
         case "traffic":
             let next = f.object("data")
@@ -391,7 +488,11 @@ final class Core: ObservableObject {
             traffic = next
             changedTraffic?()
         case "response":
-            if !f.string("error").isEmpty { issue = Message.text(f.string("error")) }
+            // 验证码输入、重发及系统代理自动降级类错误由各自回调处理，不覆盖主窗口全局错误条。
+            let op = f.string("op")
+            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" {
+                issue = Message.text(f.string("error"))
+            }
             let handler = completions.removeValue(forKey:f.string("ticket"))
             handler?(f)
         default: break

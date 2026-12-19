@@ -8,9 +8,18 @@ import SystemConfiguration
 final class NetworkSettings {
     let authorization:AuthorizationRef
     let prefs:SCPreferences
-    init() throws {
+    // The owner passes a session authorization it already obtained, so the guard
+    // never raises its own password dialog. The external form carries the granted
+    // network-preference right.
+    init(grant:Data) throws {
         var ref:AuthorizationRef?
-        guard AuthorizationCreate(nil,nil,[],&ref)==errAuthorizationSuccess,let auth=ref else {throw ProxyIssue.permission}
+        let status=grant.withUnsafeBytes { (raw:UnsafeRawBufferPointer)->OSStatus in
+            guard raw.count==MemoryLayout<AuthorizationExternalForm>.size,let base=raw.baseAddress else {return errAuthorizationBadAddress}
+            var form=AuthorizationExternalForm()
+            withUnsafeMutableBytes(of:&form){$0.copyMemory(from:UnsafeRawBufferPointer(start:base,count:raw.count))}
+            return AuthorizationCreateFromExternalForm(&form,&ref)
+        }
+        guard status==errAuthorizationSuccess,let auth=ref else {throw ProxyIssue.permission}
         guard let p=SCPreferencesCreateWithAuthorization(nil,"Lanvia" as CFString,nil,auth) else {
             AuthorizationFree(auth,[])
             throw ProxyIssue.permission
@@ -20,13 +29,15 @@ final class NetworkSettings {
     }
     deinit {AuthorizationFree(authorization,[])}
     private func primary() throws ->String {
-        var ids=Set<String>()
+        // 优先取 IPv4 主服务，无 IPv4 时回退 IPv6 主服务，兼容 Wi-Fi 与有线扩展坞双网卡场景。
         for type in ["IPv4","IPv6"] {
             if let it=SCDynamicStoreCopyValue(nil,"State:/Network/Global/\(type)" as CFString) as? Values,
-               let id=it["PrimaryService"] as? String {ids.insert(id)}
+               let id=it["PrimaryService"] as? String, !id.isEmpty,
+               let svc=SCNetworkServiceCopy(prefs,id as CFString), SCNetworkServiceGetEnabled(svc) {
+                return id
+            }
         }
-        guard ids.count==1,let value=ids.first else {throw ProxyIssue.inactive}
-        return value
+        throw ProxyIssue.inactive
     }
     private func configuration(_ service:String) throws ->SCNetworkProtocol {
         guard let item=SCNetworkServiceCopy(prefs,service as CFString),
@@ -40,15 +51,25 @@ final class NetworkSettings {
               SCPreferencesCommitChanges(prefs),SCPreferencesApplyChanges(prefs)
         else {throw ProxyIssue.permission}
     }
-    private func lock() throws {
+    private func lock(interactive:Bool=false) throws {
+        let flags:AuthorizationFlags = interactive ? [.extendRights,.interactionAllowed] : [.extendRights]
         let status = "system.preferences.network".withCString { name in
             var right = AuthorizationItem(name:name,valueLength:0,value:nil,flags:0)
             return withUnsafeMutablePointer(to:&right) { pointer in
                 var rights = AuthorizationRights(count:1,items:pointer)
-                return AuthorizationCopyRights(authorization,&rights,nil,[.interactionAllowed,.extendRights],nil)
+                return AuthorizationCopyRights(authorization,&rights,nil,flags,nil)
             }
         }
-        guard status == errAuthorizationSuccess else {throw ProxyIssue.permission}
+        if status != errAuthorizationSuccess {
+            if !interactive && status == errAuthorizationInteractionNotAllowed {
+                // 授权超过系统默认有效期（约 5 分钟）时先尝试直接加锁，避免不必要弹窗；失败时才兜底请求交互授权以防代理残留断网。
+                SCPreferencesSynchronize(prefs)
+                if SCPreferencesLock(prefs,false) { return }
+                try lock(interactive:true)
+                return
+            }
+            throw ProxyIssue.permission
+        }
         SCPreferencesSynchronize(prefs)
         guard SCPreferencesLock(prefs,false) else {throw ProxyIssue.permission}
     }
@@ -79,6 +100,26 @@ final class NetworkSettings {
         try journal.remove()
         return restored.changed
     }
+    func migrate(_ lease:ProxyLease,journal:RecoveryJournal)throws ->ProxyLease? {
+        SCPreferencesSynchronize(prefs)
+        guard let nextID=try? primary(), nextID != lease.service else {return nil}
+        guard let oldProto=try? configuration(lease.service),
+              lease.intact((SCNetworkProtocolGetConfiguration(oldProto) as? Values) ?? [:]) else {
+            return nil
+        }
+        try lock()
+        defer {SCPreferencesUnlock(prefs)}
+        let oldLive=try configuration(lease.service)
+        guard lease.intact((SCNetworkProtocolGetConfiguration(oldLive) as? Values) ?? [:]) else {return nil}
+        let target=try configuration(nextID)
+        let (nextLease,nextValues)=try ProxyLease.plan(service:nextID,port:lease.port,current:SCNetworkProtocolGetConfiguration(target) as? Values)
+        let restored=try lease.restore(service:lease.service,current:SCNetworkProtocolGetConfiguration(oldLive) as? Values)
+        if restored.count>0 {try save(oldLive,restored.value)}
+        try journal.remove()
+        try journal.write(nextLease)
+        try save(target,nextValues)
+        return nextLease
+    }
     func stillActive(_ lease:ProxyLease)->Bool {
         SCPreferencesSynchronize(prefs)
         guard let actual=try? primary(),actual==lease.service,let proto=try? configuration(actual) else{return false}
@@ -95,7 +136,7 @@ final class GuardSession {
     private var lease:ProxyLease?
     private var watcher:SCDynamicStore?
     private var signals:[DispatchSourceSignal]=[]
-    init(key:Data)throws {
+    init(key:Data,grant:Data)throws {
         #if LANVIA_GUARD_MOCK
         let directory=NetworkSettings.directory
         #else
@@ -109,7 +150,7 @@ final class GuardSession {
         var st=stat()
         guard fstat(fd,&st)==0,st.st_mode & S_IFMT == S_IFREG,st.st_uid==geteuid(),
               st.st_mode & 0o077 == 0,st.st_nlink==1,flock(fd,LOCK_EX|LOCK_NB)==0 else {throw ProxyIssue.recovery}
-        settings=try NetworkSettings()
+        settings=try NetworkSettings(grant:grant)
     }
     func recover()throws {
         if !journal.exists {return}
@@ -151,7 +192,16 @@ final class GuardSession {
         }
     }
     func verify(){
-        if let lease,!settings.stillActive(lease){finish(reason:.changed)}
+        guard let current=lease else {return}
+        if settings.stillActive(current) {return}
+        #if !LANVIA_GUARD_MOCK
+        // 主网络服务切换（例如 Wi-Fi 与有线扩展坞切换）时自动迁移系统代理，避免中断接管。
+        if let migrated=try? settings.migrate(current,journal:journal) {
+            lease=migrated
+            return
+        }
+        #endif
+        finish(reason:.changed)
     }
     func finish(reason:ProxyIssue?=nil) {
         guard let active=lease else{return}
@@ -180,9 +230,10 @@ struct ProxyGuard {
               let request=try? JSONSerialization.jsonObject(with:data) as? Values,request["api"] as? String=="1",
               let action=request["op"] as? String, ["enable","recover"].contains(action),
               let value=request["key"] as? String,let key=Data(base64Encoded:value),
+              let authValue=request["authorization"] as? String,let grant=Data(base64Encoded:authValue),
               let port=request["port"] as? Int else {emit("invalid");exit(2)}
         do {
-            let session=try GuardSession(key:key)
+            let session=try GuardSession(key:key,grant:grant)
             if action=="recover" {try session.recover();emit("off");return}
             active=session
             try session.begin(port)

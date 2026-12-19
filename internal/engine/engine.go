@@ -29,6 +29,7 @@ import (
 )
 
 type command struct {
+	LAN           *policy.LANConfig `json:"lan"`
 	Generation    uint64            `json:"generation"`
 	Position      int               `json:"position"`
 	Mapping       map[string]string `json:"mapping"`
@@ -54,6 +55,7 @@ type command struct {
 	Mode          string             `json:"mode"`
 	Selected      string             `json:"selected"`
 	Domains       []string           `json:"domains"`
+	LocalDNS      policy.LocalDNS    `json:"localDNS"`
 	Networks      []string           `json:"networks"`
 	Rules         []policy.Rule      `json:"rules"`
 	Destination   policy.Destination `json:"destination"`
@@ -78,7 +80,9 @@ type Engine struct {
 	vault                *store.Vault
 	lock                 *os.File
 	doc                  store.Document
+	localDNS             policy.LocalDNS
 	undo                 *store.Document
+	undoKind             string
 	vpn                  *vpn.Manager
 	router               *forward.Router
 	proxy                *forward.Server
@@ -106,22 +110,28 @@ type Engine struct {
 	network              catalog.Network
 	session              *capture.Session
 	tunChanging          bool
+	tunRefreshing        bool
 	tunFailure           string
+	sysProxy             capture.SystemProxyLease
+	sysProxyChanging     bool
+	sysProxyFailure      string
 	names                *capture.Names
 	requestDevice        func(string, []byte) (capture.Device, error)
+	requestSysProxy      func(string, uint16) (capture.SystemProxyLease, error)
 	lastSaved            uint64
 	historySize          int
 }
 
 func newEngine(root string, emit func(event)) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
+	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
 }
 func (e *Engine) compile(doc store.Document) (*forward.Plan, error) {
 	table, index, remote, err := doc.Compile(e.health)
 	if err != nil {
 		return nil, err
 	}
+	table = table.WithLocalDNS(e.localDNS)
 	n := e.network
 	var expand func(netip.Addr) string
 	if e.session != nil {
@@ -143,7 +153,7 @@ func (e *Engine) compile(doc store.Document) (*forward.Plan, error) {
 		d := table.MatchSession(policy.Destination{Host: host}, active != nil, state.Grants)
 		return d.Protected || d.Target == policy.Enterprise
 	}
-	return &forward.Plan{Table: table, Index: index, Remote: remote, Network: n, Expand: expand}, nil
+	return &forward.Plan{Table: table, Index: index, Remote: remote, Network: n, Expand: expand, BlockProxyIPv6: !doc.Preferences.ProxyIPv6}, nil
 }
 func (e *Engine) unlock(key string) error {
 	if e.vault != nil {
@@ -224,8 +234,13 @@ func (e *Engine) start(key string) error {
 	return nil
 }
 func (e *Engine) open(ctx context.Context, p vpn.Profile, c vpn.Credentials, ask vpn.Prompt) (vpn.Link, error) {
-	// Gateway transport is deliberately outside user and subscription routing.
-	l, err := vpn.Open(e.router.Plan().Network.Direct)(ctx, p, c, ask)
+	// 企业网关连接独立于订阅分流；未开启 TUN 时同样预绑定当前物理网卡，确保已连 VPN 后开启 TUN 不会发生回环。
+	plan := e.router.Plan()
+	dial := plan.Network.Direct
+	if plan.Network.Dial == nil {
+		dial = capture.PhysicalDial
+	}
+	l, err := vpn.Open(dial)(ctx, p, c, ask)
 	if err != nil {
 		return nil, err
 	}
@@ -328,11 +343,29 @@ func (e *Engine) apply(d store.Document, remember, reset bool) error {
 	}
 	return nil
 }
+func (e *Engine) undoStrictFeed() string {
+	if e.undoKind == "strictFeedTLS" && e.undo != nil {
+		for _, f := range e.doc.Feeds {
+			if i := e.undo.Feed(f.ID); i >= 0 && f.StrictTLS && !e.undo.Feeds[i].StrictTLS {
+				return f.ID
+			}
+		}
+	}
+	return ""
+}
 func (e *Engine) status() {
 	if e.first {
 		return
 	}
-	state, _ := e.vpn.Snapshot()
+	state, link := e.vpn.Snapshot()
+	grants := 0
+	if link != nil {
+		for _, active := range state.Grants {
+			if active {
+				grants++
+			}
+		}
+	}
 	p := e.router.Plan()
 	addr := ""
 	if e.proxy != nil {
@@ -344,15 +377,29 @@ func (e *Engine) status() {
 		if !f.Enabled {
 			continue
 		}
-		nodes = append(nodes, f.Parsed.Nodes...)
+		for _, n := range f.Parsed.Nodes {
+			nodes = append(nodes, p.Index.Nodes[n.ID])
+		}
 		groups = append(groups, f.Parsed.Groups...)
 	}
 	view := e.doc
+	if view.Policy.LAN == nil {
+		view.Policy.LAN = policy.DefaultLAN()
+	}
 	view.Policy.Local = nil
+	view.Policy.Exceptions = nil
 	view.Policy.Learned = nil
-	e.emit(event{"event": "state", "generation": e.generation, "localCount": len(e.doc.Policy.Local), "learnedCount": len(e.doc.Policy.Learned), "tun": e.tunName(), "tunChanging": e.tunChanging, "tunFailure": e.tunFailure, "vpn": state, "config": view, "proxy": addr, "nodes": nodes, "groups": groups,
-		"candidates": p.Index.Candidates(e.doc.Policy.Selected), "health": e.health, "running": e.running,
-		"projections": e.projections(), "warnings": p.Table.Warnings, "persistent": e.vault != nil, "recovered": e.recovered, "canUndo": e.undo != nil})
+	fallback := e.inspectDecision(p.Table.Fallback(link != nil), policy.Destination{Network: "tcp"})
+	e.emit(event{
+		"event": "state", "generation": e.generation, "vpn": state, "config": view, "proxy": addr,
+		"localCount": len(e.doc.Policy.Local), "exceptionCount": len(e.doc.Policy.Exceptions), "learnedCount": len(e.doc.Policy.Learned), "activeGrants": grants,
+		"tun": e.tunName(), "tunChanging": e.tunChanging, "tunRefreshing": e.tunRefreshing, "tunFailure": e.tunFailure,
+		"sysProxy": e.sysProxy != nil, "sysProxyChanging": e.sysProxyChanging, "sysProxyFailure": e.sysProxyFailure,
+		"nodes": nodes, "groups": groups, "groupPaths": p.Index.GroupPaths(), "health": e.health, "running": e.running,
+		"fallback": fallback, "candidates": fallback["candidates"], "usesSelection": p.Table.UsesSelection(),
+		"lanDefaults": policy.DefaultLAN(), "projections": e.projections(),
+		"persistent": e.vault != nil, "recovered": e.recovered, "canUndo": e.undo != nil, "undoStrict": e.undoStrictFeed(),
+	})
 }
 func (e *Engine) retention(p store.Preferences) {
 	e.book.Retention(p.Days, p.Logs, p.Space, p.Scope)
@@ -417,6 +464,9 @@ func (e *Engine) vpnEvent() {
 	if state.Phase != e.lastVPN.Phase || state.Failure != e.lastVPN.Failure {
 		level := "info"
 		code := state.Phase
+		if state.Phase == "otp" && state.CodeKind == vpn.DeliveredCode {
+			code = "await_message"
+		}
 		if state.Failure != "" {
 			level = "error"
 			code = string(state.Failure)
@@ -449,6 +499,10 @@ func (e *Engine) flush() {
 }
 func (e *Engine) close() {
 	e.cancel()
+	if e.sysProxy != nil {
+		e.sysProxy.Close()
+		e.sysProxy = nil
+	}
 	if e.proxy != nil {
 		e.proxy.Close()
 	}
@@ -464,14 +518,20 @@ func (e *Engine) close() {
 	}
 }
 func safeError(err error) string {
+	if code := capture.FailureCode(err); code != "" {
+		return code
+	}
 	var code vpn.Failure
 	if errors.As(err, &code) {
 		return string(code)
 	}
-	for _, known := range []error{catalog.Invalid, catalog.Unsafe, catalog.Empty, catalog.FeedFakeIP, catalog.FeedRedirect, catalog.FeedLimited, catalog.FeedDenied, catalog.FetchFailed, catalog.Expired, catalog.Removed, store.Invalid, store.BackupPassword, store.BackupInvalid, store.Missing, store.Locked, store.Review, forward.Blocked, forward.Loop, forward.Unavailable, capture.Conflict, capture.Lost, capture.Resolver, capture.Permission, capture.Unsupported, policy.BadRule} {
+	for _, known := range []error{catalog.Invalid, catalog.Unsafe, catalog.Empty, catalog.FeedFakeIP, catalog.FeedRedirect, catalog.FeedLimited, catalog.FeedDenied, catalog.FetchFailed, catalog.Expired, catalog.Removed, store.Invalid, store.BackupPassword, store.BackupInvalid, store.Missing, store.Locked, store.Review, forward.Blocked, forward.Loop, forward.Unavailable, capture.Conflict, capture.Lost, capture.Resolver, capture.Uplink, capture.Permission, capture.Unsupported, policy.BadRule} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}
+	}
+	if msg := err.Error(); strings.HasPrefix(msg, "proxy_") || strings.HasPrefix(msg, "tun_") {
+		return msg
 	}
 	return "failed"
 }
@@ -627,9 +687,14 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, root string) {
 		} else {
 			work.Stop()
 		}
-		var networkLost <-chan struct{}
+		var networkLost, uplinkLost, pathChanged, sysProxyLost <-chan struct{}
 		if e.session != nil && !e.tunChanging {
 			networkLost = e.session.Done()
+			uplinkLost = e.session.UplinkLost()
+			pathChanged = e.session.Changes()
+		}
+		if e.sysProxy != nil && !e.sysProxyChanging {
+			sysProxyLost = e.sysProxy.Done()
 		}
 		if e.vpn != nil {
 			notify = e.vpn.Changes()
@@ -654,11 +719,29 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, root string) {
 			if err != deferred {
 				e.reply(c, err, value)
 			}
-			if !slices.Contains([]string{"snapshot", "watch", "view", "rules", "rulePage", "export", "match", "close", "logs", "restorePreview", "diagnose", "previewRules", "previewFile", "invalid"}, c.Op) {
+			if !slices.Contains([]string{"snapshot", "watch", "view", "rules", "rulePage", "reviewTLS", "previewExceptions", "reviewExceptionChanges", "export", "match", "close", "logs", "restorePreview", "diagnose", "previewRules", "previewFile", "invalid"}, c.Op) {
 				e.status()
 			}
+		case <-pathChanged:
+			e.refreshTUN(networkChange)
+			e.status()
 		case <-networkLost:
 			e.stopTUN(capture.Lost)
+			e.status()
+		case <-uplinkLost:
+			e.uplinkLost()
+			e.status()
+		case <-sysProxyLost:
+			reason := "proxy_failed"
+			if e.sysProxy != nil && e.sysProxy.Changed() {
+				reason = "proxy_changed"
+			}
+			e.stopSysProxy(reason)
+			if e.proxy != nil {
+				e.proxy.Close()
+				e.proxy = nil
+				e.book.Log("core", "info", "stopped")
+			}
 			e.status()
 		case <-notify:
 			e.vpnEvent()

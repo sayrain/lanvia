@@ -9,16 +9,19 @@ struct NetworkSwitches:View {
             HStack(spacing:8) {
                 Text("系统代理")
                 if core.proxyChanging {ProgressView().controlSize(.small)}
-                Toggle("系统代理",isOn:Binding(get:{core.systemProxy},set:{core.setSystemProxy($0)}))
-                    .labelsHidden().selectStyle().disabled(!core.canToggleNetwork)
-                    .help("接管使用 macOS 系统代理的应用，关闭时恢复原设置")
+                Toggle("系统代理",isOn:Binding(get:{core.systemProxy},set:{ if !core.proxyChanging && !core.tunChanging {core.setSystemProxy($0)} }))
+                    .labelsHidden().selectStyle().disabled(!core.canToggleNetwork || core.proxyChanging || core.tunChanging)
+                    .help("接管遵循系统代理的 TCP/HTTP 应用，无需注册后台服务。如需连同浏览器 WebRTC/UDP 与终端一并防泄漏，请开启 TUN。")
             }
             HStack(spacing:8) {
                 Text("TUN")
-                if core.tunChanging {ProgressView().controlSize(.small)}
-                Toggle("TUN",isOn:Binding(get:{core.tun},set:{core.toggleTunnel($0,navigation:nav)}))
-                    .labelsHidden().selectStyle().disabled(!core.canToggleNetwork)
-                    .help("使用虚拟网卡接管 TCP 和 UDP，需先允许网络服务")
+                if core.tunChanging {
+                    ProgressView().controlSize(.small)
+                    Text(core.tunnelProgress).font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                }
+                Toggle("TUN",isOn:Binding(get:{core.tun},set:{ if !core.tunChanging {core.toggleTunnel($0,navigation:nav)} }))
+                    .labelsHidden().selectStyle().disabled(!core.canToggleNetwork || core.tunChanging)
+                    .help(core.tunnelHelp)
             }
         }.fixedSize()
     }
@@ -28,18 +31,19 @@ struct VPNAction:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
     var profile:Fields=[:]
+    var compact:Bool=false
     var body:some View {
         Group {
             switch core.phase {
             case .otp:
-                Button("输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(.borderedProminent)
+                Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(PrimaryButtonStyle(compact:compact))
             case .connecting:
                 Button("取消"){core.send("disconnect")}
             case .connected:
                 Button("断开"){core.send("disconnect")}
             default:
                 let p=profile.isEmpty ? core.current : profile
-                Button(p.isEmpty ? "添加配置" : core.phase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(.borderedProminent)
+                Button(p.isEmpty ? "添加配置" : core.phase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact))
             }
         }.disabled(!core.ready || core.tunChanging || core.recovery)
     }

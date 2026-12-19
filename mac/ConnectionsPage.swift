@@ -6,7 +6,7 @@ import SwiftUI
         return node.isEmpty ? Format.kind(row.string("exit")) : rowName(node)
     }
     func sourceName(_ id:String)->String {
-        ["local":"本地规则","system":"系统兜底","company":"公司范围","gateway":"网关授权"][id] ?? rowName(id)
+        ["local":"本地规则","system":"系统规则","company":"公司范围","gateway":"网关授权"][id] ?? rowName(id)
     }
     func groupName(_ key:String, _ dimension:String)->String {
         if key=="other" {return "其他"}
@@ -29,6 +29,7 @@ struct ConnectionsPage:View {
     @ViewState private var ascending=false
     @ViewState private var selected=0
     @ViewState private var closeID=0
+    @ViewState private var closeAllPrompt=false
     @ViewState private var offset=0
     @ViewState private var serial=0
     private let limit=100
@@ -41,12 +42,13 @@ struct ConnectionsPage:View {
         let rows=base.rows(aggregated ? "groups":"connections")
         VStack(alignment:.leading,spacing:13) {
             HStack(spacing:10) {
-                FinderField("搜索应用、域名、IP、规则或节点",$nav.connectionSearch)
+                FinderField("搜索应用、目标、#规则编号或节点",$nav.connectionSearch)
                 Options("出口",$route,[("","全部出口"),("DIRECT","直连"),("PROXY","代理"),("VPN","企业 VPN")],114)
                 Options("协议",$network,[("","协议"),("tcp","TCP"),("udp","UDP")],89)
                 Options("聚合方式",$dimension,[("","不聚合"),("app","按应用"),("target","按目标"),("node","按节点"),("feed","按订阅"),("group","按策略"),("rule","按规则"),("exit","按出口"),("network","按协议")],107)
                 Options("排序",$order,sorts,105)
                 IconButton(ascending ? "arrow.up":"arrow.down",ascending ? "升序":"降序"){ascending.toggle()}
+                Button("全部断开",role:.destructive){closeAllPrompt=true}.disabled(meter.snapshot.number("active")==0)
             }
             if aggregated {
                 HeaderLine {
@@ -68,7 +70,7 @@ struct ConnectionsPage:View {
             }
             if rows.isEmpty {
                 if meter.snapshot.number("active")==0 {
-                    EmptyState("arrow.left.arrow.right","暂无活跃连接",core.networkActive ? "接管的应用发起请求后，连接会显示在这里。":"在总览开启系统代理或 TUN 后查看应用连接。","查看总览"){nav.page = .overview}
+                    EmptyState("arrow.left.arrow.right","暂无活跃连接",core.networkActive ? "接管的应用发起请求后，连接会显示在这里。":(core.phase == .connected ? NetworkSetup.connectedHint:"在总览开启系统代理或 TUN 后查看应用连接。"),"查看总览"){nav.page = .overview}
                 } else {
                     EmptyState("magnifyingglass","没有匹配的连接","可调整目标、协议或出口。","清除筛选"){route="";network="";nav.connectionSearch=""}
                 }
@@ -83,13 +85,12 @@ struct ConnectionsPage:View {
                 }.id(offset).frame(minHeight:112)
             }
             HStack {
-                Text(aggregated ? "共 \(base.number("matches")) 个匹配连接" : "选择一条连接查看命中规则与实际出口。").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                Text(aggregated ? "共 \(base.number("matches")) 个匹配连接" : "选择连接查看实际出口。规则编号以建立连接时为准。").font(TypeScale.note.font).foregroundStyle(Ink.soft)
                 Spacer()
                 PageBar(start:offset,count:limit,total:count){offset=$0;query()}
             }
             if !aggregated,let r=rows.first(where:{$0.number("id")==selected}) {
-                Hairline()
-                detail(r)
+                detail(r).cardSurface(fill:Ink.subtle,cornerRadius:11,padding:14)
             }
         }
         .onAppear{query()}
@@ -101,6 +102,10 @@ struct ConnectionsPage:View {
             Button("取消",role:.cancel){}
             Button("关闭连接",role:.destructive){core.send("close",["connection":closeID])}
         } message:{Text("连接会立即中断，应用可能自行重新连接。")}
+        .confirmationDialog("断开全部 \(meter.snapshot.number("active")) 个活跃连接？",isPresented:$closeAllPrompt,titleVisibility:.visible) {
+            Button("断开全部连接",role:.destructive){core.closeAllConnections()}
+            Button("取消",role:.cancel){}
+        } message:{Text("切换节点或修改分流规则后，断开旧连接可让应用立即按新路径重连。")}
     }
     var sorts:[(String,String)] {
         let both=[("bytes","总流量"),("up","上传"),("down","下载")]
@@ -133,7 +138,7 @@ struct ConnectionsPage:View {
         return HStack(spacing:12) {
             Text(app).cell(108).help(app)
             NameDetail(host,subtitle).cell()
-            NameDetail(core.exitName(r),core.sourceName(r.string("source")),r.string("exit")=="VPN" ? Ink.teal:Ink.primary).cell(132)
+            NameDetail(core.exitName(r),r.ruleNumber+core.sourceName(r.string("source")),r.string("exit")=="VPN" ? Ink.teal:Ink.primary).cell(132)
             Text(Format.elapsed(r.number("started"))).font(TypeScale.note.font).cell(76,.trailing)
             VStack(alignment:.trailing,spacing:3) {
                 Text("↓ "+Format.size(r.number("down"))).foregroundStyle(Ink.blue)
@@ -144,6 +149,17 @@ struct ConnectionsPage:View {
         .contextMenu {
             Button("查看详情"){selected=id}
             Button("按当前规则重新预判…"){nav.test(example(r))}
+            let ruleKind = r.string("host").isEmpty ? "IP-CIDR" : "DOMAIN-SUFFIX"
+            let ruleVal = r.string("host").isEmpty ? r.string("ip") : r.string("host")
+            if !ruleVal.isEmpty {
+                Menu("快捷创建分流规则") {
+                    Button("直连（DIRECT）"){nav.quickRule(kind:ruleKind,value:ruleVal,target:"DIRECT")}
+                    Button("走默认代理（SELECTED）"){nav.quickRule(kind:ruleKind,value:ruleVal,target:"SELECTED")}
+                    Button("走企业 VPN"){nav.quickRule(kind:ruleKind,value:ruleVal,target:"VPN")}
+                    Button("阻断（REJECT）"){nav.quickRule(kind:ruleKind,value:ruleVal,target:"REJECT")}
+                }
+            }
+            Divider()
             Button("关闭这条连接…",role:.destructive){closeID=id}
         }
     }
@@ -164,7 +180,7 @@ struct ConnectionsPage:View {
                 Pair("IP",r.string("ip").isEmpty ? "远端解析或未知":r.string("ip"))
             }
             HStack {
-                Pair("命中规则",r.string("rule"))
+                Pair("命中规则",r.ruleNumber+r.string("rule"))
                 Pair("策略目标",core.rowName(r.string("group")))
                 Pair("实际出口",core.exitName(r))
                 Pair("所属订阅",core.rowName(r.string("feed")))
@@ -173,5 +189,6 @@ struct ConnectionsPage:View {
     }
 }
 private extension Dictionary where Key==String,Value==Any {
+    var ruleNumber:String {number("order")>0 ? "#\(number("order"))  ":""}
     var connectionKey:String {self["id"]==nil ? "g:"+string("key"):"c:"+String(number("id"))}
 }

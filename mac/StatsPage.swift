@@ -42,18 +42,19 @@ struct StatsPage:View {
                             VStack(alignment:.leading,spacing:6) {
                                 Text(Format.kind(p)).font(TypeScale.note.font).foregroundStyle(p==period ? Ink.blue:Ink.soft)
                                 Text(Format.size(meter.snapshot.object(p).bytes)).font(TypeScale.metric.font).lineLimit(1)
-                            }.frame(maxWidth:.infinity,alignment:.leading).padding(.horizontal,12).padding(.vertical,10)
-                                .background(p==period ? Ink.active:Ink.subtle,in:RoundedRectangle(cornerRadius:9))
+                            }.frame(maxWidth:.infinity,alignment:.leading)
+                                .interactiveCard(selected:p==period,accent:Ink.blue,cornerRadius:10,paddingH:12,paddingV:10)
                         }.buttonStyle(.plain).accessibilityAddTraits(period==p ? .isSelected:[])
                     }
                 }
-                HStack {
-                    GroupTitle("实时速率")
-                    Spacer()
-                    RateReadout(data:meter.snapshot,compact:true).frame(width:249)
-                }
-                RateGraph(samples:core.samples,height:117)
-                Hairline()
+                VStack(alignment:.leading,spacing:10) {
+                    HStack {
+                        GroupTitle("实时速率")
+                        Spacer()
+                        RateReadout(data:meter.snapshot,compact:true).frame(width:249)
+                    }
+                    RateGraph(samples:core.samples,height:117)
+                }.cardSurface(fill:Ink.subtle,cornerRadius:11,padding:14)
                 HStack(spacing:14) {
                     GroupTitle(Format.kind(period)+"流量")
                     Text("↓ "+Format.size(selection.number("down"))).foregroundStyle(Ink.blue)

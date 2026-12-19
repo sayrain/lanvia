@@ -47,8 +47,8 @@ func TestRuleOrder(t *testing.T) {
 		{ID: "c", Kind: "DOMAIN-KEYWORD", Value: "books", Target: Direct},
 		{ID: "d", Kind: "DOMAIN", Value: "example.test", Target: Block, Disabled: true},
 	}}, []Rule{{Kind: "MATCH", Target: "group", Source: "sub"}})
-	if e != nil || len(table.Warnings) != 1 || table.Warnings[0] != "c" {
-		t.Fatal("conflicts", e)
+	if e != nil || len(table.shadow) != 1 || table.CoveredBy(4) != 3 {
+		t.Fatal("coverage", e)
 	}
 	for _, x := range []struct{ host, process, want string }{
 		{"books.test", "git", Block}, {"books.test", "curl", "node"}, {"example.test", "curl", "group"}, {"printer.local", "", Direct}, {"::1", "", Direct},
@@ -82,6 +82,31 @@ func TestDomesticPrecedence(t *testing.T) {
 		}
 	}
 }
+func TestImportedCatchAllKeepsItsOwnTarget(t *testing.T) {
+	sub := []Rule{
+		{ID: "cn", Kind: "DOMAIN-SUFFIX", Value: "example.cn", Target: "direct-group", Source: "feed"},
+		{ID: "catch", Kind: "MATCH", Target: "subgroup", Source: "feed"},
+	}
+	table, err := Compile(Config{Scene: Follow, Mode: "rule", Selected: "chosen"}, sub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := table.Match(Destination{Host: "foreign.test", Port: 443}, false); d.Target != "subgroup" {
+		t.Fatalf("overrode subscription MATCH: %s", d.Target)
+	}
+	if d := table.Match(Destination{Host: "www.example.cn", Port: 443}, false); d.Target != "direct-group" {
+		t.Fatalf("specific imported rule overridden: %s", d.Target)
+	}
+	table2, _ := Compile(Config{Scene: Follow, Mode: "rule"}, sub)
+	if d := table2.Match(Destination{Host: "foreign.test", Port: 443}, false); d.Target != "subgroup" {
+		t.Fatalf("subscription MATCH changed without a default: %s", d.Target)
+	}
+	table3, _ := Compile(Config{Scene: Personal, Mode: "rule", Selected: "chosen", Local: []Rule{{ID: "l", Kind: "MATCH", Target: "localtarget"}}}, nil)
+	if d := table3.Match(Destination{Host: "foreign.test", Port: 443}, false); d.Target != "localtarget" {
+		t.Fatalf("local MATCH overridden: %s", d.Target)
+	}
+}
+
 func TestIndexPreservesFirstHit(t *testing.T) {
 	rules := []Rule{
 		{Kind: "DOMAIN-KEYWORD", Value: "cache", Target: "keyword"},
@@ -202,11 +227,12 @@ func TestSessionOverlayDoesNotReplaceOrdinaryPolicy(t *testing.T) {
 }
 
 func TestProviderOrderAndNoResolve(t *testing.T) {
+	// Use a non-LAN address so this exercises provider rules, not local policy.
 	rules := []Rule{
-		{Kind: "IP-CIDR", Value: "10.0.0.0/8", Target: "first", NoResolve: true},
+		{Kind: "IP-CIDR", Value: "198.51.100.0/24", Target: "first", NoResolve: true},
 		{Kind: "DOMAIN", Value: "news.example.cn", Target: "node"},
 		{Kind: "GEOIP", Value: "CN", Target: "china"},
-		{Kind: "IP-CIDR", Value: "10.0.0.0/8", Target: "last", NoResolve: true},
+		{Kind: "IP-CIDR", Value: "198.51.100.0/24", Target: "last", NoResolve: true},
 		{Kind: "MATCH", Target: "rest"},
 	}
 	p, err := Compile(Config{Mode: "rule", Scene: Follow}, rules)
@@ -219,12 +245,109 @@ func TestProviderOrderAndNoResolve(t *testing.T) {
 	if d := p.Match(Destination{Host: "plain.example.org"}, false); !d.NeedsIP {
 		t.Fatal("GEOIP ignored", d)
 	}
-	if d := p.Match(Destination{Host: "10.0.0.2"}, false); d.Target != "first" {
+	if d := p.Match(Destination{Host: "198.51.100.2"}, false); d.Target != "first" {
 		t.Fatal("numeric prescan", d)
 	}
-	for host, want := range map[string]string{"10.0.0.2": "last", "1.1.8.9": "china", "203.0.113.44": "rest"} {
+	for host, want := range map[string]string{"10.0.0.2": Direct, "198.51.100.2": "last", "1.1.8.9": "china", "203.0.113.44": "rest"} {
 		if d := p.Match(Destination{Host: "plain.example.org", IP: netip.MustParseAddr(host), Resolved: true}, false); d.NeedsIP || d.Target != want {
 			t.Error(host, want, d)
 		}
+	}
+}
+
+// Fallback must follow the exact order used by the installed matcher, including
+// the synthetic LAN slot and disabled or shadowed rules.
+func TestFallbackMatchesInstalledRules(t *testing.T) {
+	for _, scene := range []string{Follow, Personal} {
+		for _, mode := range []string{"rule", "global", "direct"} {
+			for _, target := range []string{"", Direct, Block, "final", Selected, Enterprise} {
+				for _, local := range []bool{false, true} {
+					c := Config{Scene: scene, Mode: mode, Selected: "saved", Domains: []string{"office.test"}, Local: []Rule{{Kind: "DOMAIN", Value: "first.test", Target: Direct}, {Kind: "MATCH", Target: Block, Disabled: true}}}
+					sub := []Rule{{Kind: "DOMAIN", Value: "second.test", Target: "named"}}
+					if target != "" {
+						rule := Rule{Kind: "MATCH", Source: "feed", Target: target}
+						if local {
+							c.Local = append(c.Local, rule)
+						} else {
+							sub = append(sub, rule)
+						}
+						sub = append(sub, Rule{Kind: "MATCH", Source: "feed", Target: "shadowed"})
+					}
+					table, err := Compile(c, sub)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, online := range []bool{false, true} {
+						want := table.Match(Destination{Host: "other.test", Port: 443}, online)
+						if got := table.Fallback(online); got != want {
+							t.Fatal(scene, mode, local, target, online, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+func TestSelectionIsOfferedOnlyWhenReferenced(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		rules []Rule
+		sub   bool
+		show  bool
+	}{
+		{"rule", nil, true, false},
+		{"rule", nil, false, true},
+		{"rule", []Rule{{Kind: "MATCH", Target: Direct}, {Kind: "DOMAIN", Value: "late.test", Target: Selected}}, true, false},
+		{"rule", []Rule{{Kind: "DOMAIN", Value: "first.test", Target: Selected}}, true, true},
+		{"rule", []Rule{{Kind: "DOMAIN", Value: "first.test", Target: Selected, Disabled: true}}, true, false},
+		{"rule", []Rule{{Kind: "MATCH", Target: Selected}}, true, true},
+		{"global", nil, true, true},
+		{"direct", nil, false, false},
+	} {
+		var sub []Rule
+		if tc.sub {
+			sub = []Rule{{Kind: "MATCH", Target: "final", Source: "feed"}}
+		}
+		table, err := Compile(Config{Scene: Follow, Mode: tc.mode, Local: tc.rules}, sub)
+		if err != nil || table.UsesSelection() != tc.show {
+			t.Fatal(tc, err)
+		}
+	}
+}
+
+func TestExtendedRuleKindsAndFakeIPBypass(t *testing.T) {
+	cfg := Config{
+		Scene: Follow,
+		Mode:  "rule",
+		LAN: &LANConfig{
+			Enabled: true,
+			Target:  Direct,
+			Bypass:  []string{"*.lan", "ntp.corp.test"},
+		},
+		Local: []Rule{
+			{ID: "p1", Kind: "DST-PORT", Value: "22", Target: Direct},
+			{ID: "p2", Kind: "DST-PORT", Value: "8000-8080", Target: "proxy"},
+			{ID: "n1", Kind: "NETWORK", Value: "udp", Target: Block},
+			{ID: "pp", Kind: "PROCESS-PATH", Value: "/Applications/Xcode.app/Contents/MacOS/xcodebuild", Target: Direct},
+		},
+	}
+	table, err := Compile(cfg, []Rule{{ID: "m", Kind: "MATCH", Target: "fallback"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := table.Match(Destination{Host: "git.example.org", Port: 22}, false); got.Target != Direct {
+		t.Fatalf("DST-PORT single failed: %+v", got)
+	}
+	if got := table.Match(Destination{Host: "api.example.org", Port: 8042}, false); got.Target != "proxy" {
+		t.Fatalf("DST-PORT range failed: %+v", got)
+	}
+	if got := table.Match(Destination{Host: "dns.example.org", Port: 443, Network: "udp"}, false); got.Target != Block {
+		t.Fatalf("NETWORK udp failed: %+v", got)
+	}
+	if got := table.Match(Destination{Host: "dl.example.org", Port: 443, Process: "xcodebuild"}, false); got.Target != Direct {
+		t.Fatalf("PROCESS-PATH failed: %+v", got)
+	}
+	if !table.BypassFakeIP("printer.lan") || !table.BypassFakeIP("ntp.corp.test") || !table.BypassFakeIP("captive.apple.com") || table.BypassFakeIP("github.com") {
+		t.Fatal("Fake-IP bypass check failed")
 	}
 }

@@ -2,10 +2,38 @@ package catalog
 
 import (
 	"encoding/json"
+	"fmt"
+	"regexp"
 	"strings"
 
 	"lanvia/internal/policy"
 )
+
+// Restored metadata may come from an untrusted backup. Only display fixed
+// messages produced by the importer, including the 0.9.3 wording.
+var savedIssue = regexp.MustCompile(`^(` +
+	`已忽略 (script|proxy-providers|rule-providers|listeners|external-controller|external-controller-unix|external-ui|tun|dns|hosts|allow-lan|secret|authentication|sniffer|tunnels|mixed-port|port|socks-port|ruleset|profile|mode|log-level|ipv6|unified-delay|tcp-concurrent)|` +
+	`已忽略未支持的顶层配置|已应用订阅 mode|已应用订阅端口|` +
+	`已保留证书验证，忽略了 [0-9]+ 个 Trojan 节点的跳过验证设置。证书无效时将拒绝连接。|` +
+	`已按订阅设置跳过 [0-9]+ 个节点的证书验证，无法防止中间人攻击。|` +
+	`节点 [0-9]+ (不支持、名称重复或不安全|的传输仅支持 TCP，已关闭 UDP)|` +
+	`策略组 [0-9]+ (无法使用|存在循环或无可用出口，已阻止使用)|策略组有重复或无效成员|策略组含不支持的设置，仅保留成员与类型|` +
+	`策略组测试地址和自动探测参数不导入，测速需手动触发|已忽略策略组设置 (url|interval|lazy|tolerance|timeout|expected-status)，测速需手动触发|` +
+	`规则 [0-9]+ 无法使用|已跳过第 [0-9]+ 条规则，(格式或类型不支持|目标不可用)|另有 [0-9]+ 项未逐一列出` +
+	`)(（[0-9]+ 项）)?$`)
+
+func (f Feed) savedIssues() []string {
+	details := make([]string, 0, len(f.Issues))
+	for _, line := range f.Issues {
+		if savedIssue.MatchString(line) {
+			details = append(details, line)
+		}
+	}
+	if len(details) == 0 {
+		return []string{fmt.Sprintf("历史记录仅保留了 %d 项的总数。请重新预览订阅以查看明细。", f.Skipped)}
+	}
+	return details
+}
 
 // SealedSource is used only for encrypted at-rest configuration or a
 // user-requested encrypted backup. Rebuild a strict data-only subset instead of
@@ -32,8 +60,14 @@ func (p Parsed) SealedSource() (string, error) {
 		if n.TLS {
 			row["tls"] = true
 		}
+		if n.Insecure {
+			row["skip-cert-verify"] = true
+		}
 		if n.SNI != "" {
 			row["sni"] = n.SNI
+		}
+		if list := n.alpnList(); len(list) > 0 {
+			row["alpn"] = list
 		}
 		if n.UDP {
 			row["udp"] = true
@@ -85,7 +119,14 @@ func (p Parsed) SealedSource() (string, error) {
 		}
 		rules = append(rules, line)
 	}
-	blob, err := json.Marshal(map[string]any{"proxies": nodes, "proxy-groups": groups, "rules": rules})
+	sealed := map[string]any{"proxies": nodes, "proxy-groups": groups, "rules": rules}
+	if p.Mode != "" {
+		sealed["mode"] = p.Mode
+	}
+	if p.Port > 0 {
+		sealed["mixed-port"] = p.Port
+	}
+	blob, err := json.Marshal(sealed)
 	if err != nil || len(blob) > MaxBytes {
 		return "", Invalid
 	}

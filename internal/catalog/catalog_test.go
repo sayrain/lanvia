@@ -38,7 +38,7 @@ rules:
 
 func TestSanitizedImport(t *testing.T) {
 	v, err := Parse("a", valid, true)
-	if err != nil || len(v.Nodes) != 2 || len(v.Groups) != 4 || len(v.Rules) != 3 || v.Skipped < 7 {
+	if err != nil || len(v.Nodes) != 3 || len(v.Groups) != 4 || len(v.Rules) != 3 || v.Skipped < 7 {
 		t.Fatalf("bad preview: %+v, %v", v, err)
 	}
 	raw, _ := json.Marshal(v)
@@ -149,5 +149,54 @@ func TestStrictCredentialAndGroupOptions(t *testing.T) {
 	v, err := Parse("id", sample, true)
 	if err != nil || len(v.Groups) != 1 || len(v.Groups[0].Members) != 1 || v.Groups[0].Members[0] != v.Nodes[0].ID {
 		t.Fatal("invalid earlier group supplied members for later group")
+	}
+}
+
+func TestTolerantClashNodeMetadataAndALPN(t *testing.T) {
+	sample := `
+proxies:
+  - name: Edge-Trojan
+    type: trojan
+    server: edge.example
+    port: 443
+    password: secret
+    sni: cdn.example
+    tfo: true
+    mptcp: false
+    client-fingerprint: chrome
+    udp: true
+    udp-over-tcp: false
+    ip-version: dual
+    alpn: [h2, http/1.1]
+    smux: {enabled: false}
+  - name: Smux-Enabled
+    type: trojan
+    server: edge.example
+    port: 443
+    password: secret
+    smux: {enabled: true}
+rules:
+  - DST-PORT,22,DIRECT
+  - NETWORK,udp,REJECT
+  - PROCESS-PATH,/usr/bin/ssh,DIRECT
+  - MATCH,Edge-Trojan
+`
+	f := Feed{ID: "meta", Name: "Meta", Enabled: true, Text: sample}
+	if err := f.Validate(); err != nil {
+		t.Fatalf("validate failed: %v", err)
+	}
+	if len(f.Parsed.Nodes) != 1 || f.Parsed.Nodes[0].ALPN != "h2,http/1.1" {
+		t.Fatalf("unexpected parsed nodes: %+v", f.Parsed.Nodes)
+	}
+	if len(f.Parsed.Rules) != 4 {
+		t.Fatalf("expected 4 parsed rules, got %d", len(f.Parsed.Rules))
+	}
+	sealed, err := f.SealedSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Parse("meta", sealed, false)
+	if err != nil || len(reopened.Nodes) != 1 || reopened.Nodes[0].ALPN != "h2,http/1.1" {
+		t.Fatalf("ALPN lost across SealedSource roundtrip: %+v %v", reopened.Nodes, err)
 	}
 }

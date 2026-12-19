@@ -14,6 +14,7 @@ struct MatchEditor:View {
     @ViewState private var busy=false
     @ViewState private var confirm=false
     @ViewState private var sequence=0
+    @ViewState private var checkup:[RoutePreview]=[]
     init(original:Fields,diagnostics:Bool){
         self.original=original
         self.diagnostics=diagnostics
@@ -38,7 +39,7 @@ struct MatchEditor:View {
             }.disabled(busy)
             HStack {
                 TextField("应用进程名（可选）",text:$process).disabled(busy)
-                Button("离线预判"){evaluate(false)}.buttonStyle(.borderedProminent).disabled(!valid || busy).keyboardShortcut(.defaultAction)
+                Button("离线预判"){evaluate(false)}.buttonStyle(PrimaryButtonStyle()).disabled(!valid || busy).keyboardShortcut(.defaultAction)
             }
             if !answer.isEmpty {
                 Hairline()
@@ -67,10 +68,29 @@ struct MatchEditor:View {
     }
     var system:some View {
         VStack(alignment:.leading,spacing:8) {
+            HStack {
+                GroupTitle("本机状态")
+                Spacer()
+                LinkButton("一键四路体检"){
+                    checkup = core.state.rows("projections").map { RoutePreview($0, core: core) }
+                }
+            }
             KeyValue("系统代理",core.systemProxy ? "已接管 · "+core.proxy:core.hasRecovery ? "上次接管待恢复":"Lanvia 未接管")
-            KeyValue("TUN",core.tun ? core.state.string("tun")+" · IPv4 / IPv6 · Fake-IP":core.serviceState=="enabled" ? "服务已授权，未开启":"未开启 · "+Format.service(core.serviceState))
-            KeyValue("企业 VPN",core.phase.label+(core.phase == .connected ? " · DNS "+core.vpn.strings("dns").joined(separator:"、"):""))
-            if !core.tunnelIssue.isEmpty { Hint(core.tunnelIssue,true) }
+            KeyValue("TUN",core.tun ? core.state.string("tun")+(core.preferences.bool("proxyIPv6") ? " · IPv4 / IPv6 · Fake-IP":" · 代理固定 IPv4 · Fake-IP"):"未开启 · "+core.serviceSummary)
+            KeyValue("企业 VPN",core.phaseLabel+(core.phase == .connected ? " · DNS "+core.vpn.strings("dns").joined(separator:"、"):""))
+            if !checkup.isEmpty {
+                Hairline().padding(.vertical,2)
+                ForEach(checkup.indices,id:\.self) { i in
+                    let item = checkup[i]
+                    HStack(spacing:8) {
+                        Text(item.title).font(TypeScale.note.font).foregroundStyle(Ink.soft).frame(width:92,alignment:.leading)
+                        Text(item.host).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text(item.output + " · " + item.detail).font(TypeScale.note.font).foregroundStyle(item.color).lineLimit(1)
+                    }
+                }
+            }
+            if !core.tunnelIssue.isEmpty { Hint(core.tunnelIssue+"（"+core.tunnelFailure+"）",true) }
         }.padding(12).background(Ink.subtle,in:RoundedRectangle(cornerRadius:9))
     }
     @ViewBuilder var result:some View {
@@ -83,10 +103,20 @@ struct MatchEditor:View {
         let exit=trace.string("exit")
         VStack(alignment:.leading,spacing:9) {
             KeyValue("命中规则",(index>0 ? "#\(index)  ":"")+d.string("rule")+" · "+core.sourceName(d.string("source")))
-            KeyValue("策略目标",core.name(d.string("target")))
-            if exit.isEmpty {KeyValue("预计出口",selected.isEmpty ? "无可用出口":core.name(selected))}
-            else {KeyValue("实际出口",core.exitName(trace)+" · "+Format.kind(exit))}
-            KeyValue("解析方式",["node":"交给节点","system":core.tun ? "原网络的 DNS":"系统 DNS","blocked":"已阻断","enterprise":"企业 DNS"][dns] ?? "未知")
+            let path=answer.strings("path")
+            if trace.isEmpty && path.count>1 {
+                KeyValue("策略路径",core.pathLabel(path))
+            } else {
+                KeyValue("策略目标",core.name(d.string("target")))
+            }
+            if !exit.isEmpty {
+                KeyValue("实际出口",trace.string("node").isEmpty ? core.exitName(trace):core.exitName(trace)+" · "+Format.kind(exit))
+            } else if !trace.isEmpty {
+                KeyValue("连接结果",d.string("target")=="REJECT" ? "已阻断":"连接未建立")
+            } else {
+                KeyValue(answer.strings("candidates").count>1 ? "首选出口":"预判出口",selected.isEmpty ? "无可用出口":core.name(selected))
+            }
+            KeyValue("解析方式",["node":"交给节点","system":core.tun ? "原网络的 DNS":"系统 DNS","lan":"为此域名指定的内网 DNS","blocked":"已阻断","enterprise":"企业 DNS"][dns] ?? "未知")
             if !ids.isEmpty {KeyValue("本机得到的 IP",ids.prefix(5).joined(separator:"、"))}
             if trace.bool("lookupFailed") {Hint("解析未成功，请检查解析器和网络。",true)}
             if d.bool("needsIP") {Hint("还有依赖 IP 的规则。实际连接时将先解析地址，再决定最终去向。")}
@@ -112,6 +142,6 @@ struct MatchEditor:View {
 }
 extension Format {
     static func service(_ code:String)->String {
-        ["enabled":"已授权","absent":"未注册","approval":"待系统批准","missing":"未找到服务","denied":"系统未允许"][code] ?? "尚未检查"
+        ["enabled":"已授权","absent":"未开启","approval":"待系统批准","missing":"未找到服务","denied":"系统未允许"][code] ?? "尚未检查"
     }
 }

@@ -8,11 +8,13 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/metacubex/mipstack"
 	"golang.org/x/net/dns/dnsmessage"
+	"lanvia/internal/catalog"
 	"lanvia/internal/forward"
 	"lanvia/internal/observe"
 	"lanvia/internal/policy"
@@ -98,14 +100,19 @@ func fakeDevice(t *testing.T) *memoryDevice {
 				return
 			}
 			question := q.Questions[0]
-			if question.Name.String() != "host.example.test." {
+			synthetic := question.Name.String() == "virtual.example.test."
+			if !synthetic && question.Name.String() != "host.example.test." {
 				return
 			}
 			q.Response = true
 			q.RecursionAvailable = true
 			q.Additionals = nil
 			if question.Type == dnsmessage.TypeA {
-				q.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: question.Name, Class: question.Class, Type: question.Type, TTL: 60}, Body: &dnsmessage.AResource{A: [4]byte{203, 0, 113, 23}}}}
+				answer := [4]byte{203, 0, 113, 23}
+				if synthetic {
+					answer = [4]byte{198, 19, 23, 1}
+				}
+				q.Answers = []dnsmessage.Resource{{Header: dnsmessage.ResourceHeader{Name: question.Name, Class: question.Class, Type: question.Type, TTL: 60}, Body: &dnsmessage.AResource{A: answer}}}
 			}
 			out, err := q.Pack()
 			if err != nil {
@@ -123,6 +130,16 @@ func newRouter(t *testing.T) *forward.Router {
 	}
 	return forward.New(&forward.Plan{Table: table}, vpn.New(nil), observe.New(observe.Archive{}))
 }
+func TestNodeProbeReportsFilteredSyntheticAnswer(t *testing.T) {
+	d := fakeDevice(t)
+	defer d.Close()
+	n := catalog.Node{Server: "virtual.example.test", Port: 443}
+	h := n.Probe(t.Context(), d.physical.network(), true)
+	if h.Error != "probe_fake_ip" || h.Latency != 0 {
+		t.Fatalf("filtered virtual address diagnosed as %+v", h)
+	}
+}
+
 func TestDeviceSession(t *testing.T) {
 	router := newRouter(t)
 	d := fakeDevice(t)
@@ -206,5 +223,134 @@ func TestDeviceRefusal(t *testing.T) {
 	}
 	if e = session.Commit(); e != Resolver || d.closed.Load() != 1 {
 		t.Fatal("failure rollback", e)
+	}
+}
+
+func TestOriginalDNSRouteFailure(t *testing.T) {
+	for _, scenario := range []string{"unreachable", "one-bad-dns", "refused", "timeout", "normal"} {
+		t.Run(scenario, func(t *testing.T) {
+			r := newRouter(t)
+			d := fakeDevice(t)
+			d.physical.V6 = 0
+			d.physical.DNS = append(d.physical.DNS, netip.MustParseAddr("192.0.2.54"))
+			pipe := d.physical.Bind
+			var dns, other atomic.Int32
+			d.physical.Bind = func(ctx context.Context, i int, n string, ap netip.AddrPort) (net.Conn, error) {
+				if ap.Port() != 53 {
+					other.Add(1)
+					return pipe(ctx, i, n, ap)
+				}
+				dns.Add(1)
+				switch scenario {
+				case "unreachable":
+					return nil, &net.OpError{Op: "dial", Net: n, Err: syscall.ENETUNREACH}
+				case "one-bad-dns":
+					if ap.Addr() == d.physical.DNS[0] {
+						return nil, syscall.ENETUNREACH
+					}
+				case "refused":
+					return nil, syscall.ECONNREFUSED
+				case "timeout":
+					return nil, context.DeadlineExceeded
+				}
+				return pipe(ctx, i, n, ap)
+			}
+			s, err := Prepare(d, r, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			p := *r.Plan()
+			p.Network = s.Network()
+			p.Expand = s.Lookup
+			r.ReplaceNetwork(&p)
+			if err = s.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			addr := question(t, d.peer, "udp", "host.example.test", false, false)
+			if !Synthetic(addr) || dns.Load() != 0 || other.Load() != 0 {
+				t.Fatal("DNS preview reached physical path")
+			}
+			fail := scenario != "normal" && scenario != "one-bad-dns"
+			exercise(t, d.peer, "tcp", addr, 443, fail)
+			if dns.Load() == 0 || (other.Load() == 0) != fail {
+				t.Fatal("unexpected upstream count")
+			}
+			select {
+			case <-s.UplinkLost():
+				if scenario != "unreachable" {
+					t.Fatal("false uplink alarm")
+				}
+			default:
+				if scenario == "unreachable" {
+					t.Fatal("route refusal left a dead tunnel")
+				}
+			}
+		})
+	}
+}
+
+func TestDedicatedLANResolverStaysOnConfiguredServer(t *testing.T) {
+	for _, tc := range []struct {
+		name, host       string
+		refused, success bool
+	}{
+		{"specific zone", "host.example.test", false, true},
+		{"synthetic answer", "virtual.example.test", false, false},
+		{"DNS refusal", "host.example.test", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := fakeDevice(t)
+			defer d.Close()
+			r := newRouter(t)
+			p := *r.Plan()
+			table, err := policy.Compile(policy.Config{Mode: "rule", Scene: policy.Follow, LAN: &policy.LANConfig{
+				Enabled: true, Target: policy.Direct,
+				Resolvers: []policy.DomainResolver{
+					{Domain: "test", Servers: []string{"10.0.0.52"}},
+					{Domain: "example.test", Servers: []string{"10.0.0.53"}},
+				},
+			}}, []policy.Rule{{Kind: "MATCH", Target: policy.Block}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Table = table
+			var queries, connects, unexpected atomic.Int32
+			bind := d.physical.Bind
+			d.physical.Bind = func(ctx context.Context, index int, network string, addr netip.AddrPort) (net.Conn, error) {
+				switch addr.String() {
+				case "10.0.0.53:53":
+					queries.Add(1)
+					if tc.refused {
+						return nil, syscall.ECONNREFUSED
+					}
+				case "203.0.113.23:443":
+					connects.Add(1)
+				default:
+					unexpected.Add(1)
+					return nil, Conflict
+				}
+				return bind(ctx, index, network, addr)
+			}
+			p.Network = d.physical.network()
+			p.Network.Lookup = func(context.Context, string) ([]netip.Addr, error) {
+				unexpected.Add(1)
+				return nil, Conflict
+			}
+			r.ReplaceNetwork(&p)
+			dest := policy.Destination{Host: tc.host, Port: 443}
+			if decision := r.Decide(dest); decision.Target != policy.Direct || queries.Load() != 0 {
+				t.Fatal(decision)
+			}
+			trace, err := r.Probe(t.Context(), dest)
+			var wantConnects int32
+			if tc.success {
+				wantConnects = 1
+			}
+			if (err == nil) != tc.success || trace.Method != "lan" || trace.LookupFailed == tc.success ||
+				queries.Load() == 0 || unexpected.Load() != 0 || connects.Load() != wantConnects {
+				t.Fatalf("trace=%+v err=%v DNS=%d target=%d unexpected=%d", trace, err, queries.Load(), connects.Load(), unexpected.Load())
+			}
+		})
 	}
 }

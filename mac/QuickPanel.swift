@@ -1,9 +1,7 @@
 import AppKit
+import SwiftUI
 
 @MainActor extension Core {
-    func groupValue(_ group:Fields)->String {
-        config.object("choices")[group.id] as? String ?? group.strings("members").first ?? ""
-    }
     func refreshFeeds() {
         send("refreshAll") { [weak self] result in
             guard result["error"]==nil else {return}
@@ -13,18 +11,297 @@ import AppKit
     }
     var canRefresh:Bool { feeds.contains{$0.bool("remote") && $0.bool("enabled") && !busyJobs.bool($0.id)} }
     func setMode(_ value:String){ persist { [weak self] in self?.send("mode",["mode":value]) } }
-    var canToggleNetwork:Bool {ready && !proxyChanging && !tunChanging && !recovery}
-    func toggleTunnel(_ enabled:Bool,navigation:Navigation) {
-        if enabled {
-            inspectService()
-            guard serviceState=="enabled" else {
-                navigation.settingsSearch="网络服务"
-                navigation.show(.settings)
-                notice="先在设置中注册并允许网络服务，再手动开启 TUN。"
-                return
+    var canToggleNetwork:Bool {ready && !proxyChanging && !tunChanging && !recovery && !networkServiceChanging}
+}
+
+/// 菜单栏控制中心风格（macOS Control Center）磨砂弹出面板，支持与全应用同步 80%–150% 等比例缩放。
+@MainActor final class StatusPopover: NSObject, NSPopoverDelegate {
+    private let core: Core
+    private let navigation: Navigation
+    let popover = NSPopover()
+    private var controller: NSHostingController<AnyView>?
+    var tracking: ((Bool) -> Void)?
+    private(set) var isOpen = false
+    private let logicalWidth: CGFloat = 356
+
+    init(core: Core, navigation: Navigation) {
+        self.core = core
+        self.navigation = navigation
+        super.init()
+        popover.behavior = .transient
+        popover.animates = true
+        popover.delegate = self
+    }
+
+    func toggle(relativeTo button: NSStatusBarButton) {
+        if popover.isShown {
+            close()
+            return
+        }
+        let view = StatusPopoverView(close: { [weak self] in self?.close() })
+            .frame(width: logicalWidth)
+            .scaledInterface(core.zoom)
+            .font(TypeScale.body.font)
+            .foregroundStyle(Ink.primary)
+            .environmentObject(core)
+            .environmentObject(core.meter)
+            .environmentObject(navigation)
+        let host = NSHostingController(rootView: AnyView(view))
+        controller = host
+        popover.contentViewController = host
+        rescale()
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
+    }
+
+    func close() {
+        if popover.isShown { popover.performClose(nil) }
+    }
+
+    func rescale() {
+        guard let view = controller?.view else { return }
+        view.layoutSubtreeIfNeeded()
+        let fit = view.fittingSize
+        let scale = core.zoom.factor
+        let screen = (view.window?.screen ?? NSScreen.main)?.visibleFrame.size ?? NSSize(width: 1280, height: 800)
+        let width = min(screen.width - 24, ceil(logicalWidth * scale))
+        let height = min(screen.height - 48, max(ceil(320 * scale), ceil(fit.height)))
+        popover.contentSize = NSSize(width: width, height: height)
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        isOpen = true
+        tracking?(true)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        isOpen = false
+        controller = nil
+        popover.contentViewController = nil
+        tracking?(false)
+    }
+}
+
+private struct StatusPopoverView: View {
+    @EnvironmentObject var core: Core
+    @EnvironmentObject var meter: TrafficData
+    @EnvironmentObject var nav: Navigation
+    let close: () -> Void
+
+    private var primaryGroup: Fields {
+        let id = core.firstGroup
+        return core.groups.first { $0.id == id } ?? [:]
+    }
+
+    var body: some View {
+        let rate = meter.snapshot.object("rate")
+        let down = Format.value(rate.number("down"))
+        let up = Format.value(rate.number("up"))
+        let left = Quota(core.primaryFeed).left
+        let vpnConnected = core.phase == .connected
+        let profile = core.activeProfile
+
+        VStack(alignment: .leading, spacing: 11) {
+            // 顶部实时速率与今日流量摘要
+            HStack(alignment: .center, spacing: 8) {
+                HStack(spacing: 10) {
+                    Text("↓ \(down.amount) \(down.unit)/s").font(TypeScale.name.font).foregroundStyle(Ink.blue)
+                    Text("↑ \(up.amount) \(up.unit)/s").font(TypeScale.name.font).foregroundStyle(Ink.teal)
+                }.lineLimit(1)
+                Spacer(minLength: 4)
+                Text("今日 " + Format.size(meter.snapshot.object("today").bytes))
+                    .font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(Ink.subtle.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            // 系统代理 & TUN 双控制磁贴
+            HStack(spacing: 9) {
+                controlTile(
+                    icon: "network",
+                    title: "系统代理",
+                    subtitle: core.proxyChanging ? "切换中…" : (core.systemProxy ? (core.proxy.isEmpty ? "已开启" : core.proxy) : "已关闭"),
+                    active: core.systemProxy,
+                    accent: Ink.blue,
+                    busy: core.proxyChanging,
+                    disabled: !core.canToggleNetwork
+                ) {
+                    core.setSystemProxy(!core.systemProxy)
+                }
+                controlTile(
+                    icon: "bolt.shield.fill",
+                    title: "TUN 代理",
+                    subtitle: core.tunChanging ? (core.tunnelProgress.isEmpty ? "切换中…" : core.tunnelProgress) : (core.tun ? "全局接管中" : (core.serviceState == "enabled" ? "免密就绪" : "已关闭")),
+                    active: core.tun,
+                    accent: Ink.teal,
+                    busy: core.tunChanging,
+                    disabled: !core.canToggleNetwork
+                ) {
+                    core.toggleTunnel(!core.tun, navigation: nav)
+                }
+            }
+
+            // 企业 VPN 全宽状态卡片
+            HStack(spacing: 10) {
+                Image(systemName: vpnConnected ? "lock.shield.fill" : "building.2")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(vpnConnected ? Ink.teal : Ink.soft)
+                    .frame(width: 28, height: 28)
+                    .background((vpnConnected ? Ink.teal : Ink.soft).opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(profile.isEmpty ? "企业 VPN" : profile.label)
+                        .font(TypeScale.emphasis.font).lineLimit(1).truncationMode(.middle)
+                    Text(profile.isEmpty ? "点击添加公司 VPN" : core.phaseLabel)
+                        .font(TypeScale.caption.font)
+                        .foregroundStyle(vpnConnected ? Ink.teal : core.phase == .error ? Ink.amber : Ink.soft)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                VPNAction(profile: profile, compact: true)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(vpnConnected ? Ink.teal.opacity(0.08) : Ink.subtle.opacity(0.85), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(vpnConnected ? Ink.teal.opacity(0.45) : Ink.stroke, lineWidth: 1))
+
+            // 代理模式切换
+            if core.ready {
+                Picker("代理模式", selection: Binding(get: { core.mode }, set: { core.setMode($0) })) {
+                    Text("规则").tag("rule")
+                    Text("全局").tag("global")
+                    Text("直连").tag("direct")
+                }.pickerStyle(.segmented).labelsHidden()
+            }
+
+            // 主力策略组快速切节点
+            if core.ready && !core.nodes.isEmpty && core.mode != "direct" && !primaryGroup.isEmpty {
+                let g = primaryGroup
+                let selected = core.groupValue(g)
+                let members = g.strings("members")
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(g.label).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1)
+                        Spacer()
+                        if let left {
+                            Text("余 " + Format.size(left)).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                        }
+                        let probe = core.probeChoice
+                        if !probe.isEmpty {
+                            Button { core.probe([probe]) } label: {
+                                Label(core.latency(probe), systemImage: "bolt.fill")
+                                    .font(TypeScale.caption.font).foregroundStyle(core.latencyColor(probe))
+                            }.buttonStyle(GhostButtonStyle(compact: true)).disabled(core.busyJobs.bool(probe))
+                        }
+                        Button { close(); nav.selectedGroup = g.id; nav.show(.proxy) } label: {
+                            HStack(spacing: 2) {
+                                Text("全部")
+                                Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
+                            }.font(TypeScale.caption.font).foregroundStyle(Ink.blue)
+                        }.buttonStyle(.plain)
+                    }
+                    if g.string("kind") == "select" {
+                        let shown = Array(members.prefix(24))
+                        let rows = (shown.count + 1) / 2
+                        let grid = LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                            ForEach(shown, id: \.self) { id in
+                                let chosen = id == selected
+                                Button { core.choose(id, in: g.id) } label: {
+                                    HStack(spacing: 4) {
+                                        Text(core.name(id)).font(TypeScale.caption.font)
+                                            .foregroundStyle(chosen ? Ink.blue : Ink.primary)
+                                            .lineLimit(1).truncationMode(.tail)
+                                        Spacer(minLength: 2)
+                                        if core.index.entries[id] != nil {
+                                            Text(core.latency(id)).font(.system(size: 10))
+                                                .foregroundStyle(core.latencyColor(id)).lineLimit(1)
+                                        }
+                                    }
+                                    .interactiveCard(selected:chosen,accent:Ink.blue,cornerRadius:6,paddingH:8,paddingV:6,baseFill:Ink.page.opacity(0.85))
+                                }.buttonStyle(.plain).help(core.name(id))
+                            }
+                        }
+                        if rows > 3 {
+                            ScrollView { grid.padding(.trailing, 2) }.frame(height: 112)
+                        } else {
+                            grid
+                        }
+                    }
+                }
+                .padding(.horizontal, 10).padding(.vertical, 8)
+                .background(Ink.subtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            let problem = !core.issue.isEmpty ? core.issue : (core.phase == .error ? core.lastError : core.notice)
+            if !problem.isEmpty {
+                Button {
+                    close()
+                    if problem.contains("TUN") || problem.contains("网络服务") {
+                        nav.settingsSearch = "TUN"
+                        nav.show(.settings)
+                    } else {
+                        nav.show(.overview)
+                    }
+                } label: {
+                    Hint(problem, !core.issue.isEmpty || core.phase == .error)
+                }.buttonStyle(.plain)
+            }
+
+            Hairline()
+
+            // 底部极简通透工具栏（原生 Control Center 风格，无灰色实心块）
+            HStack(spacing: 4) {
+                Button { core.copyShellProxy() } label: {
+                    Image(systemName: "terminal").font(.system(size: 12, weight: .medium))
+                }.buttonStyle(GhostButtonStyle(compact: true)).help("复制终端代理命令（⇧⌘C）").disabled(!core.ready)
+                Button { core.refreshFeeds() } label: {
+                    Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .medium))
+                }.buttonStyle(GhostButtonStyle(compact: true)).help("更新全部订阅").disabled(!core.canRefresh)
+                Spacer(minLength: 4)
+                Button { close(); nav.show(nav.page) } label: {
+                    Label("主窗口", systemImage: "macwindow")
+                }.buttonStyle(GhostButtonStyle(compact: true))
+                Button { close(); nav.settingsSearch = ""; nav.show(.settings) } label: {
+                    Label("设置", systemImage: "gearshape")
+                }.buttonStyle(GhostButtonStyle(compact: true))
+                Button(role: .destructive) { close(); nav.quit?() } label: {
+                    Text("退出")
+                }.buttonStyle(GhostButtonStyle(compact: true))
             }
         }
-        setTunnel(enabled)
+        .padding(13)
+        .buttonStyle(ActionButtonStyle())
+        .background {
+            ZStack {
+                VisualEffectView(material: .popover, blendingMode: .behindWindow)
+                Ink.page.opacity(0.62)
+            }
+        }
+    }
+
+    private func controlTile(icon: String, title: String, subtitle: String, active: Bool, accent: Color, busy: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Group {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: icon).font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(active ? .white : Ink.soft)
+                    }
+                }
+                .frame(width: 28, height: 28)
+                .background(active ? accent : Ink.stroke.opacity(0.75), in: Circle())
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(TypeScale.emphasis.font).foregroundStyle(Ink.primary).lineLimit(1)
+                    Text(subtitle).font(TypeScale.caption.font).foregroundStyle(active ? accent : Ink.soft).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .interactiveCard(selected: active, accent: accent, cornerRadius: 9, paddingH: 9, paddingV: 8, baseFill: Ink.subtle.opacity(0.85))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .opacity(disabled ? 0.55 : 1)
     }
 }
 
@@ -107,7 +384,7 @@ import AppKit
         menu.addItem(header)
         menu.addItem(.separator())
         add("系统代理",check:c.systemProxy,enabled:c.canToggleNetwork){c.setSystemProxy(!c.systemProxy)}
-        add("TUN",check:c.tun,enabled:c.canToggleNetwork){c.toggleTunnel(!c.tun,navigation:nav)}
+        add(c.tunnelProgress.isEmpty ? "TUN":"TUN · "+c.tunnelProgress,check:c.tun,enabled:c.canToggleNetwork){c.toggleTunnel(!c.tun,navigation:nav)}.toolTip=c.tunnelHelp
         if c.ready {policy()}
         menu.addItem(.separator())
         vpn()
@@ -118,8 +395,12 @@ import AppKit
             info.image=NSImage(systemSymbolName:c.issue.isEmpty && c.phase != .error ? "info.circle":"exclamationmark.triangle",accessibilityDescription:nil)
         }
         menu.addItem(.separator())
+        add("复制终端代理命令",enabled:c.ready){c.copyShellProxy()}
         add("更新订阅",enabled:c.canRefresh){c.refreshFeeds()}
-        add("测试节点延迟",enabled:!c.effective.isEmpty && !c.busyJobs.bool(c.choice) && c.mode != "direct"){c.probe([c.choice])}
+        let probe=c.probeChoice
+        if !probe.isEmpty {
+            add("测速 · "+c.name(probe),enabled:!c.busyJobs.bool(probe)){c.probe([probe])}
+        }
         add("网络诊断…",enabled:c.ready){nav.test(online:true)}
         menu.addItem(.separator())
         add("打开主窗口"){nav.show(nav.page)}
@@ -139,28 +420,34 @@ import AppKit
             }
             return
         }
-        let choices=submenu("默认策略　"+c.name(c.selected))
-        for group in c.groups.prefix(24) {
-            add(group.label,to:choices,check:c.selected==group.id){c.choose(group.id)}
-        }
-        if !c.groups.isEmpty {choices.addItem(.separator())}
-        for node in c.nodes.prefix(24) {
-            add(node.label,to:choices,check:c.selected==node.id){c.choose(node.id)}
-        }
-        choices.addItem(.separator())
-        add("全部节点与策略…",to:choices){nav.selectedGroup=c.chosenGroup.id;nav.show(.proxy)}
-        let group=c.chosenGroup
-        let label="节点　"+c.exitLabel+((c.effective.isEmpty || c.mode=="direct") ? "":" · "+c.latency(c.choice))
-        if group.string("kind")=="select" && c.mode != "direct" {
-            let members=submenu(label)
-            for id in group.strings("members").prefix(40) {
-                add(c.name(id),to:members,check:id==c.groupValue(group)){c.choose(id,in:group.id)}
+        if c.usesSelection {
+            let choices=submenu(c.selectionLabel+"　"+c.name(c.selected))
+            for group in c.groups.prefix(24) {
+                add(group.label,to:choices,check:c.selected==group.id){c.choose(group.id)}
             }
-            members.addItem(.separator())
-            add("查看全部组员…",to:members){nav.selectedGroup=group.id;nav.show(.proxy)}
-        } else {
-            add(label){nav.selectedGroup=group.id;nav.show(.proxy)}
+            if !c.groups.isEmpty {choices.addItem(.separator())}
+            for node in c.nodes.prefix(24) {
+                add(node.label,to:choices,check:c.selected==node.id){c.choose(node.id)}
+            }
         }
+        if c.mode != "direct" {
+            for group in c.groups.prefix(3) {
+                let path=c.groupPath(group.id)
+                let selected=c.groupValue(group)
+                let label=group.label+"　"+(path.last.map{c.name($0)} ?? "不可用")
+                let members=submenu(label)
+                if group.string("kind")=="select" {
+                    for id in group.strings("members").prefix(40) {
+                        add(c.name(id),to:members,check:id==selected){c.choose(id,in:group.id)}
+                    }
+                } else {
+                    add(Format.kind(group.string("kind"))+" · "+c.pathLabel(Array(path.dropFirst())),to:members,enabled:false){}
+                }
+                if !members.items.isEmpty {members.addItem(.separator())}
+                add("查看组员…",to:members){nav.selectedGroup=group.id;nav.show(.proxy)}
+            }
+        }
+        add("全部节点与策略…"){nav.selectedGroup=c.firstGroup;nav.show(.proxy)}
     }
     private func vpn() {
         let c=core,nav=navigation
@@ -173,14 +460,14 @@ import AppKit
             profiles.addItem(.separator())
             add("管理企业 VPN…",to:profiles){nav.show(.vpn)}
         } else if !profile.isEmpty {
-            add(label+" · "+c.phase.label){nav.show(.vpn)}
+            add(label+" · "+c.phaseLabel){nav.show(.vpn)}
         }
         switch c.phase {
         case .connected:
             add("断开企业 VPN",enabled:ok){c.send("disconnect")}
             add("重新认证…",enabled:ok){nav.signIn(c.activeProfile,"reconnect")}
         case .otp:
-            add("输入动态口令…",enabled:ok){nav.enterCode?()}
+            add(c.awaitingMessage ? "输入验证码…":"输入动态口令…",enabled:ok){nav.enterCode?()}
             add("取消连接"){c.send("disconnect")}
         case .connecting: add("取消连接"){c.send("disconnect")}
         case .error,.off:

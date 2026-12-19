@@ -150,7 +150,8 @@ extension NativeChecks {
         let list=menu.items
         try check(list.contains{$0.title=="系统代理" && $0.state == .off} && list.contains{$0.title=="TUN" && $0.state == .off},"system and tun state")
         try check(list.first{$0.title.hasPrefix("代理模式")}?.submenu?.items.first?.state == .on,"checked rule mode")
-        guard let nodes=list.first(where:{$0.title.hasPrefix("节点　")})?.submenu,
+        try check(!list.contains{$0.title.hasPrefix("默认出口")} && list.contains{$0.title.hasPrefix("其他流量　")},"menu follows MATCH")
+        guard let nodes=list.first(where:{$0.title.hasPrefix("节点选择　")})?.submenu,
               let tokyo=nodes.item(withTitle:"东京 01"),let osaka=nodes.item(withTitle:"大阪 03") else {throw Failure.check("missing member menu")}
         try check(osaka.state == .on && tokyo.state == .off,"actual selected member")
         nodes.performActionForItem(at:nodes.index(of:tokyo))
@@ -160,7 +161,63 @@ extension NativeChecks {
         try await wait("select Osaka"){d.core.choice==d.core.nodes[1].id}
         print(String(format:"Native NSMenu first %.2f ms · median %.2f ms · slowest %.2f ms (11 opens)",samples[0],samples.sorted()[5],samples.max() ?? 0))
     }
+    // Use an isolated, non-key window. Dispatch clicks directly to its document
+    // so the test never moves the pointer or submits a subscription request.
+    private static func subscriptionDetails() async throws {
+        func locate(_ view:NSView)->NSScrollView? {
+            if let scroll=view as? NSScrollView {return scroll}
+            for child in view.subviews {if let found=locate(child) {return found}}
+            return nil
+        }
+        let merged=["已按订阅设置跳过 18 个节点的证书验证，无法防止中间人攻击。",
+                    "已忽略策略组设置 url，测速需手动触发（4 项）","已忽略 dns","已忽略 hosts","已跳过第 1 条规则，目标不可用"]
+        let many=(1...35).map{"规则 \($0) 无法使用"}+["另有 20 项未逐一列出"]
+        for (total,lines) in [(7,merged),(7,[]),(55,many)] {
+            let feed:Fields=["nodes":18,"skipped":total,"issues":lines]
+            let host=NSHostingView(rootView:ScrollViewReader { reader in
+                ScrollView {
+                    VStack(spacing:0) {
+                        Color.clear.frame(height:176)
+                        SubscriptionCompatibility(feed:feed){reader.scrollTo("report",anchor:.top)}.id("report")
+                        Color.clear.frame(height:48)
+                    }
+                }
+            }.frame(width:624,height:262))
+            let window=NSWindow(contentRect:NSRect(x:-3200,y:-3200,width:624,height:262),
+                                styleMask:.borderless,backing:.buffered,defer:false)
+            window.contentView=host
+            window.alphaValue=0.001
+            window.orderBack(nil)
+            defer {window.orderOut(nil)}
+            try await settle(100)
+            guard let scroll=locate(host),let doc=scroll.documentView else {throw Failure.check("compatibility scroll")}
+            let initial=doc.bounds.height
+            for x:CGFloat in [12,320,592] {
+                func click() throws {
+                    let point=doc.convert(NSPoint(x:x,y:176+18),to:nil)
+                    for kind in [NSEvent.EventType.leftMouseDown,.leftMouseUp] {
+                        guard let event=NSEvent.mouseEvent(with:kind,location:point,modifierFlags:[],
+                            timestamp:ProcessInfo.processInfo.systemUptime,windowNumber:window.windowNumber,
+                            context:nil,eventNumber:0,clickCount:1,pressure:1) else {throw Failure.check("compatibility click")}
+                        window.sendEvent(event)
+                    }
+                }
+                let label="\(total) skipped, \(lines.count) labels, x=\(x)"
+                try click()
+                try await wait("expand "+label){doc.bounds.height>initial+40 && scroll.documentVisibleRect.minY>0}
+                let start=scroll.documentVisibleRect.origin
+                doc.scroll(NSPoint(x:0,y:doc.bounds.height-scroll.documentVisibleRect.height))
+                try await wait("scroll "+label){scroll.documentVisibleRect.maxY>=doc.bounds.height-1}
+                doc.scroll(start)
+                try await wait("return "+label){abs(scroll.documentVisibleRect.minY-start.y)<1}
+                try click()
+                try await wait("collapse "+label){abs(doc.bounds.height-initial)<1 && scroll.documentVisibleRect.minY<1}
+            }
+        }
+        print("Subscription details: merged, legacy and long reports × three click positions")
+    }
     static func routes(_ d:Delegate) async throws {
+        try await subscriptionDetails()
         let c=d.core
         let nav=d.navigation
         let empty=RoutePreview(c.state.rows("projections")[0],core:c)
@@ -192,6 +249,15 @@ extension NativeChecks {
         try check(rows.count==3 && rows[0].output.contains("走订阅节点") && rows[0].detail=="大阪 03","international subscription follows choice")
         try check(rows[0].output=="预计走订阅节点" && rows[0].rule=="解析 IP 后可能变化","pending GEOIP must remain provisional")
         try check(rows[1].output=="直连" && rows[2].output=="直连","site and LAN using actual rules "+rows.map{$0.output}.joined(separator:" "))
+        try check(c.fallback.strings("path")==[c.groups[2].id,g.id,c.nodes[1].id] && !c.usesSelection,"nested MATCH path")
+        try check(!CompanyScope(c).active && CompanyScope(c).status=="未配置 VPN","unconfigured scope")
+        try check(!NetworkSetup.repairable("tun_other_tunnel") && !NetworkSetup.repairable("tun_dns_scope") && NetworkSetup.repairable("tun_identity"),"repair only for service errors")
+        try check(NetworkSetup.summary("approval").contains("登录项") && NetworkSetup.summary("missing").contains("应用程序"),"settings guidance")
+        c.choose("DIRECT",in:c.groups[2].id)
+        try await wait("independent MATCH"){c.choice=="DIRECT"}
+        try check(c.groupValue(g)==c.nodes[1].id && c.groupPath(c.groups[2].id)==[c.groups[2].id,"DIRECT"],"select groups independent")
+        c.choose(g.id,in:c.groups[2].id)
+        try await wait("restore nested MATCH"){c.choice==c.nodes[1].id}
         let endpoint:Fields=["host":"git.corp.test","network":"tcp","port":22]
         _=try await reply(c,"company",["domains":["corp.test"],"networks":["10.23.0.0/16"]])
         let company=RoutePreview(c.state.rows("projections").last ?? [:],core:c)
@@ -204,7 +270,7 @@ extension NativeChecks {
         _=try await reply(c,"applyRules",["id":file.string("token"),"mapping":map])
         try await wait("five local rules"){c.state.number("localCount")==5}
         let page=try await reply(c,"rulePage",["query":["limit":80]]).object("data")
-        try check(page.number("conflicts")==5,"cross feed warnings")
+        try check(page.number("conflicts")==0,"same exits were reported as conflicts")
         _=try await reply(c,"undo")
         try await wait("rule rollback"){c.state.number("localCount")==0}
         let revision=c.revision
@@ -427,7 +493,26 @@ extension NativeChecks {
                   field.stringValue=="https://sub.example.test/••••","subscription input lost on blur")
         return field
     }
+    static func verifyPhysicalDNS() throws {
+        var values:[String:Fields]=[
+            "State:/Network/Global/IPv4":["PrimaryInterface":"en0","PrimaryService":"wifi"],
+            "State:/Network/Global/IPv6":["PrimaryInterface":"utun7","PrimaryService":"tunnel"],
+            "State:/Network/Service/wifi/DNS":["ServerAddresses":["192.168.1.53"],"SearchDomains":["lab.test"],"SupplementalMatchDomains":["team.test"]],
+            "Setup:/Network/Service/wifi/DNS":["ServerAddresses":["192.168.1.54"]],
+            "State:/Network/Service/tunnel/DNS":["ServerAddresses":["198.18.0.1"]],
+            "State:/Network/Global/DNS":["ServerAddresses":["198.18.0.1"]]
+        ]
+        func read()->LocalDNS {LocalDNS.read{values[$0] ?? [:]}}
+        try check(read()==LocalDNS(search:["lab.test"],domains:["team.test"],servers:["192.168.1.54"]),"manual DNS and DHCP suffixes")
+        values["Setup:/Network/Service/wifi/DNS"]=nil
+        values["State:/Network/Global/IPv6"]=values["State:/Network/Global/IPv4"]
+        try check(read().servers==["192.168.1.53"],"same service counted twice")
+        values["State:/Network/Global/IPv4"]=nil
+        values["State:/Network/Global/IPv6"]=nil
+        try check(read()==LocalDNS(),"stale or synthetic global resolver")
+    }
     static func pages(_ d:Delegate) async throws {
+        try verifyPhysicalDNS()
         let nav=d.navigation
         let c=d.core
         let original=d.window.frame
@@ -456,7 +541,7 @@ extension NativeChecks {
         try await settle()
         for dark in [false,true] {
             try await appearance(d,dark)
-            for edit in [Editor.profile,.company,.feed,.subscription,.rule,.routing,.match,.diagnostics,.backup,.restore,.subscriptionExport,.shortcuts,.help] {
+            for edit in [Editor.profile,.company,.lan,.feed,.subscription,.rule,.routing,.match,.diagnostics,.backup,.restore,.subscriptionExport,.shortcuts,.help] {
                 var fields:Fields=[:]
                 if edit == .subscription || edit == .subscriptionExport {fields=c.feeds[0]}
                 if edit == .match {fields=["host":"git.corp.test","port":22]}

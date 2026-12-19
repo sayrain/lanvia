@@ -1,4 +1,19 @@
-# Lanvia（岚渡）0.9.3 验收记录
+# Lanvia（岚渡）验收记录
+
+## 0.10.0 发布验收记录
+
+2026-12-20 · 构建 13 · Apple Silicon / macOS / arm64
+
+本版本已合并 0.9.3 之后的所有未发布修复与界面重构，并完成离线隔离回归测试及本机实机联调：
+
+- **原生界面重构与全表面缩放**：完成总览四路网络协同、毛玻璃菜单栏控制中心、Clash 风格节点卡片、网络活动三合一视图、全应用 80%–150% 六档等比缩放与悬停/按钮层级打磨；`tools/brand.py` 与 `tests/typography.py`（96 组浅/深色组合，最低对比度 4.54∶1）全部通过。
+- **系统代理、TUN 与企业 VPN 联调**：实机验证系统代理独立直开、TUN 后台网络服务免密接管、企业 VPN（含旧版网关数据隧道 TLS 1.1 兼容、手动重发验证码与网关下发公司网络范围授权）以及已连 VPN 状态热切 TUN。
+- **WebRTC / DNS 防泄漏与代理固定 IPv4 出口**：`TestWebRTCSTUNAndNonAddressDNSNeverLeakToPhysical`、`TestUDPWithTCPOnlyNodeNeverLeaksPublicSTUNToPhysicalDNS`、`TestBlockProxyIPv6LocksExitToIPv4AndBlocksV6Only`、`TestTUNBlocksProxyAAAAWhenIPv6Disabled` 回归全通，确认 STUN、非 A/AAAA 查询零泄漏且默认关闭代理 IPv6 时锁定节点固定 IPv4 出口。
+- **自动化回归与制品校验**：`./toolchains/verify test`（含 `go mod verify`、`go vet`、`proxy-test`、`guard.py`、`contract`、`physical-test`、`xpc-test`、`file-test`、`update-checks` 及全部 8 个 Go 包 `-race` 测试）、`offline-routes-test`、`offline-auth-test`、更新包 Ed25519 验签（`.build/verify-update`）及 7 个公开 Release 附件完整性检查全部通过。
+
+---
+
+## 0.9.3 发布时的验收记录
 
 2026-12-18 · 构建 12 · Apple M5 Pro / macOS 27.3 / arm64
 

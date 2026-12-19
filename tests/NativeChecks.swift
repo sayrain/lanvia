@@ -84,6 +84,48 @@ enum NativeChecks {
         try check(!hotkey.registered && invoked==1,"removed shortcut")
         print("Native shortcut registration, internal event, cleanup, quota thresholds and local notification payloads passed · authorization", c.alertStatus, "login item", c.loginStatus)
     }
+    static func probeDiagnostics(_ d:Delegate) async throws {
+        var report=ProbeReport()
+        report.merge(["failed":18,"reasons":["probe_fake_ip":18]])
+        try check(report.message(total:18).contains("0/18 可达") && report.details.first?.contains("Fake-IP 例外")==true,"Fake-IP guidance")
+        report.merge(["failed":3,"reasons":["probe_certificate":2,"unexpected-private-message":1]])
+        try check(report.failed==21 && report.details.count==3 && report.details[1].contains("证书") &&
+                  !report.message(total:22).contains("private") && !report.details.joined().contains("private"),
+                  "mixed batch counts and unknown signal sanitization")
+        try check(ProbeReport().message(total:1).contains("1/1 可达"),"successful probe count")
+
+        // Deliberately point a new local feed at the QA process's own listener.
+        // All probes must stop before DNS or a connection to another process.
+        let c=d.core
+        let port=try await reply(c,"proxy",["on":true]).number("data")
+        try check(port>0 && !c.systemProxy && !c.tun,"isolated listener")
+        let rows=(1...18).map{"- {name: 测试\($0), type: trojan, server: 127.0.0.1, port: \(port), password: mock, skip-cert-verify: true}"}
+        let data="mode: rule\ndns: {}\nlog-level: info\nhosts: {}\nallow-lan: false\nipv6: true\nprofile: {}\nproxies:\n"+rows.joined(separator:"\n")
+        let preview=try await reply(c,"previewFile",["name":"本地诊断验证","text":data]).object("data")
+        try check(preview.number("skipped")==7 && preview.object("feed").number("nodes")==18,"preview totals")
+        let feed=try await reply(c,"applyPreview",["id":preview.string("token")]).string("data")
+        try await wait("diagnostic feed"){c.index.enabledNodes[feed]?.count==18}
+        let ids=(c.index.enabledNodes[feed] ?? []).map(\.id)
+        try check(c.probeSummary(feedID:feed)==nil && c.available(feed)=="未测速","unmeasured feed")
+        d.navigation.selectedFeed=feed
+        d.navigation.page = .subscriptions
+        c.probe(ids)
+        try await wait("first-hop results"){c.notice.contains("0/18 可达") && c.available(feed)=="0 可达"}
+        try check(!c.lastProbeWarning.isEmpty && c.notice==c.lastProbeWarning && c.issue.isEmpty &&
+                  c.probeSummary(feedID:feed)?.contains("代理回环")==true && c.latency(ids[0])=="代理回环" &&
+                  c.feeds.first{$0.id==feed}?.strings("issues").count==8,"warning and retained details")
+        try await settle()
+        try screenshot(d.window,"probe-warning")
+        c.clearMessages()
+        try await settle()
+        try screenshot(d.window,"probe-details")
+        d.navigation.page = .overview
+        d.navigation.selectedFeed=""
+        _=try await reply(c,"proxy",["on":false])
+        _=try await reply(c,"deleteFeed",["id":feed])
+        try await wait("remove diagnostic fixture"){c.nodes.count==3 && c.proxy.isEmpty}
+        print("First-hop warning, 18 local loops, 7 skipped settings, summary and retry advice passed")
+    }
     static func windowLifecycle(_ d:Delegate,locked:Bool) async throws {
         let c=d.core
         let child=c.qaChild
@@ -222,6 +264,7 @@ enum NativeChecks {
                 button.appearance = nil
                 button.image = d.images[c.key]
                 try await routes(d)
+                if !input.bool("measure") {try await probeDiagnostics(d)}
                 let p:Fields = ["name":"本地测试网关","type":"easyconnect","gateway":input.string("gateway"),
                                 "username":input.string("username"),"ca":input.string("ca")]
                 c.send("saveProfile",["profile":p])

@@ -78,6 +78,35 @@ func TestTunnelRefused(t *testing.T) {
 		t.Fatalf("refused %+v", state)
 	}
 }
+func TestDeliveredCodeOpensTunnel(t *testing.T) {
+	g, err := lab.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Shutdown()
+	g.Delivered.Store(true)
+	m := New(Open(nil))
+	defer m.Disconnect()
+	p := Profile{ID: "intranet", Name: "Test", Type: "easyconnect", Gateway: g.URL, CA: g.CA, Username: lab.User}
+	if err := m.Start(p, Credentials{Password: lab.Password}, false); err != nil {
+		t.Fatal(err)
+	}
+	challenge := await(t, m, "otp")
+	if challenge.CodeKind != DeliveredCode || g.Channels.Load() != 0 || g.Verifications.Load() != 0 {
+		t.Fatal("tunnel active before verification")
+	}
+	if err := m.Submit(challenge.Challenge, lab.OTP); err != nil {
+		t.Fatal(err)
+	}
+	active := await(t, m, "connected")
+	if active.Address != lab.Client || len(active.Resources) != 2 || g.Channels.Load() != 3 || g.Verifications.Load() != 1 {
+		t.Fatal("incomplete tunnel after verification")
+	}
+	m.Disconnect()
+	if g.Logouts.Load() != 1 || g.Logins.Load() != 1 {
+		t.Fatal("session was not released once")
+	}
+}
 func TestMalformedPacket(t *testing.T) {
 	for _, p := range [][]byte{{8}, {0x41}, {0x45, 0, 0, 1}, {0x45, 0, 0, 90}, {0x60, 0, 0, 20}} {
 		if _, err := readPacket(bytes.NewReader(p), make([]byte, 64)); err == nil {
@@ -136,7 +165,7 @@ func TestSplitAddressResponse(t *testing.T) {
 	defer g.Shutdown()
 	g.SplitAddress.Store(true)
 	p := Profile{ID: "intranet", Name: "Test", Type: "easyconnect", Gateway: g.URL, CA: g.CA, Username: lab.User}
-	link, err := Open(nil)(t.Context(), p, Credentials{Password: lab.Password}, func(context.Context, bool) (string, error) { return lab.OTP, nil })
+	link, err := Open(nil)(t.Context(), p, Credentials{Password: lab.Password}, func(context.Context, CodeKind, bool) (string, error) { return lab.OTP, nil })
 	if err != nil {
 		t.Fatal("fragmented address response", err)
 	}

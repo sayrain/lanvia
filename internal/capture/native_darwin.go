@@ -5,20 +5,22 @@ package capture
 /*
 #include <stdlib.h>
 #include "peer_darwin.h"
+#include "routes_darwin.h"
 */
 import "C"
 
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -36,6 +38,8 @@ type native struct {
 	mu       sync.Mutex
 	peer     unsafe.Pointer
 	lost     chan struct{}
+	changes  chan struct{}
+	revision atomic.Uint64
 }
 
 func (d *native) Name() string          { return d.name }
@@ -61,7 +65,19 @@ func status(s C.int) error {
 	case C.LV_CONFLICT:
 		return Conflict
 	case C.LV_DNS:
-		return Resolver
+		return noResolvers
+	case C.LV_IDENTITY:
+		return identity
+	case C.LV_PATH:
+		return physicalPath
+	case C.LV_INTERFACE:
+		return interfaceSetup
+	case C.LV_INSTALL_ROUTE:
+		return routeWrite
+	case C.LV_INSTALL_DNS:
+		return dnsPublish
+	case C.LV_BUSY:
+		return leaseBusy
 	case C.LV_LOST:
 		return Lost
 	default:
@@ -74,37 +90,51 @@ func (d *native) Commit() error {
 	if d.peer == nil {
 		return Lost
 	}
+	// Check before changing anything, and again with the real split in
+	// place. A virtual default DNS and a complete split alone do not prove
+	// that IP_BOUND_IF can still use a physical default.
+	if _, e := routes(0, d.physical); e != nil {
+		return e
+	}
 	if e := status(C.lv_commit(d.peer)); e != nil {
 		return e
 	}
-	// Accept no active state until the default DNS resolver and the four
-	// unscoped split routes have been observed. Do not log resolver contents.
-	t, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	_, err := d.verify(context.Background(), d.physical)
+	return err
+}
+
+func (d *native) verify(ctx context.Context, p Physical) ([]netip.Prefix, error) {
+	t, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
+	var failure error = dnsVerify
 	for t.Err() == nil {
 		cmd := exec.CommandContext(t, "/usr/sbin/scutil", "--dns")
 		cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C"}
 		output, e := cmd.Output()
+		failure = dnsVerify
 		if e == nil && defaultDNS(string(output)) {
-			iface, e := net.InterfaceByName(d.name)
-			if e != nil {
-				return Lost
+			iface, err := net.InterfaceByName(d.name)
+			if err != nil {
+				return nil, Lost
 			}
-			_, own, e := routes(iface.Index)
-			if e != nil || len(own) != 4 {
-				return Conflict
+			local, err := routes(iface.Index, p)
+			if err == nil {
+				return local, nil
 			}
-			return nil
+			if !errors.Is(err, incompleteRoutes) && !errors.Is(err, physicalPath) {
+				return nil, err
+			}
+			failure = err
 		}
 		select {
 		case <-d.lost:
-			return Lost
+			return nil, Lost
 		case <-t.Done():
-			return Resolver
+			return nil, failure
 		case <-time.After(120 * time.Millisecond):
 		}
 	}
-	return Resolver
+	return nil, failure
 }
 
 func defaultDNS(report string) bool {
@@ -158,93 +188,22 @@ func bindPhysical(ctx context.Context, index int, network string, ap netip.AddrP
 }
 
 var physicalName = regexp.MustCompile("^en[0-9]+$")
-var splitPrefixes = []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"}
+var splitPrefixes = func() []string {
+	prefixes := make([]string, C.LV_ROUTE_COUNT)
+	for i := range prefixes {
+		prefixes[i] = C.GoString(C.lv_route_prefix(C.uint(i)))
+	}
+	return prefixes
+}()
 
-func prefixOf(r *route.RouteMessage) (netip.Prefix, bool) {
-	if r.Flags&unix.RTF_UP == 0 || r.Flags&(unix.RTF_IFSCOPE|unix.RTF_MULTICAST|unix.RTF_BROADCAST|unix.RTF_LLINFO|unix.RTF_WASCLONED) != 0 ||
-		len(r.Addrs) <= unix.RTAX_DST {
-		return netip.Prefix{}, false
-	}
-	var a netip.Addr
-	switch address := r.Addrs[unix.RTAX_DST].(type) {
-	case *route.Inet4Addr:
-		a = netip.AddrFrom4(address.IP)
-	case *route.Inet6Addr:
-		a = netip.AddrFrom16(address.IP)
-	default:
-		return netip.Prefix{}, false
-	}
-	bits := a.BitLen()
-	if r.Flags&unix.RTF_HOST == 0 {
-		var mask net.IPMask
-		if len(r.Addrs) > unix.RTAX_NETMASK {
-			switch m := r.Addrs[unix.RTAX_NETMASK].(type) {
-			case *route.Inet4Addr:
-				mask = m.IP[:]
-			case *route.Inet6Addr:
-				mask = m.IP[:]
-			}
-		}
-		n, size := mask.Size()
-		if size != bits || n == 0 {
-			return netip.Prefix{}, false
-		}
-		bits = n
-	}
-	if bits > 1 && (!a.IsGlobalUnicast() || a.Is4In6()) {
-		return netip.Prefix{}, false
-	}
-	return netip.PrefixFrom(a, bits).Masked(), true
-}
-
-// No routing socket is opened for writing. Ignore link-local neighbor cache
-// entries and scoped routes; retain every more-specific unscoped exception.
-func routes(own int) ([]netip.Prefix, map[string]bool, error) {
-	raw, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
-	if err != nil {
-		return nil, nil, Conflict
-	}
-	list, err := route.ParseRIB(route.RIBTypeRoute, raw)
-	if err != nil {
-		return nil, nil, Conflict
-	}
-	routes := []netip.Prefix{}
-	observed := map[string]bool{}
-	for _, message := range list {
-		r, ok := message.(*route.RouteMessage)
-		if !ok {
-			continue
-		}
-		p, ok := prefixOf(r)
-		if !ok {
-			continue
-		}
-		if r.Index == own && own != 0 {
-			if slices.Contains(splitPrefixes, p.String()) {
-				observed[p.String()] = true
-			}
-			continue
-		}
-		if p.Bits() <= 1 || Synthetic(p.Addr()) {
-			return nil, nil, Conflict
-		}
-		if iface, e := net.InterfaceByIndex(r.Index); e == nil && (strings.HasPrefix(iface.Name, "utun") || strings.HasPrefix(iface.Name, "tun")) {
-			return nil, nil, Conflict
-		}
-		routes = append(routes, p)
-	}
-	return routes, observed, nil
-}
-
-// Request is only used after the app has obtained a one-operation authorization.
-// The service name is embedded by the builder. The caller supplies a digest,
-// never a path, a signing expression or an XPC address.
+// Request 在后台服务已通过 SMAppService 一次性批准后直接经强签名 XPC 申请虚拟网卡。
+// ticket 可为空（免密模式）或为兼容旧调用传入 32 字节授权票据。
 func Request(hash string, ticket []byte) (Device, error) {
 	decoded, e := hex.DecodeString(hash)
-	if e != nil || len(decoded) != 20 || len(ticket) != C.LV_AUTH_BYTES || build.BundleID == "" {
+	if e != nil || len(decoded) != 20 || (len(ticket) != 0 && len(ticket) != C.LV_AUTH_BYTES) || build.BundleID == "" {
 		return nil, Permission
 	}
-	local, _, e := routes(0)
+	local, e := routes(0, Physical{})
 	if e != nil {
 		return nil, e
 	}
@@ -254,26 +213,299 @@ func Request(hash string, ticket []byte) (Device, error) {
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
 	var connection C.lv_link
-	result := C.lv_open(&connection, service, req, unsafe.Pointer(&ticket[0]))
+	var ticketPtr unsafe.Pointer
+	if len(ticket) == C.LV_AUTH_BYTES {
+		ticketPtr = unsafe.Pointer(&ticket[0])
+	}
+	result := C.lv_open(&connection, service, req, ticketPtr)
 	clear(ticket)
 	if err := status(result); err != nil {
+		if err == Lost {
+			return nil, serviceDown
+		}
 		return nil, err
 	}
 	d := &native{File: os.NewFile(uintptr(connection.device), "packet-interface"), name: C.GoString(&connection.name[0]),
-		peer: connection.client, physical: Physical{V4: int(connection.v4), V6: int(connection.v6), Local: local, Bind: bindPhysical},
+		peer: connection.client, changes: make(chan struct{}, 1),
 		notify: os.NewFile(uintptr(connection.wake), "lease"), lost: make(chan struct{})}
-	for i := 0; i < int(connection.count); i++ {
-		a, e := netip.ParseAddr(C.GoString(&connection.dns[i][0]))
-		if e != nil {
-			d.Close()
-			return nil, Resolver
+	d.physical, e = d.decodePath(&connection, 0)
+	if e != nil {
+		d.Close()
+		return nil, e
+	}
+	d.physical.Local = local
+	go d.watchPath()
+	return d, nil
+}
+
+// SystemProxyLease 表示由特权网络服务托管的免密系统代理租约。
+type SystemProxyLease interface {
+	Done() <-chan struct{}
+	Changed() bool
+	Close() error
+}
+
+type nativeProxyLease struct {
+	mu      sync.Mutex
+	peer    unsafe.Pointer
+	notify  *os.File
+	done    chan struct{}
+	changed atomic.Bool
+}
+
+func (l *nativeProxyLease) Done() <-chan struct{} { return l.done }
+func (l *nativeProxyLease) Changed() bool         { return l.changed.Load() }
+func (l *nativeProxyLease) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.peer != nil {
+		l.notify.Close()
+		C.lv_proxy_close(l.peer)
+		l.peer = nil
+	}
+	return nil
+}
+
+func RequestSystemProxy(hash string, port uint16) (SystemProxyLease, error) {
+	decoded, e := hex.DecodeString(hash)
+	if e != nil || len(decoded) != 20 || port < 1024 || build.BundleID == "" {
+		return nil, Permission
+	}
+	label := build.BundleID + ".network"
+	service := C.CString(label)
+	req := C.CString(`identifier "` + label + `" and cdhash H"` + hash + `"`)
+	defer C.free(unsafe.Pointer(service))
+	defer C.free(unsafe.Pointer(req))
+	var link C.lv_proxy_link
+	result := C.lv_proxy_open(&link, service, req, C.uint(port))
+	if err := status(result); err != nil {
+		if err == Lost {
+			return nil, serviceDown
 		}
-		d.physical.DNS = append(d.physical.DNS, a)
+		return nil, err
+	}
+	l := &nativeProxyLease{
+		peer:   link.client,
+		notify: os.NewFile(uintptr(link.wake), "proxy-lease"),
+		done:   make(chan struct{}),
 	}
 	go func() {
+		defer close(l.done)
 		var b [1]byte
-		d.notify.Read(b[:])
-		close(d.lost)
+		for {
+			n, err := l.notify.Read(b[:])
+			if n == 1 && b[0] == 2 {
+				l.changed.Store(true)
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
-	return d, nil
+	return l, nil
+}
+
+// primaryPhysicalIndices 从系统路由表读取默认 IPv4/IPv6 对应的物理网卡索引，用于企业 VPN 预绑定物理出口。
+func primaryPhysicalIndices() (v4, v6 int) {
+	raw, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
+	if err != nil {
+		return 0, 0
+	}
+	list, err := route.ParseRIB(route.RIBTypeRoute, raw)
+	if err != nil {
+		return 0, 0
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return 0, 0
+	}
+	names := make(map[int]string, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp != 0 && iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) == 0 && physicalName.MatchString(iface.Name) {
+			names[iface.Index] = iface.Name
+		}
+	}
+	for _, m := range list {
+		r, ok := m.(*route.RouteMessage)
+		if !ok || r.Flags&unix.RTF_IFSCOPE != 0 || r.Flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0 {
+			continue
+		}
+		p, ok := routeNetwork(r)
+		if !ok || p.Bits() != 0 || names[r.Index] == "" {
+			continue
+		}
+		if p.Addr().Is4() && v4 == 0 {
+			v4 = r.Index
+		} else if p.Addr().Is6() && v6 == 0 {
+			v6 = r.Index
+		}
+	}
+	return v4, v6
+}
+
+// PhysicalDial 将企业 VPN 网关连接预绑定至当前物理网卡（IP_BOUND_IF），使已连 VPN 后开启 TUN 不会发生隧道回环。
+// 对回环地址（本地测试网关）或无物理默认路由时平滑回退至默认拨号器。
+func PhysicalDial(ctx context.Context, network, endpoint string) (net.Conn, error) {
+	plain := (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	host, portStr, err := net.SplitHostPort(endpoint)
+	if err != nil {
+		return plain(ctx, network, endpoint)
+	}
+	v4, v6 := primaryPhysicalIndices()
+	if v4 == 0 && v6 == 0 {
+		return plain(ctx, network, endpoint)
+	}
+	var ips []netip.Addr
+	if a, e := netip.ParseAddr(host); e == nil {
+		ips = []netip.Addr{a.Unmap()}
+	} else {
+		resolved, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+		if e != nil || len(resolved) == 0 {
+			return plain(ctx, network, endpoint)
+		}
+		ips = resolved
+	}
+	port, e := net.LookupPort(network, portStr)
+	if e != nil || port <= 0 || port > 65535 {
+		return plain(ctx, network, endpoint)
+	}
+	candidates := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if ip.IsLoopback() || !ip.IsGlobalUnicast() {
+			return plain(ctx, network, endpoint)
+		}
+		if (ip.Is4() && v4 > 0) || (!ip.Is4() && v6 > 0) {
+			candidates = append(candidates, ip)
+		}
+	}
+	if len(candidates) > 0 {
+		conn, _, dialErr := dialHappy(ctx, candidates, func(c context.Context, ip netip.Addr) (net.Conn, error) {
+			idx := v6
+			proto := network
+			if ip.Is4() {
+				idx = v4
+				if proto == "tcp" || proto == "udp" {
+					proto += "4"
+				}
+			} else if proto == "tcp" || proto == "udp" {
+				proto += "6"
+			}
+			return bindPhysical(c, idx, proto, netip.AddrPortFrom(ip, uint16(port)))
+		})
+		if dialErr == nil && conn != nil {
+			return conn, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return plain(ctx, network, endpoint)
+}
+
+// No IPC, authorization or network traffic. Repeat this check in Request and
+// Commit because the route table may change during the authorization dialog.
+func Preflight() error {
+	_, err := routes(0, Physical{})
+	return err
+}
+
+func (d *native) decodePath(link *C.lv_link, rev uint64) (Physical, error) {
+	p := Physical{revision: rev, V4: int(link.v4), V6: int(link.v6)}
+	for i := 0; i < int(link.count); i++ {
+		a, err := netip.ParseAddr(C.GoString(&link.dns[i][0]))
+		if err == nil {
+			p.DNS = append(p.DNS, a)
+		}
+	}
+	if err := p.resolverError(); err != nil {
+		return Physical{}, err
+	}
+	// An in-flight plan cannot open a new socket on a stale network.
+	p.Bind = func(ctx context.Context, index int, network string, ep netip.AddrPort) (net.Conn, error) {
+		if rev != d.revision.Load() {
+			return nil, pathChanged
+		}
+		select {
+		case <-d.lost:
+			return nil, Lost
+		default:
+		}
+		conn, err := bindPhysical(ctx, index, network, ep)
+		if err == nil && rev != d.revision.Load() {
+			conn.Close()
+			return nil, pathChanged
+		}
+		return conn, err
+	}
+	return p, nil
+}
+func (d *native) watchPath() {
+	defer close(d.lost)
+	var b [1]byte
+	for {
+		if n, err := d.notify.Read(b[:]); err != nil || n != 1 || b[0] != 1 {
+			return
+		}
+		d.revision.Add(1)
+		select {
+		case d.changes <- struct{}{}:
+		default:
+		}
+	}
+}
+func (d *native) Changes() <-chan struct{} { return d.changes }
+
+// Keep the original, authenticated lease. A path read does not create an
+// interface or write routes. Wait only for incomplete SystemConfiguration
+// snapshots; identity, routing conflict and ownership failures are terminal.
+func (d *native) Refresh(ctx context.Context) (Physical, error) {
+	var failure error = pathChanged
+	for {
+		select {
+		case <-ctx.Done():
+			return Physical{}, failure
+		case <-d.lost:
+			return Physical{}, Lost
+		case <-time.After(200 * time.Millisecond):
+		}
+		// A wake or an unreachable error may already have initiated this
+		// refresh. Consume any edge covered by the snapshot about to be read.
+		select {
+		case <-d.changes:
+		default:
+		}
+		rev := d.revision.Load()
+		var link C.lv_link
+		d.mu.Lock()
+		if d.peer == nil {
+			d.mu.Unlock()
+			return Physical{}, Lost
+		}
+		err := status(C.lv_refresh(d.peer, &link))
+		d.mu.Unlock()
+		if err == physicalPath || err == noResolvers {
+			failure = err
+			continue
+		}
+		if err != nil {
+			return Physical{}, err
+		}
+		p, err := d.decodePath(&link, rev)
+		if err != nil {
+			failure = err
+			continue
+		}
+		p.Local, err = d.verify(ctx, p)
+		if errors.Is(err, physicalPath) || errors.Is(err, dnsVerify) || errors.Is(err, incompleteRoutes) {
+			failure = err
+			continue
+		}
+		if err != nil {
+			return Physical{}, err
+		}
+		if ctx.Err() == nil && d.revision.Load() == rev {
+			return p, nil
+		}
+	}
 }

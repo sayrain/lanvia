@@ -47,6 +47,8 @@ diff -qr "$package/Lanvia.app" dist/Lanvia.app
 ```sh
 make GOPROXY=off test
 make GOPROXY=off components-test uninstall-test
+make GOPROXY=off offline-routes-test
+make GOPROXY=off offline-auth-test
 make GOPROXY=off native-test
 python3 tests/typography.py --captures
 make design-test
@@ -58,6 +60,8 @@ make GOPROXY=off release-check
 - 单独复测订阅可运行 `go test -mod=readonly -run 'TestSubscription|TestTrojan|TestFetchBoundaries' ./internal/catalog`。用模拟 DNS、本机 CONNECT 代理和临时 TLS 服务检查地址限制、请求内容、证书校验与重新导入。无需真实订阅或改动系统代理。
 - `make GOPROXY=off update-checks` 使用临时公钥测试版本、签名、重定向和文件保护。`make GOPROXY=off update-test` 依赖已构建的应用，运行独立的 GUI 更新演练。请与原生测试错开。`make update-verifier` 编译与产品共用下载及验证代码的工具。
 - 一般测试不要求数据库。要重放完整 SQL 验收，在执行 `make test` 前把 `LANVIA_TEST_PG_BIN` 指向本地 PostgreSQL 18 测试工具的绝对目录。使用独立临时实例、虚构凭据和 Unix 套接字，禁用数据库 TCP 监听。若未提供，该项明确显示跳过。测试不连接现有实例。本次从 [PostgreSQL 18.7 源码](https://www.postgresql.org/ftp/source/v18.7/) 构建，本地源码归档 SHA-256 为 `441dfae4280cae3e0425e5f876f80559fb0731c140f1aae22b3e5a54d0411bfd`。
+- `offline-auth-test` 在临时应用内运行签名内核，以本机回环 HTTPS 网关和虚拟凭据分别验证手机令牌及已发验证码。检查取消、错误后原窗重试、菜单提示、日志脱敏、隧道和注销。窗口仅离屏渲染，测试不激活应用，不注册网络服务。
+- `offline-routes-test` 需要已构建的应用和图形会话。在临时标识及独立 HOME 中驱动真实内核与 NSMenu，验证手选组、订阅 MATCH、局域网、未连接的公司范围、全局模式及服务提示。另在屏幕外的非激活面板用模拟订阅检查兼容明细、证书名单、确认启用、批量冲突预览、TCP 和 UDP 出口、例外移除和撤销。不开主窗口、不启用网络接管、不探测外网。`service-test` 另测动态配置快照、服务状态与匿名 XPC。
 - `native-test` 用临时标识和 `LANVIA_QA` 编译原生入口，复制刚构建的实际内核。模拟钥匙串、接管失败及睡眠通知，不安装或启动特权服务。需登录的图形会话。前台焦点检查要求屏幕未锁定。`make GOPROXY=off measure-test` 另测约两分钟的进程资源及持续传包。两者不要同时运行。`python3 tools/captures.py` 从 `.build/qa` 提取白名单内的模拟截图到本地文档，需先完整运行两种测试并在能容纳 150% 的屏幕上核对截图。
 - `make design-test` 通过真实无头 Chrome 操作原型和离线对照。`dmg` 生成仅本地临时签名的应用与只读镜像。`release-check` 校验实际二进制、独立性、本地文档链接、卷标志、挂载内容和签名。系统若提示 `hdiutil attach` 未来弃用，需按目标 SDK 验证迁移，当前测试环境命令仍可用。
 - 大负载基准命令为 `go test -mod=readonly -run '^$' -bench=. -benchmem -benchtime=1s -count=3 -cpu=1 ./internal/policy ./internal/observe`。漏洞检查可使用 `govulncheck -db file:///path/to/verified-go-vulndb ./...`，将路径换成已核对的离线数据库。见 [Go 漏洞管理](https://go.dev/doc/security/vuln/)。

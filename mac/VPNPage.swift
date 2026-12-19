@@ -12,31 +12,34 @@ struct VPNPage:View {
     private var connected:Bool {core.phase == .connected}
     var body:some View {
         if core.profiles.isEmpty {
-            EmptyState("lock.shield","添加企业 VPN","按需连接公司网络。VPN 断开后，所有目标继续按原有规则分流。","添加配置…"){nav.edit(.profile)}
+            EmptyState("lock.shield","添加企业 VPN","按需连接公司网络。外出也能同时访问国内外网与公司内网，支持随时热切 TUN 不掉线。","添加配置…"){nav.edit(.profile)}
         } else {
             ScrollView {
-                VStack(alignment:.leading,spacing:18) {
+                VStack(alignment:.leading,spacing:16) {
                     controls
-                    Hairline()
                     session
-                    Hairline()
                     scope
                 }.padding(.bottom,18)
             }
         }
     }
     var controls:some View {
-        VStack(alignment:.leading,spacing:16) {
+        VStack(alignment:.leading,spacing:14) {
             HStack(spacing:10) {
-                Image(systemName:connected ? "lock.shield.fill":"lock.shield").font(.system(size:25))
-                    .foregroundStyle(connected ? Ink.teal:Ink.soft).frame(width:32)
+                Image(systemName:connected ? "lock.shield.fill":"lock.shield").font(.system(size:22,weight:.medium))
+                    .foregroundStyle(connected ? Ink.teal:Ink.soft)
+                    .frame(width:38,height:38)
+                    .background((connected ? Ink.teal : Ink.soft).opacity(0.12),in:RoundedRectangle(cornerRadius:10,style:.continuous))
                 if core.profiles.count>1 && !core.isBusy {
                     ChoiceMenu("配置",selection:Binding(get:{core.current.id},set:{core.send("current",["id":$0])}),value:core.current.label) {
                         ForEach(core.profiles,id:\.id) {p in Text(p.label).tag(p.id) }
-                    }.frame(maxWidth:200)
-                } else {Text(profile.label).font(TypeScale.dialog.font).lineLimit(1).truncationMode(.middle).help(profile.label)}
-                StatusMark(core.phase.label,connected ? Ink.teal:core.phase == .off ? Ink.soft:Ink.amber)
-                if core.vpn.bool("test") && core.isBusy {Pill("测试登录")}
+                    }.frame(maxWidth:210)
+                } else {
+                    Text(profile.label).font(TypeScale.dialog.font).lineLimit(1).truncationMode(.middle).help(profile.label)
+                }
+                StatusMark(core.phaseLabel,connected ? Ink.teal:core.phase == .off ? Ink.soft:Ink.amber)
+                if core.vpn.bool("test") && core.isBusy {Pill("测试登录",Ink.blue)}
+                if connected {Pill("物理网卡已绑定 · 支持热切 TUN",Ink.teal)}
                 Spacer(minLength:0)
                 if core.phase == .otp {Button("取消"){core.send("disconnect")}}
                 if connected {Button("重新认证…"){nav.signIn(profile,"reconnect")}}
@@ -46,6 +49,7 @@ struct VPNPage:View {
                 }
                 VPNAction(profile:profile)
                 Menu {
+                    Button("输入凭据连接…"){nav.signIn(profile,"manual")}.disabled(core.isBusy)
                     Button("复制配置"){core.send("copyProfile",["id":profile.id])}.disabled(core.isBusy)
                     Button("编辑或删除…"){nav.edit(.profile,profile)}.disabled(core.isBusy)
                     Button("清除已存凭据…"){confirmed=true}.disabled(core.isBusy)
@@ -57,19 +61,36 @@ struct VPNPage:View {
                         }
                     }
             }
-            VStack(alignment:.leading,spacing:11) {
+            Hairline()
+            VStack(alignment:.leading,spacing:9) {
                 KeyValue("服务器",profile.string("gateway"))
                 KeyValue("认证方式",Format.auth(profile))
                 if profile.string("type")=="easyconnect" {
-                    KeyValue("证书验证",(profile.string("ca").isEmpty ? "系统信任库":"指定企业 CA")+" · 主机名校验 · TLS 1.2 及以上")
+                    let tlsText = profile.bool("legacyTLS") ? "登录 TLS 1.2+ · 数据隧道兼容 TLS 1.1" : "TLS 1.2 及以上"
+                    KeyValue("证书验证",(profile.string("ca").isEmpty ? "系统信任库":"指定企业 CA")+" · 主机名校验 · "+tlsText)
                 } else {
                     KeyValue("允许网段",profile.strings("allowed").joined(separator:"、"))
                 }
-            }.padding(.leading,43)
-            if !core.lastError.isEmpty { Hint(core.lastError,true) }
-            if core.vpn.bool("verified") { Hint("测试登录已通过。正式连接需重新认证，动态口令只能使用一次。") }
-            if connected && !core.networkActive {Hint("已建立 VPN 隧道，尚未接管应用流量。可在总览开启系统代理。",true)}
-        }.contextMenu {
+            }
+            if !core.lastError.isEmpty {
+                HStack(alignment:.firstTextBaseline,spacing:10) {
+                    Hint(core.lastError,true)
+                    if core.vpn.string("failure")=="tls" && profile.string("type")=="easyconnect" && !profile.bool("legacyTLS") && !core.isBusy {
+                        LinkButton("开启旧版隧道兼容…"){nav.edit(.profile,profile)}.fixedSize()
+                    }
+                }
+            }
+            if core.vpn.bool("verified") { Hint("测试登录已通过。正式连接需重新认证，请使用新口令或验证码。") }
+            if connected && !core.networkActive {Hint(NetworkSetup.connectedHint,true)}
+        }
+        .cardSurface(
+            fill: connected ? Ink.teal.opacity(0.06) : Ink.subtle,
+            border: connected ? Ink.teal.opacity(0.45) : Ink.stroke,
+            cornerRadius:12,
+            padding:15,
+            lineWidth: connected ? 1.2 : 1
+        )
+        .contextMenu {
             Button("编辑…"){nav.edit(.profile,profile)}.disabled(core.isBusy)
             Button("复制"){core.send("copyProfile",["id":profile.id])}.disabled(core.isBusy)
         }
@@ -77,18 +98,18 @@ struct VPNPage:View {
     var session:some View {
         let v=core.vpn
         let bytes=meter.snapshot.object("totals").object("exit:VPN")
-        return VStack(alignment:.leading,spacing:14) {
+        return VStack(alignment:.leading,spacing:12) {
             HStack {
                 GroupTitle("隧道状态")
                 Spacer()
-                LinkButton("查看连接",arrow:true){nav.connectionSearch="";nav.page = .connections}
+                LinkButton("查看实时连接",arrow:true){nav.connectionSearch="";nav.page = .connections}
             }
-            HStack(alignment:.top,spacing:12) {
-                Pair("连接时长",connected ? Format.elapsed(v.number("since")):"—")
-                Pair("虚拟 IP",connected ? v.string("address"):"—")
-                Pair("企业 DNS",connected ? v.strings("dns").joined(separator:"、"):"—")
-                Pair("今日下载",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("down")),Ink.blue)
-                Pair("今日上传",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("up")),Ink.teal)
+            HStack(alignment:.top,spacing:10) {
+                Pair("连接时长",connected ? Format.elapsed(v.number("since")):"—").cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:10,padding:11)
+                Pair("虚拟 IP",connected ? v.string("address"):"—").cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:10,padding:11)
+                Pair("企业 DNS",connected ? v.strings("dns").joined(separator:"、"):"—").cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:10,padding:11)
+                Pair("今日下载",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("down")),Ink.blue).cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:10,padding:11)
+                Pair("今日上传",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("up")),Ink.teal).cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:10,padding:11)
             }
         }
     }
@@ -102,12 +123,12 @@ struct VPNPage:View {
         let start = min(offset,rows.isEmpty ? 0:((rows.count-1)/limit)*limit)
         return VStack(alignment:.leading,spacing:12) {
             HStack {
-                GroupTitle("公司网络","本地 \(domains.count+networks.count) · 本次授权 \(grants.count)")
+                GroupTitle("公司网络范围","手动 \(domains.count+networks.count) · 本次授权 \(grants.count)")
                 Spacer()
                 FinderField("搜索域名、网段或协议",$search)
                 LinkButton("编辑范围"){nav.edit(.company)}
             }
-            Hint(connected ? "已连接时优先使用企业 VPN。网关授权范围内还会核对协议和端口。":"VPN 未连接，所有目标仍按原有规则处理。连接后会合并本次授权。")
+            Hint(connected ? "以下范围通过企业 VPN 访问，其余国内外网和局域网保持原有分流。":"VPN 未连接，公司规则暂未生效。内网按当前局域网配置处理，其他目标按现有规则分流。")
             if rows.isEmpty {
                 Text(search.isEmpty ? "暂无资源。可以手动添加公司域名和网段，或等待登录后网关下发。":"没有匹配的资源。")
                     .foregroundStyle(Ink.soft).padding(.vertical,28).frame(maxWidth:.infinity)

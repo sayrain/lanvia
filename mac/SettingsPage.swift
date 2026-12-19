@@ -11,7 +11,7 @@ private struct Setting<Content:View>:View {
     }
     var body:some View {
         let filter=nav.settingsSearch.clean
-        if filter.isEmpty || (title+" "+note).localizedCaseInsensitiveContains(filter) {
+        if filter.isEmpty || (filter.uppercased()=="TUN" ? title.contains("TUN"):(title+" "+note).localizedCaseInsensitiveContains(filter)) {
             HStack(spacing:20) {
                 VStack(alignment:.leading,spacing:3) {
                     Text(title).font(TypeScale.name.font)
@@ -25,12 +25,13 @@ private struct Setting<Content:View>:View {
 }
 
 private enum Confirmation:String,Identifiable {
-    case register,unregister,previous,undo,history,learned,clear,trim,proxy
+    case register,repair,unregister,previous,undo,history,learned,clear,trim,proxy
     var id:String {rawValue}
     var description:String {
         switch self {
-        case .register:return "注册 Lanvia 的特权网络服务？只在手动开启 TUN 时请求管理虚拟网卡、路由与 DNS。"
-        case .unregister:return "移除 Lanvia 的网络服务注册？下次使用 TUN 需要重新授权。"
+        case .register:return "允许 Lanvia 使用后台网络服务？服务仅在你开启 TUN 时管理虚拟网卡、路由和 DNS。设置完成后不会自动开启 TUN。"
+        case .repair:return "重新关联当前版本的网络服务？将移除旧服务并登记本版本，macOS 可能要求再次确认。不会自动开启 TUN。"
+        case .unregister:return "移除 Lanvia 的网络服务？下次使用 TUN 需要重新授权。"
         case .previous:return "回到上一次保存的本机配置？当前配置将成为上一版。"
         case .undo:return "撤销上一次配置修改？流量记录、登录项和已清理的凭据无法撤销。"
         case .history:return "停用统计存储并清除已保存与当前的流量记录？以后仅在本次运行中统计。"
@@ -42,8 +43,9 @@ private enum Confirmation:String,Identifiable {
     }
     var action:String {
         switch self{
-        case .register:return "注册服务"
-        case .unregister:return "取消注册"
+        case .register:return "设置服务"
+        case .repair:return "修复服务"
+        case .unregister:return "移除服务"
         case .history:return "停用并清除"
         case .clear,.learned:return "确认清除"
         case .previous,.proxy:return "恢复设置"
@@ -107,7 +109,7 @@ struct SettingsPage:View {
         .onChange(of:port){nav.unsavedPort=Int(port) != prefs.number("port")}
         .onDisappear{nav.unsavedPort=false}
         .confirmationDialog(prompt?.description ?? "确认修改？",isPresented:Binding(get:{prompt != nil},set:{if !$0 {prompt=nil}}),titleVisibility:.visible,presenting:prompt){value in
-            Button(value.action,role:value == .register || value == .proxy ? nil:.destructive){perform(value)}
+            Button(value.action,role:value == .register || value == .repair || value == .proxy ? nil:.destructive){perform(value)}
             Button("取消",role:.cancel){}
         }
     }
@@ -126,6 +128,20 @@ struct SettingsPage:View {
                 Text("深色").tag("dark")
             }.pickerStyle(.segmented).labelsHidden()
         }
+        Setting("界面缩放","主窗口、所有弹窗、独立认证窗与菜单栏面板同步等比例缩放（⌘+ / ⌘− / ⌘0）。"){
+            let steps=core.zoom.availableSteps
+            Picker("界面缩放",selection:Binding(get:{core.zoom.percent},set:{core.zoom.setLevel($0)})){
+                ForEach(steps,id:\.self) { level in
+                    Text("\(level)%").tag(level)
+                }
+            }.pickerStyle(.segmented).labelsHidden().disabled(!core.ready || core.recovery)
+        }
+        Setting("菜单栏面板样式","控制中心面板支持一键切换代理、VPN 与常用节点；也可切回经典原生菜单。"){
+            Picker("菜单栏样式",selection:Binding(get:{prefs.bool("classicMenu")},set:{core.setPreference("classicMenu",$0)})){
+                Text("控制中心").tag(false)
+                Text("经典菜单").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().disabled(prefs.bool("hideMenu"))
+        }
         Setting("登录时启动","启动时不自动接管网络或登录 VPN。"+(core.loginStatus=="missing" ? "请从应用程序目录启动后检查。":"登录项"+Format.service(core.loginStatus)+"。")) {
             Toggle("登录时启动",isOn:Binding(get:{["enabled","approval"].contains(core.loginStatus)},set:{core.setLogin($0)})).labelsHidden().selectStyle()
         }
@@ -134,23 +150,53 @@ struct SettingsPage:View {
         Setting("显示实时网速","在菜单栏显示每秒下载和上传，隐藏窗口后仍每秒采样。"){toggle("showRate").disabled(prefs.bool("hideMenu"))}
         Setting("显示 VPN 状态文字","在菜单栏图标旁显示连接状态。"){toggle("showVPN").disabled(prefs.bool("hideMenu"))}
         Setting("全局快捷键","⌃⌥⌘L 打开主窗口。"+(core.hotkeyActive ? "当前可用。":prefs.bool("hotkey") ? "注册失败，请检查冲突。":"默认关闭。")){toggle("hotkey")}
-        Setting("本机通知","VPN 或 TUN 中断、到期前 7 天或套餐剩余不超过 10% 时提醒。"+Format.service(core.alertStatus)) {
+        Setting("本机通知","VPN 或 TUN 中断、到期前 7 天或套餐剩余不超过 10% 时提醒。"+(prefs.bool("alerts") ? "通知权限"+Format.service(core.alertStatus)+"。":"通知已关闭。")) {
             Toggle("允许本机提醒",isOn:Binding(get:{prefs.bool("alerts")},set:{core.setAlerts($0)})).labelsHidden().selectStyle()
         }
     }
     @ViewBuilder var network:some View {
         heading("网络接管")
-        Setting("TUN 网络服务","状态 · "+Format.service(core.serviceState)+"。启用 TUN 需要系统授权。请先退出其他 TUN，注册本身不会接管流量。"){
-            HStack {
-                IconButton("arrow.clockwise","重新检查"){inspect()}
-                if ["enabled","approval"].contains(core.serviceState) {
-                    Button("取消注册…"){prompt = .unregister}.disabled(core.tun || core.tunChanging)
-                } else {
-                    Button("注册网络服务…"){prompt = .register}.disabled(core.tun || core.tunChanging)
+        Setting("TUN 网络服务",core.serviceSummary){
+            HStack(spacing:12) {
+                if core.networkServiceChanging {ProgressView().controlSize(.small)}
+                else {
+                    switch core.serviceState {
+                    case "absent":Button("设置服务…"){prompt = .register}.buttonStyle(PrimaryButtonStyle())
+                    case "approval":Button("打开登录项与扩展…"){core.openLoginItems()}.buttonStyle(PrimaryButtonStyle())
+                    case "enabled":
+                        if core.canRepairService {Button("修复服务…"){prompt = .repair}.buttonStyle(PrimaryButtonStyle())}
+                        else {StatusMark("已就绪",Ink.teal)}
+                    default: EmptyView()
+                    }
+                    LinkButton("重新检查"){core.refreshService()}
+                    if ["enabled","approval"].contains(core.serviceState) {
+                        Menu {
+                            Button("移除网络服务…",role:.destructive){prompt = .unregister}
+                                .disabled(core.tun || core.tunChanging)
+                        } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden).fixedSize().accessibilityLabel("网络服务选项")
+                    }
                 }
+            }.disabled(core.tunChanging)
+        }
+        if !core.tunnelIssue.isEmpty {
+            Setting("上次 TUN 异常",core.tunnelIssue) {
+                LinkButton("查看诊断"){nav.test(online:true)}
             }
         }
-        Setting("系统代理转发端口","默认 0 自动分配。可指定 1024–65535。当前"+(core.proxy.isEmpty ? "未监听。":"监听 "+core.proxy+"，下次开启时生效。")){
+        Setting("连接企业 VPN 时自动开启接管","VPN 连接成功后若未开启接管，优先免密启用已就绪的 TUN，否则启用系统代理。"){
+            toggle("autoTakeover")
+        }
+        Setting("代理启用 IPv6","默认关闭（锁定经代理节点固定 IPv4 出口），可防止机场 IPv6 随机池导致出口 IP 频繁漂移触发风控。不影响局域网、国内直连与企业 VPN。"){
+            toggle("proxyIPv6")
+        }
+        Setting("节点测速方式","首跳握手仅测量节点连接耗时；HTTP 204 通过节点隧道实测端到端真延迟。"){
+            Picker("测速方式",selection:Binding(get:{prefs.string("probeMode")=="url-test" ? "url-test":"first-hop"},set:{core.setPreference("probeMode",$0)})){
+                Text("首跳握手").tag("first-hop")
+                Text("HTTP 204").tag("url-test")
+            }.pickerStyle(.segmented).labelsHidden()
+        }
+        Setting("系统代理转发端口","默认 0 优先使用 7890（占用时自动顺延）。可指定 1024–65535。当前"+(core.proxy.isEmpty ? "未监听。":"监听 "+core.proxy+"，下次开启时生效。")){
             HStack {
                 TextField("0",text:$port).frame(width:84)
                 Button("保存"){
@@ -203,7 +249,8 @@ struct SettingsPage:View {
         }
         Setting("回滚配置","只能回滚已保存的配置。请先断开 VPN 并等待正在执行的任务完成。"){
             HStack {
-                Button("撤销修改…"){prompt = .undo}.disabled(locked || !core.state.bool("canUndo"))
+                if !core.state.string("undoStrict").isEmpty {CertificateUndoButton()}
+                else {Button("撤销修改…"){prompt = .undo}.disabled(locked || !core.state.bool("canUndo"))}
                 Button("恢复上一版…"){prompt = .previous}.disabled(locked || !core.state.bool("persistent"))
             }
         }
@@ -238,6 +285,7 @@ struct SettingsPage:View {
     private func perform(_ value:Confirmation){
         switch value {
         case .register:core.manageNetworkService(register:true)
+        case .repair:core.manageNetworkService(register:true,repair:true)
         case .unregister:core.manageNetworkService(register:false)
         case .previous:core.send("previous")
         case .undo:core.send("undo")
@@ -254,13 +302,14 @@ struct Shortcuts:View {
     var body:some View {
         VStack(alignment:.leading,spacing:16) {
             EditorHeader(icon:"keyboard",title:"键盘快捷键",subtitle:"也可以在「前往」菜单中切换页面。")
-            KeyValue("⌘1 到 ⌘9","按侧栏顺序打开页面")
+            KeyValue("⌘1 到 ⌘9","按「前往」菜单快速切换各页面")
+            KeyValue("⇧⌘C","一键复制终端代理环境变量（http_proxy / all_proxy）")
             KeyValue("⌘F","搜索当前页")
             KeyValue("⌘,","打开设置")
-            KeyValue("⌘+ / ⌘−","等比放大或缩小界面")
-            KeyValue("⌘0","恢复 100%，也可从「窗口」菜单选择比例")
+            KeyValue("⌘+ / ⌘−","全应用等比放大或缩小（80%–150%）")
+            KeyValue("⌘0","恢复 100%，也可在设置或「窗口」菜单选择比例")
             KeyValue("⌘W","关闭窗口，在后台继续运行")
-            KeyValue("⌘Q","退出并释放网络接管")
+            KeyValue("⌘Q","退出并自动释放网络接管")
             KeyValue("⌃⌥⌘L","打开主窗口，需在设置中启用")
             KeyValue("⏎ / Esc","提交或取消口令验证")
             HStack {Spacer();Button("完成"){nav.dismiss()}.keyboardShortcut(.cancelAction)}
@@ -274,14 +323,11 @@ struct LocalHelp:View {
     var body:some View {
         VStack(alignment:.leading,spacing:15) {
             EditorHeader(icon:"questionmark.circle",title:"Lanvia 使用帮助",subtitle:"版本 "+Brand.version+" · Apple Silicon")
-            KeyValue("接管流量","在「订阅」导入配置。支持系统代理的应用可用系统代理，SSH 等应用可用 TUN。请先关闭其他软件的网络接管。")
-            KeyValue("分流预览","总览按示例地址预计出口。点击「查域名或 IP」测试自己的地址，点击「实际连接」核对正在使用的节点。")
-            KeyValue("公司网络","在「企业 VPN」配置网关和公司范围。连接后匹配的目标走 VPN，断开后按普通规则处理，可能经过订阅节点。")
-            KeyValue("动态口令","网关要求时再输入手机上的口令。回车提交，Esc 取消。测试后正式连接请等待新口令。")
-            KeyValue("应用更新","将应用放在可写的「应用程序」目录。启动时自动检查，有新版且空闲时安装并重启。可在「设置」中关闭。")
-            KeyValue("调整大小","在「窗口」菜单选择缩放比例，⌘0 恢复实际大小。")
-            Hairline()
-            KeyValue("问题反馈","在「日志诊断」查看事件并导出脱敏日志。反馈前请核对内容，仅提供版本、复现步骤和错误码。Lanvia 不会自动上传。")
+            KeyValue("接管流量","启用后台网络服务后，系统代理与 TUN 均支持免密秒切且可独立或同时开启。外出连上公司 VPN 时也支持随时热切 TUN 不掉线。")
+            KeyValue("四路协同","总览直观展示国外网站、国内网站、局域网与公司网络（企业 VPN）四路状态，支持在卡片内直接切换国外出口或连断公司 VPN。")
+            KeyValue("菜单栏控制中心","点击菜单栏图标展开毛玻璃控制中心，快速切换系统代理、TUN、模式、常用节点与企业 VPN；右键或在设置中可切换经典菜单。")
+            KeyValue("全应用等比缩放","支持 80%–150% 六档等比例缩放（⌘+ / ⌘− / ⌘0），主窗口、全部弹窗、独立认证窗与菜单栏面板同步缩放。")
+            KeyValue("问题反馈","在「网络活动 → 日志诊断」查看事件并导出脱敏日志。Lanvia 不收集遥测，不会自动上传。")
             HStack {
                 Button("查看日志"){nav.dismiss();nav.show(.logs)}
                 Spacer()

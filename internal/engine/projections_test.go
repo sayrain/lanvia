@@ -48,7 +48,7 @@ rules:
   - DOMAIN-SUFFIX,google.com,Choose
   - DOMAIN-SUFFIX,corp.test,Choose
   - DOMAIN-SUFFIX,baidu.com,REJECT
-  - IP-CIDR,192.168.1.0/24,first,no-resolve
+  - IP-CIDR,192.168.0.0/24,first,no-resolve
   - MATCH,DIRECT`
 	token := apply(command{Op: "previewFile", Name: "fixture", Text: sample}).(event)["token"].(string)
 	apply(command{Op: "applyPreview", ID: token})
@@ -56,7 +56,10 @@ rules:
 	a, b := parsed.Nodes[0].ID, parsed.Nodes[1].ID
 	assertPath(0, "international", international, a)
 	assertPath(1, "domestic", "www.baidu.com", policy.Block)
-	assertPath(2, "lan", "192.168.1.1", a)
+	// A provider IP rule cannot change a device on the current LAN.
+	assertPath(2, "lan", "192.168.0.1", policy.Direct)
+	apply(command{Op: "localRules", Rules: []policy.Rule{{ID: "pinned", Kind: "IP", Value: "192.168.0.1", Target: a, NoResolve: true}}})
+	assertPath(2, "lan", "192.168.0.1", a)
 	apply(command{Op: "choose", ID: parsed.Groups[0].ID, Selected: b})
 	apply(command{Op: "company", Domains: []string{"corp.test"}})
 	assertPath(0, "international", international, b)
@@ -67,5 +70,5 @@ rules:
 	assertPath(3, "company", "10.0.0.1", policy.Direct)
 	apply(command{Op: "mode", Mode: "direct"})
 	assertPath(1, "domestic", "www.baidu.com", policy.Direct)
-	assertPath(2, "lan", "192.168.1.1", policy.Direct)
+	assertPath(2, "lan", "192.168.0.1", policy.Direct)
 }

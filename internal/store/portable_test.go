@@ -147,7 +147,8 @@ func TestAppearanceAndVisibilityRecovery(t *testing.T) {
 
 func TestFeedFileCanOnlyAppendDisabled(t *testing.T) {
 	source := Default()
-	feed := catalog.Feed{ID: ID(), Name: "Selected", URL: "https://provider.example/token", Text: "proxies: [{name: Demo, type: trojan, server: host.example, port: 443, password: demo-secret}]", Enabled: true, Interval: 24}
+	feed := catalog.Feed{ID: ID(), Name: "Selected", URL: "https://provider.example/token", Text: "proxies: [{name: Demo, type: trojan, server: host.example, port: 443, password: demo-secret, skip-cert-verify: true}]", Enabled: true, Interval: 24}
+	feed.StrictTLS = true
 	if err := feed.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -166,6 +167,12 @@ func TestFeedFileCanOnlyAppendDisabled(t *testing.T) {
 		t.Fatal("clobbered local settings", err)
 	}
 	f := merged.Feeds[1]
+	if !f.StrictTLS || f.RequestedSkip != 1 {
+		t.Fatal("lost explicit strict verification on encrypted export")
+	}
+	if f.Skipped != 0 || len(f.Issues) != 1 || f.Issues[0] != feed.Issues[0] {
+		t.Fatal("missing compatibility detail after subscription restore")
+	}
 	if f.ID == feed.ID || f.URL != feed.URL || f.Enabled || f.Interval != 0 || f.Parsed.Nodes[0].Password != "demo-secret" {
 		t.Fatal("invalid clone")
 	}

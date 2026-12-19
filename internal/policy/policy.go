@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/idna"
@@ -34,13 +35,15 @@ type Rule struct {
 	Source    string `json:"source,omitempty"`
 }
 type Config struct {
-	Scene    string         `json:"scene"`
-	Mode     string         `json:"mode"`
-	Selected string         `json:"selected,omitempty"`
-	Domains  []string       `json:"domains,omitempty"`
-	Networks []string       `json:"networks,omitempty"`
-	Local    []Rule         `json:"local,omitempty"`
-	Learned  []vpn.Resource `json:"learned,omitempty"`
+	LAN        *LANConfig     `json:"lan,omitempty"`
+	Scene      string         `json:"scene"`
+	Mode       string         `json:"mode"`
+	Selected   string         `json:"selected,omitempty"`
+	Domains    []string       `json:"domains,omitempty"`
+	Networks   []string       `json:"networks,omitempty"`
+	Local      []Rule         `json:"local,omitempty"`
+	Exceptions []Exception    `json:"exceptions,omitempty"`
+	Learned    []vpn.Resource `json:"learned,omitempty"`
 }
 type Destination struct {
 	Resolved bool       `json:"-"`
@@ -64,18 +67,23 @@ type entry struct {
 	rule     Rule
 	prefix   netip.Prefix
 	last     netip.Addr
+	portFrom uint16
+	portTo   uint16
 	resource *vpn.Resource
 }
 type Table struct {
+	scope                 lanScope
+	lan                   LocalDNS
 	ordinary              ruleIndex
 	protection            protectionIndex
 	scene, mode, selected string
 	protected             []entry
 	rules                 []entry
 	localCount            int
+	usesSelection         bool
 	localRules, subRules  ruleIndex
-	Warnings              []string
 	shadow                map[int]int
+	exceptions            boundExceptions
 }
 
 var dots = strings.NewReplacer("。", ".", "．", ".", "｡", ".")
@@ -170,8 +178,33 @@ func parse(r Rule) (entry, error) {
 			return e, BadRule
 		}
 		r.Value = "CN"
-	case "DOMAIN-KEYWORD", "PROCESS-NAME":
+	case "DOMAIN-KEYWORD", "PROCESS-NAME", "PROCESS-PATH":
 		r.Value = strings.ToLower(r.Value)
+	case "NETWORK":
+		v := strings.ToLower(r.Value)
+		if v != "tcp" && v != "udp" {
+			return e, BadRule
+		}
+		r.Value = v
+	case "DST-PORT":
+		a, b, hasRange := strings.Cut(r.Value, "-")
+		from, err := strconv.ParseUint(strings.TrimSpace(a), 10, 16)
+		if err != nil || from == 0 {
+			return e, BadRule
+		}
+		to := from
+		if hasRange {
+			to, err = strconv.ParseUint(strings.TrimSpace(b), 10, 16)
+			if err != nil || to < from {
+				return e, BadRule
+			}
+		}
+		e.portFrom, e.portTo = uint16(from), uint16(to)
+		if from == to {
+			r.Value = strconv.FormatUint(from, 10)
+		} else {
+			r.Value = strconv.FormatUint(from, 10) + "-" + strconv.FormatUint(to, 10)
+		}
 	case "MATCH":
 		r.Value = ""
 	default:
@@ -188,7 +221,11 @@ func Compile(c Config, sub []Rule) (*Table, error) {
 	if len(c.Local)+len(sub) > 150000 || len(c.Domains)+len(c.Networks)+len(c.Learned) > 32768 {
 		return nil, BadRule
 	}
-	t := &Table{scene: c.Scene, mode: c.Mode, selected: c.Selected}
+	scope, err := compileLAN(c.LAN)
+	if err != nil {
+		return nil, err
+	}
+	t := &Table{scope: scope, scene: c.Scene, mode: c.Mode, selected: c.Selected}
 	add := func(kind, value, source string, resource *vpn.Resource) error {
 		e, err := parse(Rule{Kind: kind, Value: value, Source: source, Target: Enterprise})
 		if err != nil {
@@ -234,14 +271,15 @@ func Compile(c Config, sub []Rule) (*Table, error) {
 				continue
 			}
 			pos := len(t.protected) + 2 + len(t.rules)
+			// The built-in local network decision separates the two scopes.
+			if c.Scene == Follow && n == 1 {
+				pos++
+			}
 			if prev := prior.check(e, pos); prev != 0 {
 				if t.shadow == nil {
 					t.shadow = map[int]int{}
 				}
 				t.shadow[pos] = prev
-				if len(t.Warnings) < 128 {
-					t.Warnings = append(t.Warnings, r.ID)
-				}
 			}
 			if n == 0 {
 				t.localCount++
@@ -251,9 +289,23 @@ func Compile(c Config, sub []Rule) (*Table, error) {
 	}
 	if t.scene == Follow {
 		t.ordinary = indexRules(t.rules)
+		// A rule can explicitly request the saved exit. Do not advertise it
+		// as an override for unrelated subscriptions or shadowed rules.
+		if t.mode == "rule" {
+			t.usesSelection = t.ordinary.catchAll == len(t.rules)
+			for _, e := range t.rules[:min(t.localCount, t.ordinary.catchAll+1)] {
+				if e.rule.Target == Selected {
+					t.usesSelection = true
+					break
+				}
+			}
+		}
 	} else {
 		t.localRules = indexRules(t.rules[:t.localCount])
 		t.subRules = indexRules(t.rules[t.localCount:])
+	}
+	if err := t.bindExceptions(c.Exceptions); err != nil {
+		return nil, err
 	}
 	return t, nil
 }
@@ -276,14 +328,16 @@ func (e entry) matches(d Destination) bool {
 		return d.IP.IsValid() && d.IP.Compare(e.prefix.Addr()) >= 0 && d.IP.Compare(e.last) <= 0
 	case "PROCESS-NAME":
 		return d.Process == e.rule.Value
+	case "PROCESS-PATH":
+		return d.Process != "" && (d.Process == e.rule.Value || strings.HasSuffix(e.rule.Value, "/"+d.Process))
+	case "NETWORK":
+		return strings.EqualFold(d.Network, e.rule.Value)
+	case "DST-PORT":
+		return d.Port >= e.portFrom && d.Port <= e.portTo
 	case "MATCH":
 		return true
 	}
 	return false
-}
-func local(d Destination) bool {
-	return d.IP.IsLoopback() || d.IP.IsLinkLocalUnicast() || d.IP.IsLinkLocalMulticast() || d.IP.IsPrivate() ||
-		suffix(d.Host, "localhost") || suffix(d.Host, "local") || d.Host != "" && !strings.Contains(d.Host, ".")
 }
 func (t *Table) decide(res Decision, online bool) Decision {
 	if res.Target == Selected {
@@ -313,6 +367,44 @@ func (t *Table) decide(res Decision, online bool) Decision {
 func (e entry) action(order int) Decision {
 	return Decision{Source: e.rule.Source, Rule: strings.TrimSpace(e.rule.Kind + " " + e.rule.Value), Target: e.rule.Target, Order: order}
 }
+
+func (t *Table) UsesSelection() bool {
+	return t.mode == "global" || t.usesSelection
+}
+
+// Fallback reports the effective catch-all, without inventing a destination
+// that might itself match a domain, address, process or company rule.
+func (t *Table) Fallback(online bool) Decision {
+	order := len(t.protected) + 2
+	if t.mode != "rule" {
+		target := Direct
+		if t.mode == "global" {
+			target = Selected
+		}
+		if t.scene != Follow {
+			order += t.localCount
+		}
+		return t.decide(Decision{Source: "system", Rule: strings.ToUpper(t.mode), Target: target, Order: order + 1}, online)
+	}
+	if t.scene == Follow {
+		if i := t.ordinary.catchAll; i < len(t.rules) {
+			if i >= t.localCount {
+				order++ // LAN separates local and subscription rules.
+			}
+			return t.decide(t.rules[i].action(order+i), online)
+		}
+	} else if i := t.localRules.catchAll; i < t.localCount {
+		return t.decide(t.rules[i].action(order+i), online)
+	} else if i := t.subRules.catchAll; i < len(t.subRules.rules) {
+		return t.decide(t.subRules.rules[i].action(order+2+t.localCount+i), online)
+	}
+	target := Direct
+	if t.selected != "" {
+		target = Selected
+	}
+	return t.decide(Decision{Source: "system", Rule: "DEFAULT", Target: target, Order: order + 2 + len(t.rules)}, online)
+}
+
 func (t *Table) Match(dest Destination, online bool) Decision {
 	return t.MatchSession(dest, online, nil)
 }
@@ -330,38 +422,54 @@ func (t *Table) MatchSession(dest Destination, online bool, grants map[vpn.Resou
 	if decision, matched := t.company(d, online, grants); matched {
 		return decision
 	}
+	full := d
+	full.Host = t.LookupName(d.Host)
+	if full.Host != d.Host {
+		if decision, matched := t.company(full, online, grants); matched {
+			return decision
+		}
+	}
 	offset := len(t.protected)
 	if d.IP.IsLoopback() || suffix(d.Host, "localhost") {
 		return t.decide(Decision{Source: "system", Rule: "LOOPBACK", Target: Direct, Order: offset + 1}, online)
 	}
 	if t.scene == Follow && t.mode == "rule" {
-		// Keep every imported rule, including MATCH, ahead of built-in
-		// fallbacks. Never short-circuit a user's .cn exception.
-		i := t.ordinary.first(d)
+		// Local DNS and previously resolved private addresses scope the lookup.
+		// A subscription cannot claim a LAN name, even with a specific rule.
+		lan := t.local(d)
+		limit := len(t.rules)
+		if lan {
+			limit = t.localCount
+		}
+		i := t.ordinary.firstBefore(d, limit)
+		host := d.Host
+		if full.Host != d.Host {
+			if alt := t.ordinary.firstBefore(full, limit); alt >= 0 && (i < 0 || alt < i) {
+				i = alt
+				host = full.Host
+			}
+		}
 		provisional := i < 0 || i >= t.ordinary.resolveAt
-		needs := d.Host != "" && !d.IP.IsValid() && provisional && t.ordinary.resolveAt < len(t.rules)
+		needs := d.Host != "" && !d.IP.IsValid() && provisional && t.ordinary.resolveAt < limit
 		if i >= 0 {
-			result := t.decide(t.rules[i].action(offset+2+i), online)
+			order := offset + 2 + i
+			if i >= t.localCount {
+				order++
+			}
+			result := t.decide(t.applyException(t.rules[i].action(order), host), online)
 			result.NeedsIP = needs
 			return result
 		}
-		offset += 1 + len(t.rules)
-		result := Decision{Source: "system", NeedsIP: needs, Target: Direct}
-		switch {
-		case local(d):
-			result.Rule = "LAN"
-			result.Order = offset + 1
-		case domesticName(d.Host) || domesticIP(d.IP):
-			result.Rule = "DOMESTIC CN"
-			result.Order = offset + 2
-		default:
-			result.Rule = "DEFAULT"
-			result.Order = offset + 3
-			if t.selected != "" {
-				result.Target = Selected
-			}
+		if lan {
+			return t.decide(Decision{Source: "system", Rule: "LAN", Target: t.scope.target, Order: offset + 2 + t.localCount, NeedsIP: needs}, online)
 		}
-		return t.decide(result, online)
+		offset += 1 + len(t.rules)
+		if domesticName(d.Host) || domesticIP(d.IP) {
+			return t.decide(Decision{Source: "system", Rule: "DOMESTIC CN", Target: Direct, Order: offset + 2, NeedsIP: needs}, online)
+		}
+		result := t.Fallback(online)
+		result.NeedsIP = needs
+		return result
 	}
 	if t.mode == "rule" {
 		if i := t.localRules.first(d); i >= 0 {
@@ -373,15 +481,11 @@ func (t *Table) MatchSession(dest Destination, online bool, grants map[vpn.Resou
 	} else {
 		offset += 1 + t.localCount
 	}
-	if local(d) {
-		return t.decide(Decision{Source: "system", Rule: "LAN", Target: Direct, Order: offset + 1}, online)
+	if t.local(d) {
+		return t.decide(Decision{Source: "system", Rule: "LAN", Target: t.scope.target, Order: offset + 1}, online)
 	}
 	if t.mode != "rule" {
-		value := Direct
-		if t.mode == "global" {
-			value = Selected
-		}
-		return t.decide(Decision{Source: "system", Rule: strings.ToUpper(t.mode), Target: value, Order: offset + 2}, online)
+		return t.Fallback(online)
 	}
 	if domesticName(d.Host) || domesticIP(d.IP) {
 		return t.decide(Decision{Source: "system", Rule: "DOMESTIC CN", Target: Direct, Order: offset + 2}, online)
@@ -390,11 +494,7 @@ func (t *Table) MatchSession(dest Destination, online bool, grants map[vpn.Resou
 	if i := t.subRules.first(d); i >= 0 {
 		return t.decide(t.subRules.rules[i].action(offset+2+i), online)
 	}
-	fallback := Direct
-	if t.selected != "" {
-		fallback = Selected
-	}
-	return t.decide(Decision{Source: "system", Rule: "DEFAULT", Target: fallback, Order: offset + 2 + len(t.rules) - t.localCount}, online)
+	return t.Fallback(online)
 }
 func (t *Table) Rules() []Rule {
 	result := make([]Rule, 0, len(t.rules)+len(t.protected))
@@ -406,6 +506,9 @@ func (t *Table) Rules() []Rule {
 	return result
 }
 func Normalize(c *Config) {
+	if c.LAN == nil {
+		c.LAN = DefaultLAN()
+	}
 	if c.Scene == "" {
 		c.Scene = Personal
 	}

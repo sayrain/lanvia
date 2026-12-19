@@ -15,6 +15,7 @@ type ruleIndex struct {
 	afterResolve               prefixIndex
 	rules                      []entry
 	exact, suffixes, processes map[string]int
+	keywords                   keywordIndex
 	prefixes                   prefixIndex
 	other                      []int
 	catchAll                   int
@@ -83,6 +84,32 @@ func suffixFirst(m map[string]int, host string, best int) int {
 	}
 	return best
 }
+
+// A normalized hostname is bounded to 253 bytes. Grouping literal keywords
+// by byte length bounds a lookup by the host, even for very large lists.
+// The earliest rule wins regardless of substring length or position.
+type keywordIndex map[int]map[string]int
+
+func (k *keywordIndex) insert(word string, order int) {
+	if *k == nil {
+		*k = make(keywordIndex)
+	}
+	words := (*k)[len(word)]
+	insert(&words, word, order)
+	(*k)[len(word)] = words
+}
+
+func (k keywordIndex) first(host string, best int) int {
+	for size, words := range k {
+		for i := 0; i+size <= len(host); i++ {
+			if prev, ok := words[host[i:i+size]]; ok {
+				best = min(best, prev)
+			}
+		}
+	}
+	return best
+}
+
 func indexRules(list []entry) ruleIndex {
 	idx := ruleIndex{rules: list, catchAll: len(list), resolveAt: len(list)}
 	for i, e := range list {
@@ -94,6 +121,8 @@ func indexRules(list []entry) ruleIndex {
 			insert(&idx.exact, e.rule.Value, i)
 		case "DOMAIN-SUFFIX":
 			insert(&idx.suffixes, e.rule.Value, i)
+		case "DOMAIN-KEYWORD":
+			idx.keywords.insert(e.rule.Value, i)
 		case "PROCESS-NAME":
 			insert(&idx.processes, e.rule.Value, i)
 		case "IP-CIDR":
@@ -111,7 +140,12 @@ func indexRules(list []entry) ruleIndex {
 	return idx
 }
 func (idx *ruleIndex) first(d Destination) int {
-	best := idx.catchAll
+	return idx.firstBefore(d, len(idx.rules))
+}
+
+// LAN traffic only uses the local part of the ordered rule index.
+func (idx *ruleIndex) firstBefore(d Destination, limit int) int {
+	best := min(idx.catchAll, limit)
 	if v, ok := idx.exact[d.Host]; ok {
 		best = min(best, v)
 	}
@@ -119,6 +153,9 @@ func (idx *ruleIndex) first(d Destination) int {
 		best = min(best, v)
 	}
 	best = suffixFirst(idx.suffixes, d.Host, best)
+	if d.Host != "" && best > 0 {
+		best = idx.keywords.first(d.Host, best)
+	}
 	if d.Resolved {
 		best = idx.afterResolve.first(d.IP, best)
 	} else {
@@ -136,7 +173,7 @@ func (idx *ruleIndex) first(d Destination) int {
 			break
 		}
 	}
-	if best == len(idx.rules) {
+	if best == limit {
 		return -1
 	}
 	return best

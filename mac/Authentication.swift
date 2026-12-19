@@ -14,7 +14,7 @@ final class Authentication: NSObject, NSWindowDelegate {
     private var lastFrame:NSRect?
     private var naturalSize=NSSize.zero
     private var tick: Timer?
-    private var saved: (account: String, password: Data)?
+    private var saved: (account: String, password: Data, profile: Fields, newUsername: String?)?
     private(set) var promptCount = 0
     #if LANVIA_QA
     var qaPanel: NSPanel? {panel}
@@ -42,9 +42,24 @@ final class Authentication: NSObject, NSWindowDelegate {
         if panel != nil {raise();return}
         guard !loginPending,core.phase != .connecting,core.phase != .otp else {return}
         do {
-            let account=Vault.account(profile,username:profile.string("username"))
+            let username=profile.string("username")
+            let account=Vault.account(profile,username:username)
             let password=try Vault.get(account).flatMap{String(data:$0,encoding:.utf8)} ?? ""
-            let fields=AuthenticationForm(profile,action:action,password:password)
+            let isWireGuard = profile.string("type") == "wireguard"
+            let forceDialog = action == "manual"
+            let rpcAction = forceDialog ? "connect" : action
+            let lastCredentialFailure = core.phase == .error && ["password", "invalid", "unsupported"].contains(core.vpn.string("failure"))
+            // 已保存凭据且上次非凭据错误时直接静默一键直连，免去重复弹窗；
+            // 若上次账号密码失败或用户主动选择「输入凭据连接」，则弹出凭证窗供修改。
+            if !forceDialog && rpcAction == "connect" && !lastCredentialFailure && !profile.bool("automatic") && !password.isEmpty && (isWireGuard || !username.isEmpty) {
+                loginPending = true
+                core.issue = ""
+                core.send(rpcAction,["id":profile.id,"profile":profile,"name":username,"password":password,"seed":""]) { [weak self] result in
+                    if result["error"] != nil { self?.loginPending = false }
+                }
+                return
+            }
+            let fields=AuthenticationForm(profile,action:rpcAction,password:password)
             fields.accept={ [weak self] in self?.submitCredentials() }
             present(fields)
         } catch {core.issue=Message.text("keychain")}
@@ -57,8 +72,11 @@ final class Authentication: NSObject, NSWindowDelegate {
             core.issue=Message.text("stale")
             return
         }
-        let username=form.user.stringValue
-        let token=Vault.account(profile,username:username)
+        let username=form.user.stringValue.clean
+        let changedUser = form.accountLogin && username != profile.string("username")
+        var updatedProfile = profile
+        if changedUser { updatedProfile["username"] = username }
+        let token=Vault.account(updatedProfile,username:username)
         let remember=form.remember && form.canRemember
         if !remember && username==profile.string("username") {
             do {try Vault.remove(token)}
@@ -66,7 +84,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         }
         let password=form.secret.stringValue
         let seed=form.seed.stringValue
-        saved=remember ? (token,Data(password.utf8)):nil
+        saved=remember ? (token,Data(password.utf8),updatedProfile,changedUser ? username : nil):nil
         lastFrame=panel?.frame
         form.pending()
         loginPending=true
@@ -86,7 +104,12 @@ final class Authentication: NSObject, NSWindowDelegate {
         let submitting=loginPending
         if loginPending && (core.phase == .connected || core.vpn.bool("verified")) {
             if let saved {
-                do {try Vault.save(saved.password,account:saved.account)}
+                do {
+                    try Vault.save(saved.password,account:saved.account)
+                    if let newUser = saved.newUsername, !newUser.isEmpty, !core.isBusy {
+                        core.send("saveProfile", ["profile": saved.profile])
+                    }
+                }
                 catch {core.issue=Message.text("keychain")}
             }
             saved=nil
@@ -106,7 +129,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         guard id != 0,id != cancelledChallenge else {return}
         if id==challenge && panel != nil {updateHint();return}
         promptCount+=1
-        if let form,form.isToken,panel != nil {
+        if let form,form.isToken,form.delivered==core.awaitingMessage,panel != nil {
             challenge=id
             form.retry(core.lastError)
             updateHint()
@@ -114,19 +137,28 @@ final class Authentication: NSObject, NSWindowDelegate {
             return
         }
         challenge=id
-        let fields=AuthenticationForm(core.activeProfile,action:"code")
+        let fields=AuthenticationForm(core.activeProfile,action:"code",delivered:core.awaitingMessage)
         fields.message=core.lastError
+        fields.deliveryNote=core.vpn.string("deliveryNote")
         fields.accept={ [weak self] in self?.submitCode() }
+        fields.resend={ [weak self] in self?.resendCode() }
         present(fields)
         updateHint()
+        tick?.invalidate()
         tick=Timer.scheduledTimer(withTimeInterval:1,repeats:true) { [weak self] _ in
-            Task { @MainActor in self?.updateHint() }
+            Task { @MainActor in self?.onTick() }
         }
+    }
+    private func onTick() {
+        if let form, form.resendCooldown > 0 { form.resendCooldown -= 1 }
+        updateHint()
     }
     private func updateHint() {
         guard let form,form.isToken,!form.waiting else {return}
         let seconds=max(0,Int(ceil(Double(core.vpn.number("deadline"))/1000-Date().timeIntervalSince1970)))
         if form.remaining != seconds {form.remaining=seconds}
+        let note=core.vpn.string("deliveryNote")
+        if form.deliveryNote != note {form.deliveryNote=note}
     }
     private func present(_ fields:AuthenticationForm) {
         form=fields
@@ -172,6 +204,10 @@ final class Authentication: NSObject, NSWindowDelegate {
     }
     func raise() {
         guard let panel,let form else {return}
+        #if LANVIA_QA
+        // The offline fixture lays out the real panel without activating the app.
+        if NSApp.activationPolicy() == .prohibited {return}
+        #endif
         panel.makeKeyAndOrderFront(nil)
         if form.initial.isEnabled {panel.makeFirstResponder(form.initial)}
         // An explicit sign-in can start from the status item with no Dock presence.
@@ -189,6 +225,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         form?.clearSecrets()
         form?.accept=nil
         form?.cancel=nil
+        form?.resend=nil
         panel?.close()
         panel=nil
         form=nil
@@ -199,13 +236,34 @@ final class Authentication: NSObject, NSWindowDelegate {
         guard let form,form.isToken,!form.waiting,challenge != 0 else {return}
         let id=challenge
         let input=form.secret.stringValue
+        let delivered=form.delivered
         form.pending()
         core.send("code",["challenge":id,"code":input]) { [weak self] result in
             guard let self,challenge==id,result["error"] != nil else {return}
             let error=result.string("error")
-            self.form?.retry(error=="invalid" ? "请检查口令格式，再输入一次。":Message.text(error))
+            self.form?.retry(Message.codeInput(error,delivered:delivered))
             updateHint()
             raise()
+        }
+    }
+    private func resendCode() {
+        guard let form, form.isToken, form.delivered, !form.waiting, !form.resending, form.resendCooldown == 0, challenge != 0 else { return }
+        let id = challenge
+        form.resending = true
+        form.message = ""
+        form.resendNote = ""
+        core.send("resendCode", ["challenge": id]) { [weak self] result in
+            guard let self, self.challenge == id, let form = self.form else { return }
+            form.resending = false
+            if let error = result["error"] as? String {
+                form.message = Message.text(error)
+                if error == "resend_limited" { form.resendCooldown = 30 }
+            } else {
+                form.deliveryNote = ""
+                form.resendNote = "已向网关请求重新发送验证码，请查收最新消息。"
+                form.resendCooldown = 60
+                self.updateHint()
+            }
         }
     }
     @objc func cancelAuth() {

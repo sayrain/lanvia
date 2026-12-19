@@ -9,8 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"lanvia/internal/capture"
 	"lanvia/internal/catalog"
 	"lanvia/internal/forward"
+	"lanvia/internal/observe"
 	"lanvia/internal/policy"
 	"lanvia/internal/store"
 	"lanvia/internal/vpn"
@@ -23,6 +25,22 @@ func (e *Engine) handle(c command) (any, error) {
 	if e.first {
 		return nil, store.Locked
 	}
+	// Only the native shell supplies physical-service DNS metadata. Do not
+	// persist network changes or invalidate an approved import/undo token.
+	if c.Op == "localDNS" {
+		dns := c.LocalDNS.Clean()
+		if !dns.Equal(e.localDNS) {
+			old := e.localDNS
+			e.localDNS = dns
+			next, err := e.compile(e.doc)
+			if err != nil {
+				e.localDNS = old
+				return nil, err
+			}
+			e.router.Install(next)
+		}
+		return nil, nil
+	}
 	if e.recovered && !slices.Contains([]string{"company", "suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "logs", "export", "disconnect", "clear"}, c.Op) {
 		return nil, store.Review
 	}
@@ -31,15 +49,30 @@ func (e *Engine) handle(c command) (any, error) {
 	}
 	active, _ := e.vpn.Snapshot()
 	busy := active.Phase == "connected" || active.Phase == "otp" || active.Phase == "connecting"
-	if e.tunChanging && !(c.Op == "proxy" && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect"}, c.Op) {
+	handshaking := active.Phase == "otp" || active.Phase == "connecting"
+	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect"}, c.Op) {
 		return nil, vpn.Busy
 	}
 	switch c.Op {
+	case "tunPreflight":
+		if handshaking || e.session != nil {
+			return nil, vpn.Busy
+		}
+		// Read-only. Check for another TUN before asking for system rights.
+		err := capture.Preflight()
+		e.tunFailure = ""
+		if err != nil {
+			e.tunFailure = safeError(err)
+			e.book.Log("system", "error", e.tunFailure)
+		}
+		return nil, err
 	case "tun":
-		if busy || len(e.running) > 0 {
+		if handshaking {
 			return nil, vpn.Busy
 		}
 		return nil, e.switchTUN(c)
+	case "sysProxy":
+		return nil, e.switchSysProxy(c)
 	case "view":
 		if !c.Query.Valid() {
 			return nil, store.Invalid
@@ -124,6 +157,11 @@ func (e *Engine) handle(c command) (any, error) {
 		return nil, nil
 	case "wake":
 		e.book.Log("system", "info", "wake")
+		// Dynamic Store notifications can be coalesced while asleep.
+		// Only a still-active, authenticated session may refresh on wake.
+		if e.session != nil && e.session.Changes() != nil {
+			e.refreshTUN(afterWake)
+		}
 		e.vpn.Wake()
 		return nil, nil
 	case "disconnect":
@@ -131,13 +169,31 @@ func (e *Engine) handle(c command) (any, error) {
 		return nil, nil
 	case "code":
 		return nil, e.vpn.Submit(c.Challenge, c.Code)
+	case "resendCode":
+		tag := command{Op: c.Op, Ticket: c.Ticket}
+		serial := c.Challenge
+		go func() {
+			err := e.vpn.Resend(e.ctx, serial)
+			e.publish(func(e *Engine) { e.reply(tag, err, nil) })
+		}()
+		return nil, deferred
 	case "match":
 		return e.inspectMatch(c.Destination), nil
 	case "rulePage":
 		return e.rulePage(c.Query)
+	case "previewExceptions":
+		return e.previewExceptions(c)
+	case "reviewExceptionChanges":
+		trial := e.doc.Clone()
+		return e.reviewChanges(c, &trial)
 	case "rules":
 		return e.router.Plan().Table.Rules(), nil
 	case "close":
+		if c.Connection == 0 && c.On {
+			e.book.DropIf(func(observe.Entry) bool { return true })
+			e.traffic()
+			return nil, nil
+		}
 		if !e.book.Close(c.Connection) {
 			return nil, forward.Unavailable
 		}
@@ -171,6 +227,26 @@ func (e *Engine) handle(c command) (any, error) {
 		return e.diagnose(c)
 	case "previewRules":
 		return e.previewRouting(c.Text)
+	case "reviewTLS":
+		if c.Generation != e.generation {
+			return nil, vpn.Stale
+		}
+		i := e.doc.Feed(c.ID)
+		q := c.Query
+		if i < 0 || q.Offset < 0 || q.Offset > 10000 || q.Limit < 1 || q.Limit > 100 {
+			return nil, store.Invalid
+		}
+		names := make([]string, 0, q.Limit)
+		count := 0
+		for _, n := range e.doc.Feeds[i].Parsed.Nodes {
+			if n.Insecure {
+				if count >= q.Offset && len(names) < q.Limit {
+					names = append(names, n.Name)
+				}
+				count++
+			}
+		}
+		return event{"names": names, "count": count, "generation": e.generation}, nil
 	case "previewFile":
 		f := catalog.Feed{ID: store.ID(), Name: c.Name, Text: c.Text, Enabled: true}
 		if c.ID != "" {
@@ -252,6 +328,18 @@ func (e *Engine) handle(c command) (any, error) {
 	case "mode":
 		d.Policy.Mode = c.Mode
 		reset = true
+	case "lan":
+		if c.LAN == nil {
+			return nil, store.Invalid
+		}
+		if c.Generation != e.generation {
+			return nil, vpn.Stale
+		}
+		d.Policy.LAN = c.LAN.Clone()
+		d.Policy.LAN.Networks = clean(c.LAN.Networks)
+		d.Policy.LAN.Domains = clean(c.LAN.Domains)
+		d.Policy.LAN.Bypass = clean(c.LAN.Bypass)
+		reset = true
 	case "company":
 		d.Policy.Scene = policy.Follow
 		d.Policy.Domains = clean(c.Domains)
@@ -269,6 +357,12 @@ func (e *Engine) handle(c command) (any, error) {
 		}
 		reset = true
 		returnValue = len(d.Policy.Local)
+	case "applyExceptions", "removeExceptions":
+		if _, err := e.reviewChanges(c, &d); err != nil {
+			return nil, err
+		}
+		returnValue = len(c.IDs)
+		reset = true
 	case "editRule":
 		if err := e.editRule(c, &d); err != nil {
 			return nil, err
@@ -339,6 +433,14 @@ func (e *Engine) handle(c command) (any, error) {
 			d.Feeds[i] = f
 		} else {
 			d.Feeds = append(d.Feeds, f)
+			// Adopt the subscription's safe runtime settings on first import only;
+			// later refreshes must not clobber the user's mode or port choice.
+			if f.Parsed.Mode != "" {
+				d.Policy.Mode = f.Parsed.Mode
+			}
+			if f.Parsed.Port > 0 {
+				d.Preferences.Port = f.Parsed.Port
+			}
 		}
 		if d.Policy.Selected == "" {
 			d.Policy.Selected = f.Parsed.Nodes[0].ID
@@ -351,6 +453,24 @@ func (e *Engine) handle(c command) (any, error) {
 		}
 		returnValue = f.ID
 		reset = true
+	case "strictFeedTLS":
+		if c.Generation != e.generation {
+			return nil, vpn.Stale
+		}
+		i := d.Feed(c.ID)
+		if i < 0 || !c.On || d.Feeds[i].StrictTLS || d.Feeds[i].RequestedSkip == 0 {
+			return nil, store.Invalid
+		}
+		if e.running[c.ID] {
+			return nil, vpn.Busy
+		}
+		for _, n := range d.Feeds[i].Parsed.Nodes {
+			if n.Insecure && e.running[n.ID] {
+				return nil, vpn.Busy
+			}
+		}
+		d.Feeds[i].StrictTLS = true
+		reset = true
 	case "deleteFeed", "editFeed", "copyFeed", "enableFeed":
 		i := d.Feed(c.ID)
 		if i < 0 || e.running[c.ID] {
@@ -359,6 +479,7 @@ func (e *Engine) handle(c command) (any, error) {
 		f := d.Feeds[i]
 		switch c.Op {
 		case "deleteFeed":
+			d.Policy.Exceptions = slices.DeleteFunc(d.Policy.Exceptions, func(x policy.Exception) bool { return x.Feed == f.ID })
 			for _, n := range f.Parsed.Nodes {
 				delete(d.Stars, n.ID)
 			}
@@ -403,10 +524,15 @@ func (e *Engine) handle(c command) (any, error) {
 			"history": &p.History, "port": &p.Port, "alerts": &p.Alerts,
 			"hideDock": &p.HideDock, "hideMenu": &p.HideMenu, "showRate": &p.ShowRate,
 			"showVPN": &p.ShowVPN, "hotkey": &p.Hotkey, "appearance": &p.Appearance,
+			"probeMode": &p.ProbeMode, "autoTakeover": &p.AutoTakeover, "classicMenu": &p.ClassicMenu,
+			"proxyIPv6": &p.ProxyIPv6,
 		}
 		dst, ok := fields[c.Name]
 		if !ok || bytes.Equal(bytes.TrimSpace(c.Value), []byte("null")) || json.Unmarshal(c.Value, dst) != nil {
 			return nil, store.Invalid
+		}
+		if c.Name == "proxyIPv6" {
+			reset = true
 		}
 		if c.Name == "zoom" {
 			// Presentation only. Do not interrupt a live preview, invalidate
@@ -429,6 +555,9 @@ func (e *Engine) handle(c command) (any, error) {
 			return nil, nil
 		}
 	case "preferences":
+		if c.Preferences.ProxyIPv6 != e.doc.Preferences.ProxyIPv6 {
+			reset = true
+		}
 		d.Preferences = c.Preferences
 	case "restore", "previous", "undo":
 		if busy || len(e.running) > 0 {
@@ -441,7 +570,25 @@ func (e *Engine) handle(c command) (any, error) {
 			}
 			d = e.restore.doc.Clone()
 		} else if c.Op == "undo" && e.undo != nil {
-			d = e.undo.Clone()
+			// Background refreshes do not consume the undo slot. Undo only
+			// the local choice, never the newer subscription or its history.
+			if id := e.undoStrictFeed(); id != "" || c.ID != "" {
+				if id == "" || !c.On || c.ID != id || c.Generation != e.generation {
+					return nil, vpn.Stale
+				}
+			}
+			switch e.undoKind {
+			case "strictFeedTLS":
+				for i, f := range d.Feeds {
+					if j := e.undo.Feed(f.ID); j >= 0 {
+						d.Feeds[i].StrictTLS = e.undo.Feeds[j].StrictTLS
+					}
+				}
+			case "applyExceptions", "removeExceptions":
+				d.Policy.Exceptions = slices.Clone(e.undo.Policy.Exceptions)
+			default:
+				d = e.undo.Clone()
+			}
 		} else if c.Op == "previous" && e.vault != nil {
 			d, err = e.vault.Previous()
 			d.Preferences.Zoom = e.doc.Preferences.Zoom
@@ -459,6 +606,9 @@ func (e *Engine) handle(c command) (any, error) {
 	}
 	if err := e.apply(d, true, reset); err != nil {
 		return nil, err
+	}
+	if c.Op != "undo" {
+		e.undoKind = c.Op
 	}
 	if c.Op == "company" && e.recovered {
 		e.recovered = false
@@ -483,6 +633,9 @@ func clean(in []string) []string {
 	return out
 }
 func (e *Engine) stage(f catalog.Feed) event {
+	if i := e.doc.Feed(f.ID); i >= 0 {
+		f.StrictTLS = e.doc.Feeds[i].StrictTLS
+	}
 	e.pending = &preview{feed: f, token: store.ID(), until: time.Now().Add(5 * time.Minute)}
 	return event{"token": e.pending.token, "affected": e.affected(f), "feed": f, "groups": len(f.Parsed.Groups), "rules": len(f.Parsed.Rules), "skipped": f.Parsed.Skipped}
 }

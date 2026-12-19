@@ -41,7 +41,7 @@ assert len(set(p.stat().st_ino for p in binaries))==len(binaries)
 for role,path in helpers.items():
     report = subprocess.check_output(['codesign','-dvvv',path],stderr=subprocess.STDOUT,text=True)
     assert 'Identifier='+meta['CFBundleIdentifier']+'.'+role+'\n' in report
-    assert 'runtime' in report and 'Signature=adhoc' in report
+    assert 'runtime' in report and ('Signature=adhoc' in report or 'Authority=' in report)
     assert re.search(r'^CDHash=([0-9a-f]{40})$', report, re.MULTILINE).group(1) == meta['LanviaCodeHashes'][role]
 for binary in binaries:
     assert subprocess.check_output(['lipo','-archs',binary]).strip()==b'arm64'

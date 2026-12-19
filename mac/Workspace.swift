@@ -5,6 +5,7 @@ import ServiceManagement
 final class Workspace: NSObject {
     let shortcut = HotKey()
     let alerts = LocalAlerts()
+    let dns = LocalDNSMonitor()
     private let core: Core
     private let auth: Authentication
     private var enabled = false
@@ -22,12 +23,14 @@ final class Workspace: NSObject {
     func start() {
         guard !listening else { return }
         listening = true
+        dns.start(core)
         center.addObserver(self,selector:#selector(suspend),name:NSWorkspace.willSleepNotification,object:nil)
         center.addObserver(self,selector:#selector(wake),name:NSWorkspace.didWakeNotification,object:nil)
     }
     func stop() {
         if listening { center.removeObserver(self); listening = false }
         shortcut.stop()
+        dns.stop()
         alerts.stop()
     }
     @objc private func suspend() {
@@ -40,6 +43,7 @@ final class Workspace: NSObject {
         guard sleeping else { return }
         sleeping = false
         if core.ready {
+            dns.refresh()
             core.send("wake")
             refresh?()
         }
@@ -59,11 +63,13 @@ final class Workspace: NSObject {
 
 @MainActor extension Core {
     func inspectLogin() {
+        let path = Bundle.main.bundleURL.path
+        let relocated = path.contains("/AppTranslocation/") || path.hasPrefix("/Volumes/")
         switch SMAppService.mainApp.status {
         case .enabled: loginStatus = "enabled"
         case .requiresApproval: loginStatus = "approval"
         case .notRegistered: loginStatus = "absent"
-        case .notFound: loginStatus = "missing"
+        case .notFound: loginStatus = relocated ? "missing" : "absent"
         @unknown default: loginStatus = "unknown"
         }
     }
