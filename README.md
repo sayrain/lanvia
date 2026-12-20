@@ -1,16 +1,16 @@
-# Lanvia（岚渡）0.10.0
+# Lanvia（岚渡）0.10.1
 
 ![叠岚原版图标](assets/App/Lanvia.iconset/icon_32x32@2x.png)
 
 Apple Silicon 版 macOS 原生网络客户端。日常按本地规则与订阅智能分流国内外网站与局域网，外出需要访问公司内网时手动连接企业 VPN，连接后自动让公司网络范围与网关授权范围走企业隧道。首页直观呈现「系统代理」与「TUN」双接管开关与四路网络协同状态。
 
-**[下载 macOS ARM64 安装包](https://github.com/sayrain/lanvia/releases/download/v0.10.0/Lanvia-0.10.0-arm64.dmg)**　·　[版本说明、源码和校验值](https://github.com/sayrain/lanvia/releases/tag/v0.10.0)
+**[下载 macOS ARM64 安装包](https://github.com/sayrain/lanvia/releases/download/v0.10.1/Lanvia-0.10.1-arm64.dmg)**　·　[版本说明、源码和校验值](https://github.com/sayrain/lanvia/releases/tag/v0.10.1)
 
 适用于 macOS 15 及以上的 Apple Silicon Mac。当前应用使用 ad hoc 临时签名，尚无 Developer ID 签名和 Apple 公证；首次打开按 macOS 安全提示核对来源即可。
 
-**0.9.2 起支持[启动自动更新](docs/UPDATES.md)。** 已安装 0.9.2 / 0.9.3 的用户可直接检查并自动升级到 0.10.0。首次安装或从 0.9.1 及更早版本升级，请先将应用复制到可写的「应用程序」目录。启动后默认检查本仓库正式版本，验签通过后在空闲时自动安装并重启，可在设置中关闭，不收集遥测。
+**0.9.2 起支持[启动自动更新](docs/UPDATES.md)。** 已安装 0.9.2 至 0.10.0 的用户可直接检查并自动升级到 0.10.1。首次安装或从 0.9.1 及更早版本升级，请先将应用复制到可写的「应用程序」目录。启动后默认检查本仓库正式版本，验签通过后在空闲时自动安装并重启，可在设置中关闭，不收集遥测。
 
-**0.10.0 · 构建 13**　全新原生 macOS 界面与毛玻璃菜单栏控制中心，支持全应用 80%–150% 等比缩放；系统代理独立直开与 TUN 免密接管；默认锁定代理固定 IPv4 出口（防止 IPv6 随机池漂移触发风控）与 WebRTC / DNS 零泄漏防线；支持 EasyConnect 手动验证码重发与可选旧版数据隧道（TLS 1.1）兼容，并内置[订阅检查与严格证书验证](docs/USAGE.md#检查与处理)、[策略冲突预览和本地例外](docs/USAGE.md#处理策略冲突)。
+**0.10.1 · 构建 14**　新增只读后台网络服务健康探测与全局一键修复引导（覆盖 TUN 与系统代理免密切换），升级后启动即可主动识别旧服务签名并原位修复；沿用 0.10.0 全新原生界面、80%–150% 全应用等比缩放、代理固定 IPv4 防漂移、WebRTC / DNS 零泄漏防线与企业 VPN 完善体验。
 
 ## 国外网站走哪个节点
 

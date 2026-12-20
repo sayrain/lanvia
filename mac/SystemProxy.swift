@@ -96,8 +96,8 @@ extension Core {
         guard proxyGuard == nil, !state.bool("sysProxy") else {return}
         if !recover && hasRecovery {issue = Message.text("proxy_recovery");return}
         if recover && !hasRecovery {return}
-        // 系统代理不依赖后台网络服务：仅当服务已就绪且签名匹配时优先复用以实现免密切换，
-        // 若服务未注册、未就绪或升级后签名待刷新，则静默自动回退独立 ProxyGuard，绝不强迫用户注册网络服务。
+        // 系统代理不依赖后台网络服务：仅当服务已就绪时优先复用以实现免密切换；
+        // 若服务因版本升级签名不匹配或无响应而失败，记录可修复状态并回退独立 ProxyGuard，同时明确提示并引导一键修复服务。
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         if !recover {
             inspectService()
@@ -110,12 +110,20 @@ extension Core {
                     self.proxyViaService = false
                     self.proxyChanging = false
                     if let code = frame["error"] as? String {
-                        if ["tun_identity", "tun_service_down", "proxy_failed"].contains(code) {
+                        if NetworkSetup.repairable(code) {
+                            self.tunnelFailure = code
+                            self.issue = ""
+                            self.startProxyViaGuard(recover: false, degradedReason: code)
+                            return
+                        }
+                        if code == "proxy_failed" {
                             self.issue = ""
                             self.startProxyViaGuard(recover: false)
                             return
                         }
                         self.issue = Message.text(code)
+                    } else if NetworkSetup.repairable(self.tunnelFailure) {
+                        self.clearTunnelFailure()
                     }
                     self.updated?()
                 }
@@ -126,7 +134,7 @@ extension Core {
         startProxyViaGuard(recover: recover)
     }
 
-    private func startProxyViaGuard(recover: Bool) {
+    private func startProxyViaGuard(recover: Bool, degradedReason: String = "") {
         persist { [weak self] in
             guard let self, self.ready, self.proxyGuard == nil, !self.proxyChanging, !self.tunChanging else {return}
             self.proxyViaService = false
@@ -135,11 +143,11 @@ extension Core {
                 self.send("proxy",["on":true]) { [weak self] frame in
                     guard let self else {return}
                     guard frame["error"]==nil else {self.proxyChanging=false;return}
-                    self.enableGuard(port:frame.number("data"),recover:false)
+                    self.enableGuard(port:frame.number("data"),recover:false,degradedReason:degradedReason)
                 }
             } else {
                 let port=Int(self.proxy.split(separator:":").last ?? "0") ?? 0
-                self.enableGuard(port:port,recover:recover)
+                self.enableGuard(port:port,recover:recover,degradedReason:degradedReason)
             }
         }
     }
@@ -149,7 +157,7 @@ extension Core {
         send("proxy",["on":false])
     }
 
-    private func enableGuard(port:Int, recover:Bool) {
+    private func enableGuard(port:Int, recover:Bool, degradedReason: String = "") {
         guard ready, proxyGuard==nil, recover || (1024...65535).contains(port) else {
             proxyChanging=false
             stopListenerIfReleased()
@@ -160,17 +168,33 @@ extension Core {
         catch {
             proxyChanging=false
             stopListenerIfReleased()
-            issue=Message.text("proxy_permission")
+            if NetworkSetup.repairable(degradedReason) {
+                tunnelFailure = degradedReason
+                issue = Message.text(degradedReason)
+            } else {
+                issue = Message.text("proxy_permission")
+            }
             return
         }
         let guardProcess = ProxyControl { [weak self] code, done in
             guard let self else {return}
             self.systemProxy = code == "on" && !done
             self.proxyChanging = false
+            if code == "on" && !done && NetworkSetup.repairable(degradedReason) {
+                self.tunnelFailure = degradedReason
+                self.notice = "已临时启用独立系统代理。后台网络服务与当前版本不匹配，点「修复服务…」后可恢复免密切换与 TUN。"
+            }
             if done {
                 self.proxyGuard = nil
                 self.stopListenerIfReleased()
-                if code != "off" { self.issue = Message.text("proxy_"+code) }
+                if code != "off" {
+                    if NetworkSetup.repairable(degradedReason) {
+                        self.tunnelFailure = degradedReason
+                        self.issue = Message.text(degradedReason)
+                    } else {
+                        self.issue = Message.text("proxy_"+code)
+                    }
+                }
                 if code == "off" && recover { self.notice = "已恢复 Lanvia 接管前的系统代理设置。" }
             }
             self.updated?()
@@ -188,7 +212,12 @@ extension Core {
         } catch {
             self.proxyChanging=false
             self.stopListenerIfReleased()
-            self.issue=Message.text(error is Vault.Issue ? "keychain":"proxy_failed")
+            if NetworkSetup.repairable(degradedReason) {
+                self.tunnelFailure = degradedReason
+                self.issue = Message.text(degradedReason)
+            } else {
+                self.issue=Message.text(error is Vault.Issue ? "keychain":"proxy_failed")
+            }
         }
     }
 

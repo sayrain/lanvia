@@ -22,3 +22,4 @@ void lv_close(void *client);
 
 int lv_proxy_open(lv_proxy_link *link,const char *service,const char *requirement,unsigned port);
 void lv_proxy_close(void *client);
+int lv_identify(const char *service,const char *requirement);

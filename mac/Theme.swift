@@ -383,24 +383,33 @@ struct Hint:View {
 struct IssueStrip:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
+    @ViewState private var confirmRepair = false
+    @ViewState private var confirmRecover = false
     var body:some View {
         let value = core.issue.isEmpty ? core.notice:core.issue
         let error = !core.issue.isEmpty || value==core.lastProbeWarning
+        let needsRepair = core.canRepairService && (value == core.tunnelIssue || value.contains("修复服务"))
+        let needsProxyRecover = core.hasRecovery && !core.systemProxy && (value == Message.text("proxy_recovery") || value == Message.text("proxy_journal"))
         let inlineTunnel=nav.page == .settings && value==core.tunnelIssue &&
-            (nav.settingsSearch.clean.isEmpty || nav.settingsSearch.clean.uppercased()=="TUN")
+            (nav.settingsSearch.clean.isEmpty || nav.settingsSearch.clean.uppercased()=="TUN" || nav.settingsSearch.clean.contains("服务") || nav.settingsSearch.clean.contains("系统代理"))
         if !value.isEmpty && !inlineTunnel {
-            let color=error ? Ink.amber:Ink.teal
+            let color = (error || needsRepair) ? Ink.amber : Ink.teal
             HStack(spacing:8) {
-                Image(systemName:error ? "exclamationmark.triangle":"checkmark.circle")
+                Image(systemName:(error || needsRepair) ? "exclamationmark.triangle":"checkmark.circle")
                 Text(value).font(TypeScale.note.font).lineSpacing(2).fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:4)
-                if core.recovery {LinkButton("核对范围"){nav.edit(.company)}}
-                else if error && value==core.tunnelIssue && nav.page != .settings {
-                    if core.canRepairService {
-                        LinkButton("网络服务"){nav.settingsSearch="TUN";nav.page = .settings}
-                    } else {
-                        LinkButton("查看诊断"){nav.test(online:true)}
-                    }
+                if core.recovery {
+                    LinkButton("核对范围"){nav.edit(.company)}
+                } else if needsRepair {
+                    Button("修复服务…"){confirmRepair = true}
+                        .buttonStyle(PrimaryButtonStyle(compact:true))
+                        .disabled(core.networkServiceChanging || core.tunChanging || core.proxyChanging)
+                } else if needsProxyRecover {
+                    Button("恢复系统代理…"){confirmRecover = true}
+                        .buttonStyle(PrimaryButtonStyle(compact:true))
+                        .disabled(core.proxyChanging)
+                } else if error && (value==core.tunnelIssue || value==Message.text("proxy_conflict") || value==Message.text("proxy_failed")) && nav.page != .settings {
+                    LinkButton("查看诊断"){nav.test(online:true)}
                 }
                 if !error && core.updates.busy && core.updates.status==value {
                     LinkButton("稍后更新"){core.updates.cancel()}
@@ -409,6 +418,14 @@ struct IssueStrip:View {
                 }
             }.foregroundStyle(color).padding(.horizontal,12).padding(.vertical,6)
                 .background(color.opacity(0.07),in:RoundedRectangle(cornerRadius:7))
+                .confirmationDialog("重新关联当前版本的后台网络服务？将注销旧服务并登记本版本，完成后 TUN 与系统代理均可恢复免密切换（macOS 可能要求确认一次）。",isPresented:$confirmRepair,titleVisibility:.visible) {
+                    Button("修复服务"){core.manageNetworkService(register:true,repair:true)}
+                    Button("取消",role:.cancel){}
+                }
+                .confirmationDialog("仅恢复上次由 Lanvia 修改且保持不变的系统代理字段？",isPresented:$confirmRecover,titleVisibility:.visible) {
+                    Button("恢复设置"){core.setSystemProxy(false,recover:true)}
+                    Button("取消",role:.cancel){}
+                }
         }
     }
 }

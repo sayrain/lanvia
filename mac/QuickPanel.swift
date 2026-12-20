@@ -120,7 +120,7 @@ private struct StatusPopoverView: View {
                 controlTile(
                     icon: "network",
                     title: "系统代理",
-                    subtitle: core.proxyChanging ? "切换中…" : (core.systemProxy ? (core.proxy.isEmpty ? "已开启" : core.proxy) : "已关闭"),
+                    subtitle: core.proxyChanging ? "切换中…" : (core.systemProxy ? (core.proxy.isEmpty ? "已开启" : core.proxy) : (core.canRepairService ? "需修复免密" : "已关闭")),
                     active: core.systemProxy,
                     accent: Ink.blue,
                     busy: core.proxyChanging,
@@ -131,7 +131,7 @@ private struct StatusPopoverView: View {
                 controlTile(
                     icon: "bolt.shield.fill",
                     title: "TUN 代理",
-                    subtitle: core.tunChanging ? (core.tunnelProgress.isEmpty ? "切换中…" : core.tunnelProgress) : (core.tun ? "全局接管中" : (core.serviceState == "enabled" ? "免密就绪" : "已关闭")),
+                    subtitle: core.tunChanging ? (core.tunnelProgress.isEmpty ? "切换中…" : core.tunnelProgress) : (core.tun ? "全局接管中" : (core.serviceState == "enabled" ? (core.canRepairService ? "需修复服务" : "免密就绪") : "已关闭")),
                     active: core.tun,
                     accent: Ink.teal,
                     busy: core.tunChanging,
@@ -230,18 +230,29 @@ private struct StatusPopoverView: View {
                 .background(Ink.subtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
 
-            let problem = !core.issue.isEmpty ? core.issue : (core.phase == .error ? core.lastError : core.notice)
+            let problem = !core.issue.isEmpty ? core.issue : (core.canRepairService ? core.tunnelIssue : (core.phase == .error ? core.lastError : core.notice))
+            let warn = !core.issue.isEmpty || core.canRepairService || core.phase == .error
             if !problem.isEmpty {
                 Button {
                     close()
-                    if problem.contains("TUN") || problem.contains("网络服务") {
+                    if core.canRepairService || problem.contains("TUN") || problem.contains("网络服务") || problem.contains("修复服务") {
                         nav.settingsSearch = "TUN"
+                        nav.show(.settings)
+                    } else if core.hasRecovery && !core.systemProxy {
+                        nav.settingsSearch = "恢复系统代理"
                         nav.show(.settings)
                     } else {
                         nav.show(.overview)
                     }
                 } label: {
-                    Hint(problem, !core.issue.isEmpty || core.phase == .error)
+                    HStack(spacing: 6) {
+                        Hint(problem, warn)
+                        if core.canRepairService {
+                            Text("去修复")
+                                .font(TypeScale.caption.font).foregroundStyle(Ink.blue)
+                                .fixedSize()
+                        }
+                    }
                 }.buttonStyle(.plain)
             }
 
@@ -388,11 +399,18 @@ private struct StatusPopoverView: View {
         if c.ready {policy()}
         menu.addItem(.separator())
         vpn()
-        let problem = !c.issue.isEmpty ? c.issue : (c.phase == .error ? c.lastError:c.notice)
+        let problem = !c.issue.isEmpty ? c.issue : (c.canRepairService ? c.tunnelIssue : (c.phase == .error ? c.lastError:c.notice))
         if !problem.isEmpty {
-            let info=add(problem){nav.show(.overview)}
+            let info=add(c.canRepairService ? "修复后台网络服务（影响 TUN 与系统代理）…":problem){
+                if c.canRepairService {
+                    nav.settingsSearch="TUN"
+                    nav.show(.settings)
+                } else {
+                    nav.show(.overview)
+                }
+            }
             info.toolTip=problem
-            info.image=NSImage(systemSymbolName:c.issue.isEmpty && c.phase != .error ? "info.circle":"exclamationmark.triangle",accessibilityDescription:nil)
+            info.image=NSImage(systemSymbolName:c.issue.isEmpty && !c.canRepairService && c.phase != .error ? "info.circle":"exclamationmark.triangle",accessibilityDescription:nil)
         }
         menu.addItem(.separator())
         add("复制终端代理命令",enabled:c.ready){c.copyShellProxy()}

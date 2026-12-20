@@ -1,5 +1,16 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.1 发布验收记录
+
+2026-12-20 · 构建 14 · Apple Silicon / macOS / arm64
+
+在 0.10.0 全量实机验收基础上，新增只读 XPC 后台网络服务探测与全局一键修复引导：
+
+- **后台服务探测与一键修复**：新增 `lv_identify` / `IdentifyService` 与引擎只读命令 `serviceCheck`，并在 `TestServiceCheckIdentifiesStaleAndHealthyService` 验证签名失配（`tun_identity`）、无响应（`tun_service_down`）与健康态，确认只读探测不改变任何网络/代理配置；验证系统代理在服务失配回退 `ProxyGuard` 时保留可修复状态并由全局横幅、设置页与菜单栏控制中心共同提供一键修复入口。
+- **全量回归与制品校验**：`./toolchains/verify test`（含 `peer_darwin.c` `-Werror`、XPC、Contract、ProxyGuard、UpdateChecks、96 组对比度及全部 8 个 Go 包 `-race` 测试）、`offline-routes-test`、`offline-auth-test`、11 项自动更新演练（`update-test`）、`verify-update` 离线与线上验签及 7 个公开 Release 附件完整性检查全部通过。
+
+---
+
 ## 0.10.0 发布验收记录
 
 2026-12-20 · 构建 13 · Apple Silicon / macOS / arm64

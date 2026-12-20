@@ -152,8 +152,8 @@ enum Message {
         case "tun_lost": return "网络服务连接已中断，TUN 已关闭。请稍后重新开启 TUN。"
         case "tun_path_changed": return "当前网络路径未能恢复。TUN 已停止，网络稳定后可重新开启。"
         case "tun_permission": return "macOS 未允许本次网络设置更改。请重新开启 TUN 并完成系统授权。"
-        case "tun_identity": return "网络服务与当前应用版本的签名不匹配。请在设置中修复网络服务。"
-        case "tun_service_down": return "已登记的网络服务没有响应。请稍后重试，持续失败可在设置中修复服务。"
+        case "tun_identity": return "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「修复服务…」重新关联。"
+        case "tun_service_down": return "已登记的后台网络服务没有响应，会影响 TUN 与系统代理免密切换。可稍后重试或点「修复服务…」。"
         case "tun_service_busy": return "网络服务仍被另一个 Lanvia 会话使用。请等原会话结束后重试。"
         case "tun_unavailable": return "此版本无法使用 TUN 网络组件。请检查应用是否完整。"
         case "proxy_permission": return "系统未授权修改网络偏好设置。请确认权限后重试。"
@@ -464,13 +464,14 @@ final class Core: ObservableObject {
             if first {
                 if hasRecovery { issue = Message.text("proxy_recovery") }
                 if f.bool("recovered") { issue = Message.text("review_recovery") }
+                inspectService(probeHealth: true)
                 firstState?()
             }
             if proxy.isEmpty && proxyGuard != nil && !proxyChanging { releaseProxy() }
-            // 当用户启用「连上 VPN 自动开启网络接管」时，优先使用已就绪的免密 TUN，否则开启系统代理。
+            // 当用户启用「连上 VPN 自动开启网络接管」时，优先使用已就绪且健康的免密 TUN，否则开启系统代理。
             if !first && previousPhase != .connected && phase == .connected &&
                 preferences.bool("autoTakeover") && !networkActive && canToggleNetwork {
-                if serviceState == "enabled" {
+                if serviceState == "enabled" && !canRepairService {
                     toggleTunnel(true)
                 } else {
                     setSystemProxy(true)
@@ -488,9 +489,9 @@ final class Core: ObservableObject {
             traffic = next
             changedTraffic?()
         case "response":
-            // 验证码输入、重发及系统代理自动降级类错误由各自回调处理，不覆盖主窗口全局错误条。
+            // 验证码输入、重发、后台服务健康探测及系统代理自动降级类错误由各自回调处理，不覆盖主窗口全局错误条。
             let op = f.string("op")
-            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" {
+            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" {
                 issue = Message.text(f.string("error"))
             }
             let handler = completions.removeValue(forKey:f.string("ticket"))

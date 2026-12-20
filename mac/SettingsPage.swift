@@ -29,9 +29,9 @@ private enum Confirmation:String,Identifiable {
     var id:String {rawValue}
     var description:String {
         switch self {
-        case .register:return "允许 Lanvia 使用后台网络服务？服务仅在你开启 TUN 时管理虚拟网卡、路由和 DNS。设置完成后不会自动开启 TUN。"
-        case .repair:return "重新关联当前版本的网络服务？将移除旧服务并登记本版本，macOS 可能要求再次确认。不会自动开启 TUN。"
-        case .unregister:return "移除 Lanvia 的网络服务？下次使用 TUN 需要重新授权。"
+        case .register:return "允许 Lanvia 使用后台网络服务？服务仅在你开启 TUN 或系统代理时管理虚拟网卡、路由、DNS 与代理设置，设置完成后不会自动开启接管。"
+        case .repair:return "重新关联当前版本的后台网络服务？将注销旧服务并登记本版本，完成后 TUN 与系统代理均可恢复免密切换（macOS 可能要求确认一次）。"
+        case .unregister:return "移除 Lanvia 的后台网络服务？下次使用 TUN 或系统代理免密切换需重新授权。"
         case .previous:return "回到上一次保存的本机配置？当前配置将成为上一版。"
         case .undo:return "撤销上一次配置修改？流量记录、登录项和已清理的凭据无法撤销。"
         case .history:return "停用统计存储并清除已保存与当前的流量记录？以后仅在本次运行中统计。"
@@ -156,7 +156,8 @@ struct SettingsPage:View {
     }
     @ViewBuilder var network:some View {
         heading("网络接管")
-        Setting("TUN 网络服务",core.serviceSummary){
+        Setting("后台网络服务（TUN / 系统代理）",core.serviceSummary){
+            let serviceBusy = core.tun || core.tunChanging || core.state.bool("sysProxy") || core.proxyChanging
             HStack(spacing:12) {
                 if core.networkServiceChanging {ProgressView().controlSize(.small)}
                 else {
@@ -171,16 +172,20 @@ struct SettingsPage:View {
                     LinkButton("重新检查"){core.refreshService()}
                     if ["enabled","approval"].contains(core.serviceState) {
                         Menu {
+                            if core.serviceState == "enabled" {
+                                Button("重新关联 / 修复服务…"){prompt = .repair}
+                                    .disabled(serviceBusy)
+                            }
                             Button("移除网络服务…",role:.destructive){prompt = .unregister}
-                                .disabled(core.tun || core.tunChanging)
+                                .disabled(serviceBusy)
                         } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden).fixedSize().accessibilityLabel("网络服务选项")
+                            .menuIndicator(.hidden).fixedSize().accessibilityLabel("后台网络服务选项")
                     }
                 }
-            }.disabled(core.tunChanging)
+            }.disabled(core.tunChanging || core.proxyChanging)
         }
         if !core.tunnelIssue.isEmpty {
-            Setting("上次 TUN 异常",core.tunnelIssue) {
+            Setting("上次后台服务异常",core.tunnelIssue) {
                 LinkButton("查看诊断"){nav.test(online:true)}
             }
         }
@@ -262,7 +267,7 @@ struct SettingsPage:View {
             }
         }
     }
-    func inspect(){core.inspectLogin();core.inspectService();Task{await core.inspectAlerts()}}
+    func inspect(){core.inspectLogin();core.inspectService(probeHealth:true);Task{await core.inspectAlerts()}}
     func binding(_ key:String)->Binding<String>{
         Binding(get:{key=="scope" ? prefs.string(key):String(prefs.number(key))},set:{v in
             let ranks=["all":2,"exits":1,"summary":0]

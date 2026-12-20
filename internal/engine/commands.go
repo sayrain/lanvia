@@ -3,7 +3,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -50,10 +52,37 @@ func (e *Engine) handle(c command) (any, error) {
 	active, _ := e.vpn.Snapshot()
 	busy := active.Phase == "connected" || active.Phase == "otp" || active.Phase == "connecting"
 	handshaking := active.Phase == "otp" || active.Phase == "connecting"
-	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect"}, c.Op) {
+	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect", "serviceCheck"}, c.Op) {
 		return nil, vpn.Busy
 	}
 	switch c.Op {
+	case "serviceCheck":
+		if e.session != nil || e.sysProxy != nil {
+			return nil, nil
+		}
+		if e.tunChanging || e.sysProxyChanging {
+			return nil, vpn.Busy
+		}
+		digest, err := hex.DecodeString(c.Digest)
+		if err != nil || len(digest) != 20 {
+			return nil, capture.Permission
+		}
+		tag := command{Op: c.Op, Ticket: c.Ticket}
+		check, hash := e.identifyService, c.Digest
+		go func() {
+			err := check(hash)
+			e.publish(func(e *Engine) {
+				if err != nil {
+					code := capture.FailureCode(err)
+					if code != "" {
+						e.reply(tag, errors.New(code), nil)
+						return
+					}
+				}
+				e.reply(tag, err, nil)
+			})
+		}()
+		return nil, deferred
 	case "tunPreflight":
 		if handshaking || e.session != nil {
 			return nil, vpn.Busy

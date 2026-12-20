@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -247,5 +248,60 @@ func TestPasswordlessTUNHotToggleAndDaemonProxy(t *testing.T) {
 	e.vpn.Disconnect()
 	if _, err := e.handle(command{Op: "tun", On: false}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// 只读后台网络服务探测（serviceCheck）：用于启动与排查时提前发现版本升级导致的签名失配或服务失联，
+// 既覆盖 TUN 也覆盖系统代理免密切换，绝不修改网络设置。
+func TestServiceCheckIdentifiesStaleAndHealthyService(t *testing.T) {
+	var replies []event
+	e := newEngine(t.TempDir(), func(ev event) {
+		if ev["event"] == "response" {
+			replies = append(replies, ev)
+		}
+	})
+	t.Cleanup(e.close)
+	if _, err := e.handle(command{Op: "initialize"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.handle(command{Op: "serviceCheck", Digest: "bad"}); err != capture.Permission {
+		t.Fatalf("expected invalid digest to fail with Permission, got %v", err)
+	}
+	cases := []struct {
+		name      string
+		result    error
+		wantError string
+	}{
+		{"identity-mismatch", errors.New("tun_identity"), "tun_identity"},
+		{"service-down", errors.New("tun_service_down"), "tun_service_down"},
+		{"healthy", nil, ""},
+	}
+	for _, tc := range cases {
+		replies = nil
+		e.identifyService = func(hash string) error {
+			if len(hash) != 40 {
+				t.Errorf("unexpected hash len %d", len(hash))
+			}
+			return tc.result
+		}
+		if _, err := e.handle(command{Op: "serviceCheck", Ticket: tc.name, Digest: strings.Repeat("d", 40)}); err != deferred {
+			t.Fatalf("%s: expected deferred, got %v", tc.name, err)
+		}
+		select {
+		case job := <-e.jobs:
+			job(e)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: serviceCheck timed out", tc.name)
+		}
+		if len(replies) != 1 || replies[0]["ticket"] != tc.name {
+			t.Fatalf("%s: unexpected replies %+v", tc.name, replies)
+		}
+		got, _ := replies[0]["error"].(string)
+		if got != tc.wantError {
+			t.Fatalf("%s: error = %q, want %q", tc.name, got, tc.wantError)
+		}
+		if e.tunName() != "" || e.sysProxy != nil {
+			t.Fatalf("%s: read-only check must not open TUN or system proxy", tc.name)
+		}
 	}
 }

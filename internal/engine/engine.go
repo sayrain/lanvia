@@ -118,13 +118,14 @@ type Engine struct {
 	names                *capture.Names
 	requestDevice        func(string, []byte) (capture.Device, error)
 	requestSysProxy      func(string, uint16) (capture.SystemProxyLease, error)
+	identifyService      func(string) error
 	lastSaved            uint64
 	historySize          int
 }
 
 func newEngine(root string, emit func(event)) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
+	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, identifyService: capture.IdentifyService, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
 }
 func (e *Engine) compile(doc store.Document) (*forward.Plan, error) {
 	table, index, remote, err := doc.Compile(e.health)

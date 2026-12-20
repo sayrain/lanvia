@@ -42,7 +42,7 @@ static int exchange_ext(xpc_connection_t c,unsigned op,const void *ticket,uint64
     });
     xpc_release(request);
     int status=LV_LOST;
-    int timeout=(op==LV_RELEASE || op==LV_PROXY_RESTORE) ? 1 : (op==LV_REFRESH ? 2 : 7);
+    int timeout=(op==LV_RELEASE || op==LV_PROXY_RESTORE) ? 1 : (op==LV_REFRESH || op==LV_IDENTIFY ? 2 : 7);
     if (!dispatch_semaphore_wait(p->signal,dispatch_time(DISPATCH_TIME_NOW,timeout*NSEC_PER_SEC))) {
         xpc_object_t r=p->answer;
         if (r==XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT) status=LV_IDENTITY;
@@ -183,4 +183,21 @@ void lv_proxy_close(void *client) {
     (void)exchange_ext(c,LV_PROXY_RESTORE,NULL,0,NULL);
     xpc_connection_cancel(c);
     xpc_release(c);
+}
+
+// 只读校验已注册的后台网络服务是否在线且签名与当前应用匹配，不修改任何网络或代理配置。
+int lv_identify(const char *service,const char *requirement) {
+    xpc_connection_t c=xpc_connection_create_mach_service(service,NULL,XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+    if(!c) return LV_UNSUPPORTED;
+    xpc_connection_set_event_handler(c,^(xpc_object_t event){
+        if(event!=XPC_ERROR_CONNECTION_INVALID && xpc_get_type(event)!=XPC_TYPE_DICTIONARY) {
+            xpc_connection_cancel(c);
+        }
+    });
+    int bad=xpc_connection_set_peer_code_signing_requirement(c,requirement);
+    xpc_connection_activate(c);
+    int status=bad ? LV_IDENTITY : exchange(c,LV_IDENTIFY,NULL,NULL);
+    xpc_connection_cancel(c);
+    xpc_release(c);
+    return status;
 }

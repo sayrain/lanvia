@@ -45,12 +45,14 @@ extension Core {
     }
     var serviceSummary:String {
         if canRepairService {
-            return tunnelFailure=="tun_identity" ? "macOS 已允许后台运行。需重新关联当前版本的网络组件。":"macOS 已允许后台运行。可重试开启 TUN，仍无响应时再修复服务。"
+            return tunnelFailure=="tun_identity"
+                ? "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「修复服务…」重新关联。"
+                : "后台网络服务没有响应，会影响 TUN 与系统代理免密切换。可稍后重试或点「修复服务…」。"
         }
         return NetworkSetup.summary(serviceState)
     }
     var canRepairService:Bool {
-        serviceState=="enabled" && NetworkSetup.repairable(tunnelFailure) && !tun && !tunChanging
+        serviceState=="enabled" && NetworkSetup.repairable(tunnelFailure) && !tun && !tunChanging && !state.bool("sysProxy") && !proxyChanging
     }
     func reportTunnelFailure(_ code:String) {
         tunnelFailure=code
@@ -75,11 +77,12 @@ extension Core {
         SMAppService.openSystemSettingsLoginItems()
     }
 
-    // Manual re-check with explicit feedback so the user can see the detected
-    // registration/authorization state rather than a silent refresh.
+    // 主动只读检查后台服务注册状态与 XPC 签名/存活，不修改任何网络或代理配置。
     func refreshService() {
-        inspectService()
-        notice = serviceSummary
+        inspectService(probeHealth: true, manual: true)
+        if serviceState != "enabled" {
+            notice = serviceSummary
+        }
     }
 
     // Reuse a single session authorization. The first call prompts; later calls
@@ -93,7 +96,7 @@ extension Core {
         return token
     }
 
-    func inspectService() {
+    func inspectService(probeHealth: Bool = false, manual: Bool = false) {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
         serviceState = "absent"
         #else
@@ -110,7 +113,47 @@ extension Core {
         }
         if serviceState=="enabled" && ["absent","approval"].contains(previous) {
             if issue==NetworkSetup.summary(previous) {issue=""}
-            notice="网络服务已就绪，可以开启 TUN。"
+            notice="后台网络服务已就绪，TUN 与系统代理均可免密切换。"
+        }
+        if probeHealth && serviceState=="enabled" {
+            probeServiceHealth(manual: manual)
+        }
+        #endif
+    }
+
+    /// 经只读 XPC（LV_IDENTIFY）探测已登记的后台网络服务是否在线且与当前应用版本签名一致。
+    func probeServiceHealth(manual: Bool = false) {
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        guard ready, serviceState == "enabled", !networkServiceChanging, !tunChanging, !proxyChanging else {
+            if manual { notice = serviceSummary }
+            return
+        }
+        if tun || state.bool("sysProxy") {
+            if NetworkSetup.repairable(tunnelFailure) { clearTunnelFailure() }
+            if manual { notice = serviceSummary }
+            return
+        }
+        guard (try? Component.network.verifiedURL()) != nil else {
+            if manual { issue = "网络组件签名校验失败，请重新安装完整的 Lanvia 应用。" }
+            return
+        }
+        send("serviceCheck", ["digest": Component.network.digest]) { [weak self] reply in
+            guard let self else { return }
+            let code = reply.string("error")
+            if code.isEmpty {
+                if NetworkSetup.repairable(self.tunnelFailure) {
+                    self.clearTunnelFailure()
+                }
+                if manual { self.notice = self.serviceSummary }
+            } else if NetworkSetup.repairable(code) {
+                self.tunnelFailure = code
+                if self.issue.isEmpty || manual || self.issue == Message.text("tun_identity") || self.issue == Message.text("tun_service_down") {
+                    self.issue = Message.text(code)
+                }
+            } else if manual {
+                self.notice = self.serviceSummary
+            }
+            self.updated?()
         }
         #endif
     }
@@ -121,9 +164,15 @@ extension Core {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
         issue=Message.text("tun_unavailable")
         #else
-        guard !tunChanging,!tun,!networkServiceChanging else {issue=Message.text("busy");return}
+        guard !tunChanging,!tun,!state.bool("sysProxy"),!proxyChanging,!networkServiceChanging else {
+            issue="请先关闭正在使用的 TUN 或系统代理，再调整后台网络服务。"
+            return
+        }
         inspectService()
-        guard !repair || canRepairService else {notice=serviceSummary;return}
+        if repair && serviceState != "enabled" {
+            notice=serviceSummary
+            return
+        }
         if register && !repair && serviceState != "absent" {
             if serviceState=="approval" {openLoginItems()}
             notice=serviceSummary
@@ -146,7 +195,12 @@ extension Core {
                 inspectService()
                 if register && serviceState=="approval" {openLoginItems()}
                 if !register || serviceState=="enabled" {clearTunnelFailure()}
-                notice = register ? serviceSummary:"已移除网络服务。系统代理设置不受影响。"
+                if repair && serviceState=="enabled" {
+                    notice = "后台网络服务已重新关联，TUN 与系统代理现已恢复免密切换。"
+                    probeServiceHealth()
+                } else {
+                    notice = register ? serviceSummary:"已移除后台网络服务。系统代理仍可独立开启。"
+                }
             } catch {
                 inspectService()
                 let error=error as NSError
@@ -230,10 +284,10 @@ enum NetworkSetup {
     }
     static func summary(_ state:String)->String {
         switch state {
-        case "enabled":return "TUN 后台网络服务已就绪。开启 TUN 无需再输密码，系统代理也会自动复用实现免密切换。"
-        case "absent":return "仅开启 TUN 虚拟网卡时需要设置一次后台网络服务；系统代理可直接独立开启。"
-        case "approval":return "已提交 TUN 服务申请。请到「系统设置 → 通用 → 登录项与扩展」允许 Lanvia 在后台运行。"
-        case "missing":return "未找到网络服务文件。请从「应用程序」打开完整的 Lanvia。"
+        case "enabled":return "后台网络服务已就绪。TUN 与系统代理均支持免密秒切。"
+        case "absent":return "开启 TUN 时需设置一次后台网络服务，设置后系统代理也可免密切换；未设置时系统代理仍可独立开启。"
+        case "approval":return "已提交后台网络服务申请。请到「系统设置 → 通用 → 登录项与扩展」允许 Lanvia 在后台运行。"
+        case "missing":return "未找到后台网络服务文件。请从「应用程序」打开完整的 Lanvia。"
         default:return "暂时无法读取服务状态，请点「重新检查」。"
         }
     }

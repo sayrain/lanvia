@@ -305,6 +305,29 @@ func RequestSystemProxy(hash string, port uint16) (SystemProxyLease, error) {
 	return l, nil
 }
 
+// IdentifyService 只读验证已登记的后台网络服务是否存活且代码签名哈希与当前应用版本一致。
+// 绝不创建虚拟网卡、不改路由或系统代理，也不触发系统密码弹窗。
+func IdentifyService(hash string) error {
+	decoded, e := hex.DecodeString(hash)
+	if e != nil || len(decoded) != 20 || build.BundleID == "" {
+		return Permission
+	}
+	label := build.BundleID + ".network"
+	service := C.CString(label)
+	req := C.CString(`identifier "` + label + `" and cdhash H"` + hash + `"`)
+	defer C.free(unsafe.Pointer(service))
+	defer C.free(unsafe.Pointer(req))
+	result := C.lv_identify(service, req)
+	if result == C.LV_OK || result == C.LV_BUSY {
+		return nil
+	}
+	err := status(result)
+	if err == Lost {
+		return serviceDown
+	}
+	return err
+}
+
 // primaryPhysicalIndices 从系统路由表读取默认 IPv4/IPv6 对应的物理网卡索引，用于企业 VPN 预绑定物理出口。
 func primaryPhysicalIndices() (v4, v6 int) {
 	raw, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
