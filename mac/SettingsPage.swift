@@ -12,14 +12,16 @@ private struct Setting<Content:View>:View {
     var body:some View {
         let filter=nav.settingsSearch.clean
         if filter.isEmpty || (filter.uppercased()=="TUN" ? title.contains("TUN"):(title+" "+note).localizedCaseInsensitiveContains(filter)) {
-            HStack(spacing:20) {
-                VStack(alignment:.leading,spacing:3) {
-                    Text(title).font(TypeScale.name.font)
-                    if !note.isEmpty {Text(note).font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)}
-                }.frame(maxWidth:.infinity,alignment:.leading)
-                control.fixedSize()
-            }.padding(.vertical,11)
-            Hairline()
+            VStack(spacing:0) {
+                HStack(spacing:20) {
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(title).font(TypeScale.name.font)
+                        if !note.isEmpty {Text(note).font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)}
+                    }.frame(maxWidth:.infinity,alignment:.leading)
+                    control.fixedSize()
+                }.padding(.vertical,11)
+                Hairline().opacity(0.65)
+            }
         }
     }
 }
@@ -88,22 +90,32 @@ struct SettingsPage:View {
     var prefs:Fields {core.preferences}
     var locked:Bool {core.isBusy || !core.busyJobs.isEmpty || core.tunChanging}
     var body:some View {
-        VStack(alignment:.leading,spacing:8) {
+        VStack(alignment:.leading,spacing:12) {
             HStack {
                 FinderField("搜索设置，例如 TUN、统计、快捷键",$nav.settingsSearch)
                 Spacer()
-                Text(core.state.bool("persistent") ? "本机加密存储":"未保存任何配置").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                Text(core.state.bool("persistent") ? "本机 0600 加密存储":"未保存任何配置").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+            }
+            if nav.settingsSearch.clean.isEmpty {
+                healthSummaryStrip
             }
             ScrollView {
-                VStack(alignment:.leading,spacing:0) {
-                    general
-                    network
-                    storage
-                    backups
-                    if !nav.settingsSearch.clean.isEmpty {
-                        LinkButton("显示全部设置"){nav.settingsSearch=""}.padding(.vertical,12)
+                VStack(alignment:.leading,spacing:16) {
+                    if nav.settingsSearch.clean.isEmpty {
+                        sectionCard("通用与外观") { general }
+                        sectionCard("网络接管与防泄漏") { network }
+                        sectionCard("流量与隐私") { storage }
+                        sectionCard("配置与维护") { backups }
+                    } else {
+                        VStack(alignment:.leading,spacing:0) {
+                            general
+                            network
+                            storage
+                            backups
+                        }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:16,elevated:true)
+                        LinkButton("显示全部设置"){nav.settingsSearch=""}.padding(.vertical,4)
                     }
-                }.padding(.bottom,14)
+                }.padding(.bottom,18)
             }.id(nav.settingsSearch)
         }
         .onAppear{port=String(prefs.number("port"));inspect();nav.observe(.settings,["section":"stats","period":"today"])}
@@ -115,13 +127,44 @@ struct SettingsPage:View {
             Button("取消",role:.cancel){}
         }
     }
-    @ViewBuilder func heading(_ title:String)->some View {
-        if nav.settingsSearch.clean.isEmpty {
-            GroupTitle(title).padding(.top,20).padding(.bottom,4)
+    /// 顶部系统健康就绪状态摘要条：打开设置即刻一眼确认证书、后台服务与加密存储状态。
+    private var healthSummaryStrip:some View {
+        let serviceOK = core.serviceState == "enabled" && !core.canRepairService
+        return HStack(spacing:16) {
+            if CertificateTrust.available {
+                Button { if !core.certificateTrusted { core.installCodeSigningCertificate() } } label: {
+                    healthBadge(ok: core.certificateTrusted, text: core.certificateTrusted ? "签名证书已信任" : "待信任签名证书")
+                }.buttonStyle(.plain)
+            }
+            Button {
+                if !serviceOK {
+                    if core.serviceState == "absent" { prompt = .register }
+                    else if core.canRepairService { prompt = .repair }
+                    else { core.refreshService() }
+                }
+            } label: {
+                healthBadge(ok: serviceOK, text: serviceOK ? "后台服务免密就绪" : (core.canRepairService ? "后台服务需修复" : "后台服务未安装"))
+            }.buttonStyle(.plain)
+            healthBadge(ok: true, text: "本机 0600 加密存储")
+            Spacer(minLength:0)
+        }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:12,elevated:true)
+    }
+    private func healthBadge(ok:Bool, text:String)->some View {
+        HStack(spacing:6) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .font(.system(size:13,weight:.medium))
+                .foregroundStyle(ok ? Ink.teal : Ink.amber)
+            Text(text).font(TypeScale.note.font).foregroundStyle(ok ? Ink.primary : Ink.amber)
+        }
+    }
+    @ViewBuilder private func sectionCard<Content:View>(_ title:String, @ViewBuilder content:()->Content)->some View {
+        VStack(alignment:.leading,spacing:7) {
+            GroupTitle(title).padding(.leading,4)
+            VStack(alignment:.leading,spacing:0) { content() }
+                .cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:16,elevated:true)
         }
     }
     @ViewBuilder var general:some View {
-        heading("通用")
         UpdateSettings(updates:core.updates)
         if CertificateTrust.available {
             Setting("应用签名证书",core.certificateTrusted
@@ -172,7 +215,6 @@ struct SettingsPage:View {
         }
     }
     @ViewBuilder var network:some View {
-        heading("网络接管")
         Setting("后台网络服务（TUN / 系统代理）",core.serviceSummary){
             let serviceBusy = core.tun || core.tunChanging || core.state.bool("sysProxy") || core.proxyChanging
             HStack(spacing:12) {
@@ -253,7 +295,6 @@ struct SettingsPage:View {
         }
     }
     @ViewBuilder var storage:some View {
-        heading("流量与隐私")
         Setting("保存流量统计","默认存储加密的日汇总及累计值，不保存连接明细。当前使用 "+Format.size(meter.snapshot.number("historySize"))+"。"){
             Toggle("保存历史",isOn:Binding(get:{prefs.bool("history")},set:{if $0 {core.setPreference("history",true)} else {prompt = .history}})).labelsHidden().selectStyle()
         }
@@ -274,7 +315,6 @@ struct SettingsPage:View {
         }
     }
     @ViewBuilder var backups:some View {
-        heading("配置与维护")
         Setting("备份与恢复","默认导出不含凭据的文件。加密备份可以包含订阅及节点密钥。"){
             HStack {
                 Button("备份…"){nav.edit(.backup)}

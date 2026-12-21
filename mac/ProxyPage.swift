@@ -43,7 +43,7 @@ struct ProxyPage:View {
                 } else {
                     ScrollView {
                         if gridView {
-                            LazyVGrid(columns:[GridItem(.adaptive(minimum:208,maximum:300),spacing:10)],spacing:10) {
+                            LazyVGrid(columns:[GridItem(.adaptive(minimum:214,maximum:306),spacing:11)],spacing:11) {
                                 ForEach(candidates.dropFirst(offset).prefix(limit),id:\.id) {row in
                                     memberCard(row)
                                 }
@@ -53,15 +53,15 @@ struct ProxyPage:View {
                                 ForEach(candidates.dropFirst(offset).prefix(limit),id:\.id) {row in
                                     memberRow(row)
                                 }
-                            }
+                            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:6,elevated:true)
                         }
                     }.id("\(offset)-\(gridView)")
                 }
                 HStack {
-                    Text(core.preferences.string("probeMode")=="url-test" ? "当前为 HTTP 204 端到端真延迟测速，点击延迟即可单测。":"点击延迟测速，悬停查看失败原因和建议。可在设置切换 204 测速。")
+                    Text(core.preferences.string("probeMode")=="url-test" ? "HTTP 204 端到端真延迟 · 点击延迟胶囊可单测":"首跳握手延迟 · 点击延迟胶囊可单测（设置可切 HTTP 204）")
                         .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1)
                     Spacer(minLength:0)
-                    Button {confirm=true} label:{Label("批量测速…",systemImage:"bolt.fill")}.disabled(!noWork || batchIDs.isEmpty)
+                    Text("共 \(candidates.count) 项").font(TypeScale.note.font).foregroundStyle(Ink.soft)
                     PageBar(start:offset,count:limit,total:candidates.count){offset=$0}
                 }
             }
@@ -82,84 +82,118 @@ struct ProxyPage:View {
     }
     var choices:some View {
         let path=core.groupPath(group.id)
-        let examples=core.examples(using:group.id)
         let other=core.fallback
         let otherGroup=core.groupID(other.string("target"))
-        let label=core.pathLabel(other.strings("path"))
-        return VStack(alignment:.leading,spacing:9) {
+        return VStack(alignment:.leading,spacing:11) {
+            // 横向可滚动策略组胶囊标签栏：1 秒直切策略组，彻底告别多层下拉与堆叠文字。
+            ScrollView(.horizontal,showsIndicators:false) {
+                HStack(spacing:8) {
+                    ForEach(core.groups,id:\.id) { g in
+                        let active = nav.selectedGroup == g.id
+                        let currentLeaf = core.groupPath(g.id).last ?? ""
+                        let leafEntry = core.index.entries[currentLeaf] ?? [:]
+                        let leafName = currentLeaf.isEmpty ? "" : RegionFlag.cleanTitle(core.name(currentLeaf))
+                        let leafFlag = currentLeaf.isEmpty ? nil : RegionFlag.flag(region:leafEntry.string("region"),name:core.name(currentLeaf))
+                        Button { nav.selectedGroup = g.id } label: {
+                            HStack(spacing:6) {
+                                Text(g.label).font(active ? TypeScale.emphasis.font : TypeScale.name.font)
+                                    .foregroundStyle(active ? .white : Ink.primary)
+                                if !leafName.isEmpty {
+                                    Text((leafFlag.map { $0 + " " } ?? "") + leafName)
+                                        .font(TypeScale.caption.font)
+                                        .foregroundStyle(active ? Color.white.opacity(0.92) : Ink.soft)
+                                        .lineLimit(1)
+                                        .padding(.horizontal,6).padding(.vertical,2)
+                                        .background(active ? Color.white.opacity(0.20) : Ink.subtle,in:RoundedRectangle(cornerRadius:5,style:.continuous))
+                                } else if g.string("kind") != "select" {
+                                    Text(Format.kind(g.string("kind")))
+                                        .font(TypeScale.caption.font)
+                                        .foregroundStyle(active ? Color.white.opacity(0.92) : Ink.teal)
+                                        .padding(.horizontal,6).padding(.vertical,2)
+                                        .background(active ? Color.white.opacity(0.20) : Ink.teal.opacity(0.12),in:RoundedRectangle(cornerRadius:5,style:.continuous))
+                                }
+                            }
+                            .padding(.horizontal,12).padding(.vertical,7)
+                            .background(active ? Ink.blue : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                            .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(active ? Ink.blue : Ink.stroke,lineWidth:1))
+                            .contentShape(Rectangle())
+                        }.buttonStyle(.plain).help(g.label + " · " + core.name(g.string("feed")))
+                    }
+                    let allActive = nav.selectedGroup.isEmpty
+                    Button { nav.selectedGroup = "" } label: {
+                        Text("全部节点").font(allActive ? TypeScale.emphasis.font : TypeScale.name.font)
+                            .foregroundStyle(allActive ? .white : Ink.primary)
+                            .padding(.horizontal,12).padding(.vertical,7)
+                            .background(allActive ? Ink.blue : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                            .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(allActive ? Ink.blue : Ink.stroke,lineWidth:1))
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }.padding(.vertical,1)
+            }
+            Hairline().opacity(0.65)
             HStack(spacing:10) {
-                GroupTitle("策略组")
-                ChoiceMenu("策略组",selection:$nav.selectedGroup,value:group.isEmpty ? "全部节点":group.label+" · "+core.name(group.string("feed"))) {
-                    Text("全部节点").tag("")
-                    ForEach(core.groups,id:\.id) {g in Text(g.label+" · "+core.name(g.string("feed"))).tag(g.id) }
-                }.frame(minWidth:128,maxWidth:263).help("查看该组的成员。各组单独选择，切换列表不会修改规则。")
-                if !group.isEmpty {Pill(Format.kind(group.string("kind")),Ink.blue)}
-                Spacer(minLength:0)
+                if !group.isEmpty {
+                    let leaf = path.last ?? ""
+                    let leafEntry = core.index.entries[leaf] ?? [:]
+                    Text("当前生效").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                    if !leaf.isEmpty && core.index.entries[leaf] != nil {
+                        RegionFlagView(region:leafEntry.string("region"),name:core.name(leaf),size:14,fallbackSymbol:"")
+                    }
+                    let pathText = core.pathLabel(Array(path.dropFirst()))
+                    Text(pathText).font(TypeScale.emphasis.font).foregroundStyle(path.isEmpty ? Ink.amber : Ink.primary)
+                        .lineLimit(1).truncationMode(.middle).help(pathText)
+                    if !leaf.isEmpty, core.index.entries[leaf] != nil {
+                        Pill(core.latency(leaf), core.latencyColor(leaf))
+                    }
+                } else {
+                    Text(core.mode == "direct" ? "直连模式下普通流量直连，各策略组保留原选择" : "查看或测速全部节点，切入对应策略组点击卡片即可切换出口")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1)
+                }
+                Spacer(minLength:6)
                 if !group.isEmpty && core.usesSelection && group.id != core.selected {
                     LinkButton("用作"+core.selectionLabel){core.choose(group.id)}
+                } else if !otherGroup.isEmpty && otherGroup != group.id && core.mode != "direct" {
+                    LinkButton("查看兜底组"){nav.selectedGroup=otherGroup}
                 }
-                LinkButton("分流规则",arrow:true){nav.rulesSource="";nav.page = .rules}
+                Button {confirm=true} label:{Label("一键测速",systemImage:"bolt.fill")}
+                    .buttonStyle(PrimaryButtonStyle(compact:true)).disabled(!noWork || batchIDs.isEmpty)
                 Picker("视图样式",selection:$gridView) {
                     Image(systemName:"square.grid.2x2").tag(true).help("卡片网格")
                     Image(systemName:"list.bullet").tag(false).help("列表视图")
                 }.pickerStyle(.segmented).labelsHidden().frame(width:68)
             }
-            if !group.isEmpty {
-                HStack(spacing:10) {
-                    Text(group.string("kind")=="select" ? "本组选择":"首选路径").font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                    let pathText=core.pathLabel(Array(path.dropFirst()))
-                    Text(pathText).font(TypeScale.name.font).foregroundStyle(path.isEmpty ? Ink.amber:Ink.primary)
-                        .lineLimit(1).truncationMode(.middle).help(pathText)
-                    if let node=path.last,core.index.entries[node] != nil {
-                        Pill(core.latency(node),core.latencyColor(node))
-                    }
-                    Spacer(minLength:0)
-                    if core.mode=="direct" {
-                        Text("直连模式下保留选择").font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                    } else if !examples.isEmpty {
-                        Text("关联预览 · "+examples).font(TypeScale.note.font).lineLimit(1).foregroundStyle(Ink.soft).help(examples)
-                    }
-                }
-            } else {
-                Hint(core.usesSelection ? "可单独设置"+core.selectionLabel+"，各策略组保留原选择。":"在这里查看和测速。需要更换节点时，请在对应的手选组中选择。")
-            }
-            if core.mode=="direct" {
-                Hint("普通流量直连。局域网配置和已连接的公司 VPN 范围仍生效。")
-            } else {
-                HStack(spacing:10) {
-                    Text(core.fallbackLabel).font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                    Text(label).font(TypeScale.note.font).lineLimit(1).truncationMode(.middle).help(label)
-                    Spacer(minLength:0)
-                    if !otherGroup.isEmpty && otherGroup != group.id {
-                        LinkButton("查看该组"){nav.selectedGroup=otherGroup}
-                    } else if group.string("kind")=="select" {
-                        Text("点击卡片立即切换本组出口").font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                    } else if !group.isEmpty {
-                        Text("连接失败时按顺序尝试其他成员").font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                    }
-                }
-            }
-        }.cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:11,padding:12)
+        }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:13,elevated:true)
     }
     var filtersBar:some View {
         HStack(spacing:8) {
-            FinderField("搜索节点",$search)
+            FinderField("搜索节点名称或地区…",$search)
             Toggle(isOn:$stars) {
-                Image(systemName:stars ? "star.fill":"star").font(.system(size:13,weight:.medium))
-                    .foregroundStyle(stars ? Ink.amber:Ink.soft)
-                    .frame(width:28,height:28)
-                    .background(stars ? Ink.amber.opacity(0.12) : Ink.page,in:RoundedRectangle(cornerRadius:7,style:.continuous))
-                    .overlay(RoundedRectangle(cornerRadius:7,style:.continuous).strokeBorder(stars ? Ink.amber.opacity(0.55) : Ink.soft.opacity(0.3),lineWidth:1))
+                HStack(spacing:4) {
+                    Image(systemName:stars ? "star.fill":"star").font(.system(size:12,weight:.medium))
+                        .foregroundStyle(stars ? Ink.amber : Ink.soft)
+                    Text("仅收藏").font(TypeScale.note.font).foregroundStyle(stars ? Ink.primary : Ink.soft)
+                }
+                .padding(.horizontal,9).frame(minHeight:28)
+                .background(stars ? Ink.amber.opacity(0.12) : Ink.page,in:RoundedRectangle(cornerRadius:7,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:7,style:.continuous).strokeBorder(stars ? Ink.amber.opacity(0.55) : Ink.stroke,lineWidth:1))
+                .contentShape(Rectangle())
+            }.toggleStyle(.button).buttonStyle(.plain).help("仅看收藏节点")
+            Toggle(isOn:Binding(get:{availability=="available"},set:{availability = $0 ? "available" : ""})) {
+                Text("仅可达").font(TypeScale.note.font).foregroundStyle(availability=="available" ? Ink.teal : Ink.soft)
+                    .padding(.horizontal,9).frame(minHeight:28)
+                    .background(availability=="available" ? Ink.teal.opacity(0.11) : Ink.page,in:RoundedRectangle(cornerRadius:7,style:.continuous))
+                    .overlay(RoundedRectangle(cornerRadius:7,style:.continuous).strokeBorder(availability=="available" ? Ink.teal.opacity(0.5) : Ink.stroke,lineWidth:1))
                     .contentShape(Rectangle())
-            }.toggleStyle(.button).buttonStyle(.plain).help("仅收藏").accessibilityLabel("仅收藏")
-            Options("订阅",$source,[("","所有订阅")]+core.feeds.filter{$0.bool("enabled")}.map{($0.id,$0.label)},108)
-            Options("协议",$kind,[("","所有协议")]+Set(core.nodes.map{Format.transport($0)}).sorted().map{($0,$0)},102)
-            Options("地区",$region,[("","地区")]+Set(core.nodes.map{$0.string("region")}).filter{!$0.isEmpty}.sorted().map{($0,$0)},80)
-            Options("可用性",$availability,[("","状态"),("available","可达"),("failed","不可达"),("unknown","未测")],80)
-            Options("排序",$order,[("","原顺序"),("name","按名称"),("latency","低延迟"),("region","按地区")],88)
+            }.toggleStyle(.button).buttonStyle(.plain).help("仅显示测速可达的节点")
+            Spacer(minLength:0)
+            if core.feeds.filter({$0.bool("enabled")}).count > 1 {
+                Options("订阅",$source,[("","所有订阅")]+core.feeds.filter{$0.bool("enabled")}.map{($0.id,$0.label)},104)
+            }
+            Options("协议",$kind,[("","所有协议")]+Set(core.nodes.map{Format.transport($0)}).sorted().map{($0,$0)},98)
+            Options("排序",$order,[("","原顺序"),("latency","按延迟"),("region","按地区"),("name","按名称")],88)
         }
     }
-    /// Clash 风格自适应节点卡片：点击卡片即可选择，右上角收藏，右下角延迟测速胶囊。
+    /// 高颜值自适应节点卡片：带国旗/地区图标、选中态蓝边对勾、协议/UDP 胶囊与可点击测速延迟胶囊。
     func memberCard(_ r:Fields)->some View {
         let id=r.id
         let nested = !core.groupID(id).isEmpty
@@ -168,28 +202,34 @@ struct ProxyPage:View {
         let selected=group.isEmpty ? core.usesSelection && core.selected==id : group.string("kind")=="select" && member==id
         let used = !group.isEmpty && core.groupPath(group.id).dropFirst().first==id
         let selectable = (group.isEmpty && core.usesSelection) || group.string("kind")=="select"
-        let name=core.name(id)
+        let rawName=core.name(id)
+        let displayName = isNode ? RegionFlag.cleanTitle(rawName) : rawName
         let isBusy=core.busyJobs.bool(id)
         let health=core.index.health.object(id)
         let failure=health.string("error")
         let region=r.string("region")
-        return VStack(alignment:.leading,spacing:8) {
-            HStack(spacing:6) {
+        return VStack(alignment:.leading,spacing:10) {
+            HStack(spacing:7) {
+                if isNode {
+                    RegionFlagView(region:region,name:rawName,size:15,fallbackSymbol:"globe",fallbackColor:selected ? Ink.blue : Ink.soft)
+                } else if nested {
+                    Image(systemName:"rectangle.3.group").font(.system(size:12)).foregroundStyle(Ink.blue)
+                } else {
+                    Image(systemName:"arrow.right.circle").font(.system(size:12)).foregroundStyle(Ink.teal)
+                }
+                Text(displayName).font(selected ? TypeScale.emphasis.font : TypeScale.name.font)
+                    .foregroundStyle(selected ? Ink.blue : Ink.primary)
+                    .lineLimit(1).truncationMode(.middle).help(rawName)
                 if selected {
                     Image(systemName:"checkmark.circle.fill").font(.system(size:13)).foregroundStyle(Ink.blue)
                 } else if used {
                     Image(systemName:"bolt.circle.fill").font(.system(size:13)).foregroundStyle(Ink.teal)
-                } else if nested {
-                    Image(systemName:"rectangle.3.group").font(.system(size:12)).foregroundStyle(Ink.blue)
                 }
-                Text(name).font(selected ? TypeScale.emphasis.font : TypeScale.name.font)
-                    .foregroundStyle(selected ? Ink.blue : Ink.primary)
-                    .lineLimit(1).truncationMode(.middle).help(name)
                 Spacer(minLength:2)
                 if isNode {
                     Button { core.send("star",["id":id,"on":!starred]) } label:{
                         Image(systemName:starred ? "star.fill":"star").font(.system(size:11))
-                            .foregroundStyle(starred ? Ink.amber : Ink.soft.opacity(0.6))
+                            .foregroundStyle(starred ? Ink.amber : Ink.soft.opacity(0.45))
                     }.buttonStyle(.plain).help(starred ? "取消收藏":"收藏")
                 } else if nested {
                     Button { nav.selectedGroup=id } label:{
@@ -197,15 +237,20 @@ struct ProxyPage:View {
                     }.buttonStyle(.plain).help("查看组员")
                 }
             }
-            HStack(spacing:6) {
+            HStack(spacing:5) {
                 if isNode {
                     Text(Format.transport(r)).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+                        .padding(.horizontal,5).padding(.vertical,2)
+                        .background(Ink.subtle,in:RoundedRectangle(cornerRadius:4,style:.continuous))
                     if r.bool("udp") {
                         Text("UDP").font(TypeScale.caption.font).foregroundStyle(Ink.teal)
-                            .padding(.horizontal,4).padding(.vertical,1).background(Ink.teal.opacity(0.1),in:RoundedRectangle(cornerRadius:4))
+                            .padding(.horizontal,5).padding(.vertical,2)
+                            .background(Ink.teal.opacity(0.11),in:RoundedRectangle(cornerRadius:4,style:.continuous))
                     }
                     if !region.isEmpty {
                         Text(region).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+                            .padding(.horizontal,5).padding(.vertical,2)
+                            .background(Ink.subtle,in:RoundedRectangle(cornerRadius:4,style:.continuous))
                     }
                 } else if nested {
                     Text(Format.kind(r.string("kind"))+" · "+core.pathLabel(Array(core.groupPath(id).dropFirst())))
@@ -215,16 +260,19 @@ struct ProxyPage:View {
                 }
                 Spacer(minLength:4)
                 if isNode {
+                    let latColor = isBusy ? Ink.soft : core.latencyColor(id)
                     Button {core.probe([id])} label:{
                         Text(isBusy ? "测速中…":core.latency(id)).font(TypeScale.caption.font)
-                            .foregroundStyle(isBusy ? Ink.soft:core.latencyColor(id))
+                            .foregroundStyle(latColor)
+                            .padding(.horizontal,7).padding(.vertical,2)
+                            .background(latColor.opacity(0.11),in:RoundedRectangle(cornerRadius:5,style:.continuous))
                     }.buttonStyle(.plain).disabled(isBusy)
                         .help(failure.isEmpty ? "点击测速 · "+Format.date(health.known("checked")):ProbeReport.reason(failure).advice+" 点击重试。")
                 }
             }
         }
         .frame(maxWidth:.infinity,alignment:.leading)
-        .interactiveCard(selected:selected,accent:Ink.blue,cornerRadius:10,paddingH:11,paddingV:9)
+        .interactiveCard(selected:selected,accent:Ink.blue,cornerRadius:11,paddingH:12,paddingV:11,baseFill:Ink.page)
         .onTapGesture {
             if selectable {
                 core.choose(id, in: group.id)
@@ -262,7 +310,12 @@ struct ProxyPage:View {
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).help("查看"+name+"的成员").cell()
             } else {
-                NameDetail(name,r.string("feed").isEmpty ? "内置出口":core.name(r.string("feed")),used ? Ink.blue:Ink.primary).cell()
+                HStack(spacing:7) {
+                    if isNode {
+                        RegionFlagView(region:region,name:name,size:14,fallbackSymbol:"globe",fallbackColor:used ? Ink.blue : Ink.soft)
+                    }
+                    NameDetail(isNode ? RegionFlag.cleanTitle(name) : name,r.string("feed").isEmpty ? "内置出口":core.name(r.string("feed")),used ? Ink.blue:Ink.primary)
+                }.cell()
             }
             Text(isNode ? Format.transport(r) : nested ? Format.kind(r.string("kind")):"—").cell(103)
             Text(region.isEmpty ? "—":region).foregroundStyle(Ink.soft).cell(67)

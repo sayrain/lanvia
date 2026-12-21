@@ -36,14 +36,14 @@ struct VPNAction:View {
         Group {
             switch core.phase {
             case .otp:
-                Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(PrimaryButtonStyle(compact:compact))
+                Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigo))
             case .connecting:
                 Button("取消"){core.send("disconnect")}
             case .connected:
                 Button("断开"){core.send("disconnect")}
             default:
                 let p=profile.isEmpty ? core.current : profile
-                Button(p.isEmpty ? "添加配置" : core.phase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact))
+                Button(p.isEmpty ? "添加配置" : core.phase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigo))
             }
         }.disabled(!core.ready || core.tunChanging || core.recovery)
     }

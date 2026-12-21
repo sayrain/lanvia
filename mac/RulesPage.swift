@@ -19,7 +19,25 @@ struct RulesPage:View {
         return "按顺序匹配。实际出口以活跃连接为准。"
     }
     var body:some View {
-        VStack(alignment:.leading,spacing:13) {
+        VStack(alignment:.leading,spacing:12) {
+            // 顶部 5 步可视化优先级流向条：让用户 1 秒看懂流量匹配先后顺序，点击任意阶段可快速筛选。
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing:6) {
+                    flowStage("1. 公司 VPN", tag: "company", color: Ink.indigo)
+                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                    flowStage("2. 局域网", tag: "system", color: Ink.soft)
+                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                    flowStage("3. 本地规则", tag: "local", color: Ink.blue)
+                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                    flowStage("4. 订阅规则", tag: "subscription", color: Ink.soft)
+                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                    flowStage("5. 兜底匹配", tag: "", color: Ink.soft)
+                    Spacer(minLength:0)
+                }
+                Text(explanation)
+                    .font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:12,elevated:true)
+
             HStack(spacing:12) {
                 Picker("来源",selection:$nav.rulesSource) {
                     Text("全部").tag("")
@@ -32,57 +50,59 @@ struct RulesPage:View {
                 Spacer(minLength:2)
                 FinderField("搜索 #编号、条件或策略组",$search)
             }
-            HStack {
-                Text(explanation)
-                    .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(2)
-                Spacer()
-                if core.state.number("exceptionCount")>0 {
-                    LinkButton("本地例外 \(core.state.number("exceptionCount"))…"){nav.edit(.conflicts,["active":true])}
-                }
-                if result.number("conflicts")>0 {
-                    LinkButton("处理策略冲突…"){
-                        nav.edit(.conflicts,["group":nav.rulesSource,"search":String(search.clean.prefix(110))])
-                    }.accessibilityIdentifier("review-conflicts")
-                }
-                if result.number("conflicts")>0 || warning {
-                    Toggle("仅看策略冲突 \(result.number("conflicts"))",isOn:$warning).toggleStyle(.checkbox)
-                        .font(TypeScale.note.font).foregroundStyle(result.number("conflicts")>0 ? Ink.amber:Ink.soft)
-                        .help("完整覆盖且当前 TCP 首选出口不同才提示。同一出口不计冲突，待解析的结果需在连接中确认。")
-                }
-            }
-            HeaderLine {
-                Text("顺序").cell(44)
-                Text("来源").cell(84)
-                Text("条件与匹配值").cell()
-                Text("规则目标").cell(118)
-                Text("命中与出口 · 预判").cell(reviewWidth,.trailing)
-            }
-            if items.isEmpty {
-                empty
-            } else {
-                ScrollViewReader {reader in
-                    ScrollView {
-                        LazyVStack(spacing:2) {
-                            ForEach(items.indices,id:\.self) {i in
-                                let r=items[i]
-                                let order=r.number("order")
-                                VStack(spacing:0) {
-                                    row(r)
-                                    if order>0 && expanded==order && !r.object("hit").isEmpty {
-                                        RuleHitDetail(row:r)
-                                    }
-                                    Hairline()
-                                }.id(i)
-                            }
-                        }
-                    }.id(offset)
-                    .onChange(of:expanded){
-                        if expanded>0,let index=items.firstIndex(where:{$0.number("order")==expanded}) {
-                            DispatchQueue.main.async{reader.scrollTo(index)}
-                        }
+            if core.state.number("exceptionCount")>0 || result.number("conflicts")>0 || warning {
+                HStack {
+                    Spacer()
+                    if core.state.number("exceptionCount")>0 {
+                        LinkButton("本地例外 \(core.state.number("exceptionCount"))…"){nav.edit(.conflicts,["active":true])}
+                    }
+                    if result.number("conflicts")>0 {
+                        LinkButton("处理策略冲突…"){
+                            nav.edit(.conflicts,["group":nav.rulesSource,"search":String(search.clean.prefix(110))])
+                        }.accessibilityIdentifier("review-conflicts")
+                    }
+                    if result.number("conflicts")>0 || warning {
+                        Toggle("仅看策略冲突 \(result.number("conflicts"))",isOn:$warning).toggleStyle(.checkbox)
+                            .font(TypeScale.note.font).foregroundStyle(result.number("conflicts")>0 ? Ink.amber:Ink.soft)
+                            .help("完整覆盖且当前 TCP 首选出口不同才提示。同一出口不计冲突，待解析的结果需在连接中确认。")
                     }
                 }
             }
+            VStack(alignment:.leading,spacing:6) {
+                HeaderLine {
+                    Text("顺序").cell(44)
+                    Text("来源").cell(84)
+                    Text("条件与匹配值").cell()
+                    Text("规则目标").cell(132)
+                    Text("命中与出口 · 预判").cell(reviewWidth,.trailing)
+                }
+                if items.isEmpty {
+                    empty
+                } else {
+                    ScrollViewReader {reader in
+                        ScrollView {
+                            LazyVStack(spacing:2) {
+                                ForEach(items.indices,id:\.self) {i in
+                                    let r=items[i]
+                                    let order=r.number("order")
+                                    VStack(spacing:0) {
+                                        row(r)
+                                        if order>0 && expanded==order && !r.object("hit").isEmpty {
+                                            RuleHitDetail(row:r)
+                                        }
+                                        Hairline().opacity(0.65)
+                                    }.id(i)
+                                }
+                            }
+                        }.id(offset)
+                        .onChange(of:expanded){
+                            if expanded>0,let index=items.firstIndex(where:{$0.number("order")==expanded}) {
+                                DispatchQueue.main.async{reader.scrollTo(index)}
+                            }
+                        }
+                    }
+                }
+            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:10,elevated:true)
             HStack {
                 if !core.state.string("undoStrict").isEmpty {CertificateUndoButton()}
                 else if core.state.bool("canUndo") {
@@ -114,33 +134,53 @@ struct RulesPage:View {
             EmptyState("slider.horizontal.3","暂无本地规则","可以添加一条规则，或从 Clash 配置中只导入规则。","添加规则…"){nav.edit(.rule)}
         }
     }
+    private func flowStage(_ label:String, tag:String, color:Color)->some View {
+        let selected = !tag.isEmpty && nav.rulesSource == tag
+        return Button {
+            nav.rulesSource = selected ? "" : tag
+        } label: {
+            Text(label).font(TypeScale.caption.font)
+                .foregroundStyle(selected ? .white : color)
+                .padding(.horizontal,8).padding(.vertical,4)
+                .background(selected ? color : color.opacity(0.10),in:RoundedRectangle(cornerRadius:6,style:.continuous))
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
     func row(_ r:Fields)->some View {
         let local=r.string("group")=="local"
         let index=r.number("index")
         let enabled = !r.bool("disabled")
         let group=r.string("group")
         let source=["system":"系统","company":"公司范围","local":"本地","gateway":"网关授权"][group] ?? core.rowName(r.string("source"))
+        let sourceColor:Color = group=="local" ? Ink.blue : (group=="company" || group=="gateway") ? Ink.indigo : Ink.soft
         let target=r.string("target")
         let resolved=target=="SELECTED" ? core.selected:target
         let routeGroup=core.groupID(resolved)
-        let category=r.string("kind")+(r.bool("noResolve") ? " · no-resolve":"")
+        let kindMap=["DOMAIN-SUFFIX":"域名后缀","DOMAIN":"完整域名","DOMAIN-KEYWORD":"域名关键字","IP-CIDR":"IP 网段","IP-CIDR6":"IPv6 网段","IP-RANGE":"IP 范围","PROCESS-NAME":"应用进程","PROCESS-PATH":"进程路径","DST-PORT":"目标端口","NETWORK":"传输协议","GEOSITE":"国内域名库","GEOIP":"国内 IP 库","LAN":"局域网","MATCH":"兜底 MATCH"]
+        let category=(kindMap[r.string("kind")] ?? r.string("kind"))+(r.bool("noResolve") ? " · no-resolve":"")
         let grants=r.object("resource")
         let hit=r.object("hit")
         let order=r.number("order")
         let extra = grants.isEmpty ? "" : " · "+grants.string("protocol").uppercased()+" \(grants.number("from"))–\(grants.number("to"))"
         return HStack(spacing:12) {
             Text(enabled && r.number("order")>0 ? String(r.number("order")):"—").foregroundStyle(Ink.soft).cell(44)
-            Text(source).cell(84).help(source)
+            Pill(source, sourceColor).frame(width:84,alignment:.leading).help(source)
             NameDetail(r.string("value").isEmpty ? "其余目标":r.string("value"),category+extra,enabled ? Ink.primary:Ink.soft).cell()
             if !routeGroup.isEmpty {
                 let path=core.groupPath(routeGroup)
-                let detail=path.last.map{core.name($0)} ?? "暂无可用出口"
+                let leaf = path.last ?? ""
+                let leafEntry = core.index.entries[leaf] ?? [:]
+                let rawDetail = leaf.isEmpty ? "暂无可用出口" : core.name(leaf)
+                let flag = leaf.isEmpty ? nil : RegionFlag.flag(region:leafEntry.string("region"),name:rawDetail)
+                let detail = flag.map { $0 + " " + RegionFlag.cleanTitle(rawDetail) } ?? rawDetail
                 Button {nav.inspectPolicy(group:routeGroup)} label:{
                     NameDetail(core.name(routeGroup),hit.strings("path").last==path.last && !hit.bool("needsIP") ? "":detail,Ink.blue)
-                }.buttonStyle(.plain).cell(118).help(core.pathLabel(path))
+                }.buttonStyle(.plain).cell(132).help(core.pathLabel(path))
             } else {
                 let name=target=="SELECTED" && !resolved.isEmpty ? core.name(resolved):core.name(target)
-                Text(name).cell(118).help(name)
+                let exitColor:Color = target=="DIRECT" ? Ink.teal : target=="VPN" ? Ink.indigo : target=="REJECT" ? Ink.bad : Ink.blue
+                Pill(name, exitColor).frame(width:132,alignment:.leading).help(name)
             }
             HStack(spacing:6) {
                 Spacer(minLength:0)

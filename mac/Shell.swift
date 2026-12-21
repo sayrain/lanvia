@@ -39,7 +39,7 @@ private struct SidebarRow:View {
                 if page.isActivity {ActiveConnections(badge:true)}
                 if page == .vpn {
                     if core.phase == .connected {
-                        Circle().fill(Ink.teal).frame(width:7,height:7).accessibilityLabel("已连接")
+                        Circle().fill(Ink.indigo).frame(width:7,height:7).accessibilityLabel("已连接")
                     } else if core.phase == .error || core.phase == .otp {
                         Image(systemName:core.phase == .otp ? "key":"exclamationmark.circle")
                             .font(.system(size:12)).foregroundStyle(Ink.amber).accessibilityLabel(core.phaseLabel)
@@ -80,7 +80,10 @@ struct Sidebar:View {
             }.padding(.leading,6).padding(.top,44).padding(.bottom,18).accessibilityElement(children:.combine)
             ForEach(Page.primarySidebar) {SidebarRow(page:$0)}
             Spacer(minLength:4)
-            SidebarRow(page:.settings)
+            HStack(spacing:6) {
+                SidebarRow(page:.settings)
+                AppearanceQuickToggle(style:.pill).fixedSize()
+            }
             Hairline().padding(.horizontal,8).padding(.vertical,9)
             VStack(alignment:.leading,spacing:6) {
                 HStack(spacing:7) {
@@ -88,15 +91,15 @@ struct Sidebar:View {
                     Text(status).font(TypeScale.note.font).foregroundStyle(Ink.primary).lineLimit(1)
                     Spacer(minLength:0)
                     if core.phase == .connected {
-                        Image(systemName:"lock.shield.fill").font(.system(size:11)).foregroundStyle(Ink.teal).help("企业 VPN 已连接")
+                        Image(systemName:"lock.shield.fill").font(.system(size:11)).foregroundStyle(Ink.indigo).help("企业 VPN 已连接")
                     }
                 }
                 SidebarRate()
-            }.padding(.horizontal,10).padding(.vertical,8)
-                .background(Ink.page.opacity(0.55),in:RoundedRectangle(cornerRadius:8,style:.continuous))
-                .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Ink.stroke.opacity(0.8),lineWidth:1))
+            }.padding(.horizontal,10).padding(.vertical,9)
+                .background(Ink.page.opacity(0.85),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(Ink.stroke.opacity(0.9),lineWidth:1))
                 .padding(.bottom,14)
-        }.padding(.horizontal,12).frame(width:186)
+        }.padding(.horizontal,12).frame(width:194)
             .background {
                 ZStack {
                     VisualEffectView(material:.sidebar,blendingMode:.behindWindow)
@@ -126,6 +129,9 @@ struct RootView:View {
             VStack(alignment:.leading,spacing:0) {
                 HStack(spacing:10) {
                     Text(nav.page.isActivity ? "网络活动" : nav.page.label).font(TypeScale.title.font).accessibilityAddTraits(.isHeader)
+                    if nav.page == .overview && core.ready {
+                        Pill(core.networkActive ? "通路已接管" : "待命", core.networkActive ? Ink.teal : Ink.soft)
+                    }
                     if nav.page.isActivity {
                         Picker("网络活动",selection:Binding(get:{nav.page},set:{nav.page=$0})) {
                             ForEach(Page.activityTabs) {tab in Text(tab.shortLabel).tag(tab)}
@@ -133,7 +139,7 @@ struct RootView:View {
                     }
                     Spacer()
                     header.font(TypeScale.body.font).disabled(!core.ready)
-                }.padding(.horizontal,24).frame(height:60)
+                }.padding(.horizontal,24).frame(height:60).background(Ink.page)
                 Hairline()
                 VStack(alignment:.leading,spacing:14) {
                     IssueStrip()
@@ -144,7 +150,7 @@ struct RootView:View {
                         content.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
                     }
                 }.padding(.horizontal,24).padding(.top,18).padding(.bottom,15)
-            }.background(Ink.page).buttonStyle(ActionButtonStyle())
+            }.background(Ink.canvas).buttonStyle(ActionButtonStyle())
         }.font(TypeScale.body.font).foregroundStyle(Ink.primary).ignoresSafeArea()
         .sheet(item:$nav.editor,onDismiss:{
             if core.ready {core.send("discard")}

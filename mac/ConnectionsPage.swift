@@ -40,7 +40,17 @@ struct ConnectionsPage:View {
     var context:[String] {[route,network,dimension,order,String(ascending)]}
     var body:some View {
         let rows=base.rows(aggregated ? "groups":"connections")
-        VStack(alignment:.leading,spacing:13) {
+        let rate=meter.snapshot.object("rate")
+        let downVal=Format.value(rate.number("down"))
+        let upVal=Format.value(rate.number("up"))
+        VStack(alignment:.leading,spacing:12) {
+            // 顶部 4 格实时连接 KPI 概览卡片
+            HStack(spacing:10) {
+                Pair("实时下载","\(downVal.amount) \(downVal.unit)/s",Ink.blue).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
+                Pair("实时上传","\(upVal.amount) \(upVal.unit)/s",Ink.teal).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
+                Pair("活跃连接","\(meter.snapshot.number("active")) 条",Ink.primary).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
+                Pair("企业 VPN",core.phase == .connected ? "已连接" : "未连接",core.phase == .connected ? Ink.indigo : Ink.soft).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
+            }
             HStack(spacing:10) {
                 FinderField("搜索应用、目标、#规则编号或节点",$nav.connectionSearch)
                 Options("出口",$route,[("","全部出口"),("DIRECT","直连"),("PROXY","代理"),("VPN","企业 VPN")],114)
@@ -50,47 +60,49 @@ struct ConnectionsPage:View {
                 IconButton(ascending ? "arrow.up":"arrow.down",ascending ? "升序":"降序"){ascending.toggle()}
                 Button("全部断开",role:.destructive){closeAllPrompt=true}.disabled(meter.snapshot.number("active")==0)
             }
-            if aggregated {
-                HeaderLine {
-                    Text("聚合项").cell()
-                    Text("连接数").cell(80,.trailing)
-                    Text("下载").cell(96,.trailing)
-                    Text("上传").cell(96,.trailing)
-                    Text("总流量").cell(100,.trailing)
-                }
-            } else {
-                HeaderLine {
-                    Text("应用").cell(108)
-                    Text("目标与协议").cell()
-                    Text("实际出口").cell(132)
-                    Text("时长").cell(76,.trailing)
-                    Text("下载 / 上传").cell(99,.trailing)
-                    Text("").cell(24)
-                }
-            }
-            if rows.isEmpty {
-                if meter.snapshot.number("active")==0 {
-                    EmptyState("arrow.left.arrow.right","暂无活跃连接",core.networkActive ? "接管的应用发起请求后，连接会显示在这里。":(core.phase == .connected ? NetworkSetup.connectedHint:"在总览开启系统代理或 TUN 后查看应用连接。"),"查看总览"){nav.page = .overview}
-                } else {
-                    EmptyState("magnifyingglass","没有匹配的连接","可调整目标、协议或出口。","清除筛选"){route="";network="";nav.connectionSearch=""}
-                }
-            } else {
-                ScrollView {
-                    LazyVStack(spacing:1) {
-                        ForEach(rows,id:\.connectionKey) {r in
-                            if aggregated { aggregate(r) }
-                            else { connection(r) }
-                        }
+            VStack(alignment:.leading,spacing:6) {
+                if aggregated {
+                    HeaderLine {
+                        Text("聚合项").cell()
+                        Text("连接数").cell(80,.trailing)
+                        Text("下载").cell(96,.trailing)
+                        Text("上传").cell(96,.trailing)
+                        Text("总流量").cell(100,.trailing)
                     }
-                }.id(offset).frame(minHeight:112)
-            }
+                } else {
+                    HeaderLine {
+                        Text("应用").cell(108)
+                        Text("目标与协议").cell()
+                        Text("实际出口").cell(142)
+                        Text("时长").cell(76,.trailing)
+                        Text("下载 / 上传").cell(99,.trailing)
+                        Text("").cell(24)
+                    }
+                }
+                if rows.isEmpty {
+                    if meter.snapshot.number("active")==0 {
+                        EmptyState("arrow.left.arrow.right","暂无活跃连接",core.networkActive ? "接管的应用发起请求后，连接会显示在这里。":(core.phase == .connected ? NetworkSetup.connectedHint:"在总览开启系统代理或 TUN 后查看应用连接。"),"查看总览"){nav.page = .overview}
+                    } else {
+                        EmptyState("magnifyingglass","没有匹配的连接","可调整目标、协议或出口。","清除筛选"){route="";network="";nav.connectionSearch=""}
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing:1) {
+                            ForEach(rows,id:\.connectionKey) {r in
+                                if aggregated { aggregate(r) }
+                                else { connection(r) }
+                            }
+                        }
+                    }.id(offset).frame(minHeight:112)
+                }
+            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:10,elevated:true)
             HStack {
                 Text(aggregated ? "共 \(base.number("matches")) 个匹配连接" : "选择连接查看实际出口。规则编号以建立连接时为准。").font(TypeScale.note.font).foregroundStyle(Ink.soft)
                 Spacer()
                 PageBar(start:offset,count:limit,total:count){offset=$0;query()}
             }
             if !aggregated,let r=rows.first(where:{$0.number("id")==selected}) {
-                detail(r).cardSurface(fill:Ink.subtle,cornerRadius:11,padding:14)
+                detail(r).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:14,elevated:true)
             }
         }
         .onAppear{query()}
@@ -135,10 +147,23 @@ struct ConnectionsPage:View {
         let app=r.string("process").isEmpty ? "未识别":r.string("process")
         let ip=r.string("host").isEmpty ? "":r.string("ip")
         let subtitle=[r.string("network").uppercased()+" · "+String(r.number("port")),ip].filter{!$0.isEmpty}.joined(separator:" · ")
+        let exitKind = r.string("exit")
+        let nodeID = r.string("node")
+        let rawExit = core.exitName(r)
+        let exitColor: Color = exitKind == "VPN" ? Ink.indigo : exitKind == "DIRECT" ? Ink.teal : exitKind == "REJECT" ? Ink.bad : Ink.blue
+        let exitDisplay: String = {
+            if !nodeID.isEmpty, let entry = core.index.entries[nodeID], let f = RegionFlag.flag(region: entry.string("region"), name: rawExit) {
+                return "\(f) \(RegionFlag.cleanTitle(rawExit))"
+            }
+            return rawExit
+        }()
         return HStack(spacing:12) {
-            Text(app).cell(108).help(app)
+            Text(app).font(TypeScale.name.font).cell(108).help(app)
             NameDetail(host,subtitle).cell()
-            NameDetail(core.exitName(r),r.ruleNumber+core.sourceName(r.string("source")),r.string("exit")=="VPN" ? Ink.teal:Ink.primary).cell(132)
+            VStack(alignment:.leading,spacing:2) {
+                Pill(exitDisplay, exitColor)
+                Text(r.ruleNumber+core.sourceName(r.string("source"))).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+            }.frame(width:142,alignment:.leading)
             Text(Format.elapsed(r.number("started"))).font(TypeScale.note.font).cell(76,.trailing)
             VStack(alignment:.trailing,spacing:3) {
                 Text("↓ "+Format.size(r.number("down"))).foregroundStyle(Ink.blue)

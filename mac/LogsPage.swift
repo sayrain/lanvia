@@ -68,30 +68,32 @@ struct LogsPage:View {
                 Button(paused ? "继续":"暂停"){if !paused {frozen=latest};paused.toggle();offset=0}
                 Button("清理…",role:.destructive){remove=true}
             }
-            HeaderLine {
-                Text("时间").cell(88)
-                Text("来源").cell(95)
-                Text("级别").cell(67)
-                Text("事件").cell()
-            }
-            if messages.isEmpty {
-                EmptyState("doc.text.magnifyingglass",core.preferences.number("logs")==0 ? "未记录日志":"暂无匹配的事件","仅在本次运行期间记录固定事件摘要，不保存访问目标或凭据。")
-            } else {
-                ScrollView {
-                    LazyVStack(spacing:3) {
-                        ForEach(min(offset,messages.count)..<min(messages.count,offset+limit),id:\.self) {i in
-                            let r=messages[i]
-                            HStack(alignment:.top,spacing:12) {
-                                Text(Format.clock(r.number("at"))).foregroundStyle(Ink.soft).cell(88).help(Format.date(r.known("at")))
-                                Text(LogItem.source[r.string("kind")] ?? "系统").cell(95)
-                                Pill(LogItem.level[r.string("level")] ?? "信息",LogItem.levelColor(r.string("level"))).cell(67)
-                                Text(LogItem.line(r)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
-                            }.rowsStyle()
-                            Hairline()
+            VStack(alignment:.leading,spacing:6) {
+                HeaderLine {
+                    Text("时间").cell(88)
+                    Text("来源").cell(95)
+                    Text("级别").cell(67)
+                    Text("事件").cell()
+                }
+                if messages.isEmpty {
+                    EmptyState("doc.text.magnifyingglass",core.preferences.number("logs")==0 ? "未记录日志":"暂无匹配的事件","仅在本次运行期间记录固定事件摘要，不保存访问目标或凭据。")
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing:2) {
+                            ForEach(min(offset,messages.count)..<min(messages.count,offset+limit),id:\.self) {i in
+                                let r=messages[i]
+                                HStack(alignment:.top,spacing:12) {
+                                    Text(Format.clock(r.number("at"))).foregroundStyle(Ink.soft).cell(88).help(Format.date(r.known("at")))
+                                    Text(LogItem.source[r.string("kind")] ?? "系统").cell(95)
+                                    Pill(LogItem.level[r.string("level")] ?? "信息",LogItem.levelColor(r.string("level"))).cell(67)
+                                    Text(LogItem.line(r)).textSelection(.enabled).fixedSize(horizontal:false,vertical:true).frame(maxWidth:.infinity,alignment:.leading)
+                                }.rowsStyle()
+                                Hairline().opacity(0.65)
+                            }
                         }
-                    }
-                }.id(offset)
-            }
+                    }.id(offset)
+                }
+            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:10,elevated:true)
             HStack {
                 Text(paused ? "显示已暂停，内核仍按设置记录。" : "仅存于内存，最多 \(core.preferences.number("logs")) 条。").font(TypeScale.note.font).foregroundStyle(Ink.soft)
                 Spacer()

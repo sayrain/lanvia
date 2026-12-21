@@ -1,5 +1,16 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.8 发布验收记录
+
+2026-12-21 · 构建 21 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+
+在 0.10.7 基础上，完成全应用视觉层次、子页面架构、弹窗渐进式折叠、6 格 OTP 企业 VPN 认证浮窗及带国家旗帜图标的菜单栏控制中心全面重构：
+
+- **视觉规范与对比度验证**：96 组浅/深色前景背景组合 WCAG 对比度实测最低 `4.67∶1`（≥ `4.5∶1`），三模式 `swiftc -typecheck` 零错误通过，侧边栏/菜单栏/设置页三处浅色深色外观同步切换通过。
+- **全量回归与线上验签**：`./toolchains/verify test`、11 项 `update-test`、`components-test`、`uninstall-test`、`release-check`、本机 `0.10.7 → 0.10.8` 自动升级验签及线上 `--online` 验签全部通过。
+
+---
+
 ## 0.10.7 发布验收记录
 
 2026-12-21 · 构建 20 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版

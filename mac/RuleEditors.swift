@@ -3,9 +3,19 @@ import SwiftUI
 struct ExitPicker:View {
     @EnvironmentObject var core:Core
     @Binding var selected:String
+    private func nodeDisplay(_ entry: Fields) -> String {
+        let f = RegionFlag.flag(region: entry.string("region"), name: entry.label)
+        let base = f.map { $0 + " " + RegionFlag.cleanTitle(entry.label) } ?? entry.label
+        let feed = core.name(entry.string("feed"))
+        return feed.isEmpty ? base : "\(base) · \(feed)"
+    }
     var body:some View {
         let item=core.index.entries[selected]
-        let value=item.map{$0.label+" · "+core.name($0.string("feed"))} ?? core.name(selected)
+        let isNode = item != nil && core.groupID(selected).isEmpty
+        let value: String = {
+            if let item { return isNode ? nodeDisplay(item) : item.label + " · " + core.name(item.string("feed")) }
+            return core.name(selected)
+        }()
         ChoiceMenu("规则目标",selection:$selected,value:value) {
             ForEach(["SELECTED","DIRECT","REJECT","VPN"],id:\.self){key in Text(core.name(key)).tag(key)}
             if !core.groups.isEmpty {
@@ -22,14 +32,15 @@ struct ExitPicker:View {
                         if !feedNodes.isEmpty {
                             Menu(feed.label + "（\(feedNodes.count)）") {
                                 ForEach(feedNodes, id: \.id) { n in
-                                    Button(n.label) { selected = n.id }
+                                    let f = RegionFlag.flag(region: n.string("region"), name: n.label)
+                                    Button(f.map { $0 + " " + RegionFlag.cleanTitle(n.label) } ?? n.label) { selected = n.id }
                                 }
                             }
                         }
                     }
                 } else {
                     ForEach(core.nodes,id:\.id){n in
-                        Text(n.label+" · "+core.name(n.string("feed"))).tag(n.id)
+                        Text(nodeDisplay(n)).tag(n.id)
                     }
                 }
             }
@@ -48,21 +59,33 @@ struct RuleEditor:View {
     @ViewState private var position="1"
     @ViewState private var generation=0
     @ViewState private var pending=false
+    @ViewState private var showAdvanced=false
     private var isNew:Bool {original.isEmpty || original.bool("quick")}
     private var isIP:Bool {kind.hasPrefix("IP") || kind=="GEOIP"}
     private var count:Int {core.state.number("localCount")+(isNew ? 1:0)}
     private var geographic:Bool {kind=="GEOSITE" || kind=="GEOIP"}
+    private var previewLine:String {
+        let subject:String = {
+            if kind == "MATCH" { return "其余未命中流量" }
+            if geographic { return "内置中国大陆 \(kind == "GEOSITE" ? "域名" : "IP")" }
+            if kind == "NETWORK" { return (value == "udp" ? "UDP" : "TCP") + " 协议流量" }
+            let cleanVal = value.clean.isEmpty ? placeholder : value.clean
+            if kind == "DOMAIN-SUFFIX" { return "*.\(cleanVal)" }
+            return cleanVal
+        }()
+        return "命中 \(subject) 时 → 经「\(core.name(target))」处理"
+    }
     var body:some View {
-        VStack(alignment:.leading,spacing:16) {
-            EditorHeader(icon:"slider.horizontal.3",title:isNew ? "添加本地规则":"编辑本地规则",subtitle:"按位置从上到下匹配。本地规则位于订阅规则之前。")
-            Grid(alignment:.leading,horizontalSpacing:16,verticalSpacing:13) {
+        VStack(alignment:.leading,spacing:14) {
+            EditorHeader(icon:"slider.horizontal.3",title:isNew ? "添加本地规则":"编辑本地规则",subtitle:"优先于订阅规则匹配，保存后立即生效。")
+            Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:12) {
                 GridRow {
-                    Text("条件")
+                    Text("匹配方式").foregroundStyle(Ink.soft)
                     Options("匹配条件",$kind,[
-                        ("DOMAIN-SUFFIX","域名后缀"),
+                        ("DOMAIN-SUFFIX","域名后缀（推荐）"),
                         ("DOMAIN","完整域名"),
                         ("DOMAIN-KEYWORD","域名关键字"),
-                        ("IP-CIDR","IP 或 CIDR"),
+                        ("IP-CIDR","IP 或 CIDR 网段"),
                         ("IP-RANGE","IP 范围"),
                         ("DST-PORT","目标端口 / 范围"),
                         ("NETWORK","传输协议（TCP/UDP）"),
@@ -75,7 +98,7 @@ struct RuleEditor:View {
                 }
                 if kind != "MATCH" {
                     GridRow {
-                        Text("匹配值")
+                        Text("匹配内容").foregroundStyle(Ink.soft)
                         if geographic {Text("CN · 内置离线数据").foregroundStyle(Ink.soft)}
                         else if kind == "NETWORK" {
                             Picker("协议",selection:Binding(get:{value=="udp" ? "udp":"tcp"},set:{value=$0})) {
@@ -86,22 +109,36 @@ struct RuleEditor:View {
                         else { TextField(placeholder,text:$value) }
                     }
                 }
-                if isIP { GridRow { Text("域名解析");Toggle("仅匹配已知 IP（no-resolve）",isOn:$noResolve) } }
                 GridRow {
-                    Text("出口")
+                    Text("目标出口").foregroundStyle(Ink.soft)
                     ExitPicker(selected:$target)
                 }
-                GridRow {
-                    Text("本地优先级")
-                    HStack {
-                        TextField("1",text:$position).frame(width:82)
-                        Text("1 到 \(count) · 越小越优先").foregroundStyle(Ink.soft)
-                        Spacer()
-                        LinkButton("置顶"){position="1"}
-                        LinkButton("置底"){position=String(count)}
+            }.cardSurface(fill:Ink.subtle.opacity(0.65),border:Ink.stroke,cornerRadius:11,padding:13,elevated:false)
+
+            // 直观自然语言规则预览胶囊
+            HStack(spacing:7) {
+                Image(systemName:"arrow.triangle.branch").font(.system(size:11,weight:.medium)).foregroundStyle(Ink.blue)
+                Text(previewLine).font(TypeScale.note.font).foregroundStyle(Ink.blue).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength:0)
+            }
+            .padding(.horizontal,11).padding(.vertical,8)
+            .background(Ink.blue.opacity(0.08),in:RoundedRectangle(cornerRadius:8,style:.continuous))
+
+            CollapsibleSection("优先级与高级选项",summary:"优先级 #\(position) · \(enabled ? "已启用" : "已停用")\(isIP && noResolve ? " · no-resolve" : "")",isExpanded:$showAdvanced) {
+                Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
+                    if isIP { GridRow { Text("域名解析").foregroundStyle(Ink.soft);Toggle("仅匹配已知 IP（no-resolve）",isOn:$noResolve) } }
+                    GridRow {
+                        Text("本地优先级").foregroundStyle(Ink.soft)
+                        HStack {
+                            TextField("1",text:$position).frame(width:76)
+                            Text("1 到 \(count) · 越小越优先").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                            Spacer()
+                            LinkButton("置顶"){position="1"}
+                            LinkButton("置底"){position=String(count)}
+                        }
                     }
+                    GridRow {Text("规则状态").foregroundStyle(Ink.soft);Toggle("启用此规则",isOn:$enabled)}
                 }
-                GridRow {Text("状态");Toggle("启用此规则",isOn:$enabled)}
             }
             if target=="VPN" {Hint("这条规则明确指定企业 VPN。断开时会阻断。希望断开后按原规则处理，请改在「公司网络范围」添加。",true)}
             if kind=="MATCH" {Hint("生效后，后面的普通规则将无法命中。",true)}

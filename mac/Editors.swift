@@ -30,10 +30,13 @@ struct EditorHeader: View {
     let icon: String
     let title: String
     let subtitle: String
+    var accent: Color = Ink.blue
     var body: some View {
         HStack(spacing:12) {
-            Image(systemName:icon).font(.system(size:24,weight:.medium)).foregroundStyle(.blue).frame(width:36)
-            VStack(alignment:.leading,spacing:4) {
+            Image(systemName:icon).font(.system(size:18,weight:.semibold)).foregroundStyle(accent)
+                .frame(width:40,height:40)
+                .background(accent.opacity(0.12),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+            VStack(alignment:.leading,spacing:3) {
                 Text(title).font(TypeScale.dialog.font).accessibilityAddTraits(.isHeader)
                 Text(subtitle).font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
             }
@@ -61,67 +64,91 @@ struct ProfileEditor: View {
     @ViewState private var saveImportedKey = true
     @ViewState private var importNote = ""
     @ViewState private var pending = false
+    @ViewState private var showAdvanced = false
+    private var advancedSummary: String {
+        var tags: [String] = []
+        if !dns.clean.isEmpty { tags.append("自定义 DNS") }
+        if kind == "easyconnect" {
+            if !ca.isEmpty { tags.append("企业 CA") }
+            if legacyTLS { tags.append("TLS 1.1 已启用") }
+        } else if (Int(keepalive.clean) ?? 0) > 0 {
+            tags.append("保活 \(keepalive.clean)s")
+        }
+        if tags.isEmpty {
+            return kind == "easyconnect" ? "企业 DNS · 自定义 CA 证书 · TLS 1.1 兼容" : "企业 DNS · 保活间隔"
+        }
+        return tags.joined(separator: " · ")
+    }
     var body: some View {
-        VStack(alignment:.leading,spacing:16) {
-            EditorHeader(icon:"lock.shield",title:original.isEmpty ? "添加企业 VPN" : "编辑企业 VPN",
-                         subtitle:"保存配置不会发起登录。密码或私钥在连接时输入。")
-            Grid(alignment:.leading,horizontalSpacing:16,verticalSpacing:12) {
-                GridRow {
-                    Text("协议")
-                    Picker("协议",selection:$kind) {
-                        Text("EasyConnect").tag("easyconnect")
-                        Text("WireGuard").tag("wireguard")
-                    }.pickerStyle(.segmented).labelsHidden().disabled(!original.isEmpty)
-                }
-                GridRow { Text("名称"); TextField("办公网络",text:$name) }
-                if kind=="easyconnect" {
-                GridRow {
-                    Text("网关")
-                    HStack {
-                        TextField("https://vpn.example.test:443",text:$gateway)
-                        Button("从文件填入…") {
-                            do {
-                                if let value = try LocalFile.read(limit:1024,fileTypes:[.plainText])?.clean {
-                                    guard let url = URL(string:value), url.scheme == "https", url.host != nil,
-                                          url.user == nil, url.password == nil, url.query == nil,
-                                          url.fragment == nil, ["","/"].contains(url.path) else { core.issue = Message.text("invalid");return }
-                                    gateway = value
-                                    if name.clean.isEmpty { name = "办公网络" }
-                                    core.issue = ""
-                                }
-                            } catch { core.issue = Message.text("read") }
-                        }
-                    }
-                }
-                GridRow { Text("账号"); TextField("也可在连接时输入",text:$username) }
-                GridRow { Text("企业 DNS"); TextField("默认使用网关下发的地址",text:$dns) }
-                GridRow {
-                    Text("身份验证")
-                    ChoiceMenu("身份验证",selection:$automatic,value:automatic ? "自动生成 TOTP":"手动输入口令或验证码") {
-                        Text("手动输入口令或验证码").tag(false)
-                        Text("自动生成 TOTP").tag(true)
-                    }
-                }
-                GridRow {
-                    Text("证书")
-                    HStack {
-                        Text(ca.isEmpty ? "系统信任库" : "本配置的企业 CA").foregroundStyle(Ink.soft)
-                        Spacer()
-                        if !ca.isEmpty { Button("移除") { ca = "" } }
-                        Button("选择 PEM…") {
-                            do {
-                                if let file = try LocalFile.read(limit:256*1024) { ca = file }
-                            } catch { core.issue = Message.text("read") }
-                        }
-                    }
-                }
-                GridRow {
-                    Text("隧道兼容")
-                    Toggle("兼容旧版网关数据隧道（TLS 1.1）",isOn:$legacyTLS)
-                }
-                } else {
+        VStack(alignment:.leading,spacing:14) {
+            EditorHeader(icon:"lock.shield.fill",title:original.isEmpty ? "添加企业 VPN" : "编辑企业 VPN",
+                         subtitle:"保存配置不会发起登录，密码或私钥在连接时安全输入。",accent:Ink.indigo)
+            Picker("协议",selection:$kind) {
+                Text("EasyConnect").tag("easyconnect")
+                Text("WireGuard").tag("wireguard")
+            }.pickerStyle(.segmented).labelsHidden().disabled(!original.isEmpty)
+
+            if kind=="easyconnect" {
+                Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
+                    GridRow { Text("名称").foregroundStyle(Ink.soft); TextField("办公网络",text:$name) }
                     GridRow {
-                        Text("快捷导入")
+                        Text("网关地址").foregroundStyle(Ink.soft)
+                        HStack(spacing:8) {
+                            TextField("https://vpn.example.test:443",text:$gateway)
+                            Button("导入…") {
+                                do {
+                                    if let value = try LocalFile.read(limit:1024,fileTypes:[.plainText])?.clean {
+                                        guard let url = URL(string:value), url.scheme == "https", url.host != nil,
+                                              url.user == nil, url.password == nil, url.query == nil,
+                                              url.fragment == nil, ["","/"].contains(url.path) else { core.issue = Message.text("invalid");return }
+                                        gateway = value
+                                        if name.clean.isEmpty { name = "办公网络" }
+                                        core.issue = ""
+                                    }
+                                } catch { core.issue = Message.text("read") }
+                            }
+                        }
+                    }
+                    GridRow { Text("登录账号").foregroundStyle(Ink.soft); TextField("也可在连接时输入",text:$username) }
+                    GridRow {
+                        Text("身份验证").foregroundStyle(Ink.soft)
+                        ChoiceMenu("身份验证",selection:$automatic,value:automatic ? "自动生成 TOTP":"手动输入口令或验证码") {
+                            Text("手动输入口令或验证码").tag(false)
+                            Text("自动生成 TOTP").tag(true)
+                        }
+                    }
+                }.cardSurface(fill:Ink.subtle.opacity(0.65),border:Ink.stroke,cornerRadius:11,padding:13,elevated:false)
+
+                CollapsibleSection("高级选项",summary:advancedSummary,isExpanded:$showAdvanced) {
+                    Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
+                        GridRow { Text("企业 DNS").foregroundStyle(Ink.soft); TextField("默认使用网关下发的地址",text:$dns) }
+                        GridRow {
+                            Text("CA 证书").foregroundStyle(Ink.soft)
+                            HStack {
+                                Text(ca.isEmpty ? "系统信任库" : "已指定本配置企业 CA").foregroundStyle(Ink.soft)
+                                Spacer()
+                                if !ca.isEmpty { Button("移除") { ca = "" } }
+                                Button("选择 PEM…") {
+                                    do {
+                                        if let file = try LocalFile.read(limit:256*1024) { ca = file }
+                                    } catch { core.issue = Message.text("read") }
+                                }
+                            }
+                        }
+                        GridRow {
+                            Text("隧道兼容").foregroundStyle(Ink.soft)
+                            Toggle("兼容旧版网关数据隧道（TLS 1.1）",isOn:$legacyTLS)
+                        }
+                    }
+                    Hint(legacyTLS
+                        ? "登录门户仍强制 TLS 1.2+ 与证书/主机名校验，仅 L3 数据隧道允许协商 TLS 1.1。"
+                        : "默认要求 TLS 1.2+ 并校验主机名。若旧版深信服网关报加密不兼容，可勾选上方隧道兼容。")
+                }
+            } else {
+                Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
+                    GridRow { Text("名称").foregroundStyle(Ink.soft); TextField("办公网络",text:$name) }
+                    GridRow {
+                        Text("快捷导入").foregroundStyle(Ink.soft)
                         HStack(spacing:8) {
                             Button("导入 .conf 文件…") {
                                 do {
@@ -140,29 +167,28 @@ struct ProfileEditor: View {
                             Spacer()
                         }
                     }
-                    GridRow {Text("对端");TextField("vpn.example.test:51820",text:$gateway)}
-                    GridRow {Text("对端公钥");TextField("Base64 格式",text:$publicKey)}
-                    GridRow {Text("本机隧道 IP");TextField("10.20.0.2, fd00:12::2",text:$address)}
+                    GridRow {Text("对端地址").foregroundStyle(Ink.soft);TextField("vpn.example.test:51820",text:$gateway)}
+                    GridRow {Text("对端公钥").foregroundStyle(Ink.soft);TextField("Base64 格式",text:$publicKey)}
+                    GridRow {Text("本机隧道 IP").foregroundStyle(Ink.soft);TextField("10.20.0.2, fd00:12::2",text:$address)}
                     GridRow {
-                        Text("允许网段")
-                        NetworkLines(text:$allowed,height:76)
+                        Text("允许网段").foregroundStyle(Ink.soft)
+                        NetworkLines(text:$allowed,height:72)
                     }
-                    GridRow {Text("企业 DNS");TextField("可选，须位于允许网段内",text:$dns)}
-                    GridRow {Text("保活间隔");TextField("0 或 15 至 600 秒",text:$keepalive)}
                     if !importedPrivateKey.isEmpty {
                         GridRow {
-                            Text("本机私钥")
+                            Text("本机私钥").foregroundStyle(Ink.soft)
                             Toggle("已解析 PrivateKey，保存时写入本机加密存储",isOn:$saveImportedKey)
                         }
                     }
+                }.cardSurface(fill:Ink.subtle.opacity(0.65),border:Ink.stroke,cornerRadius:11,padding:13,elevated:false)
+
+                CollapsibleSection("高级选项",summary:advancedSummary,isExpanded:$showAdvanced) {
+                    Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
+                        GridRow {Text("企业 DNS").foregroundStyle(Ink.soft);TextField("可选，须位于允许网段内",text:$dns)}
+                        GridRow {Text("保活间隔").foregroundStyle(Ink.soft);TextField("0 或 15 至 600 秒",text:$keepalive)}
+                    }
+                    Hint(importNote.isEmpty ? "单一对端，每行一个 CIDR。请仅添加必要的企业网段，不支持默认路由。":importNote, !importNote.isEmpty)
                 }
-            }
-            if kind=="easyconnect" {
-                Hint(legacyTLS
-                    ? "登录门户仍强制 TLS 1.2+ 与证书/主机名校验，仅 L3 数据隧道允许协商 TLS 1.1。"
-                    : "默认要求 TLS 1.2+ 并校验主机名。若旧版深信服网关报加密不兼容，可勾选上方隧道兼容。")
-            } else {
-                Hint(importNote.isEmpty ? "单一对端，每行一个 CIDR。请仅添加必要的企业网段，不支持默认路由。":importNote, !importNote.isEmpty)
             }
             if !core.issue.isEmpty { Hint(core.issue,true) }
             HStack {
@@ -184,7 +210,7 @@ struct ProfileEditor: View {
                 }
                 Spacer()
                 Button("取消",action:close).keyboardShortcut(.cancelAction)
-                Button("保存",action:save).buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+                Button("保存",action:save).buttonStyle(PrimaryButtonStyle(accent:Ink.indigo)).keyboardShortcut(.defaultAction)
                     .disabled(name.clean.isEmpty || gateway.clean.isEmpty || pending)
             }
         }.formLayout()
@@ -324,11 +350,13 @@ struct CompanyEditor: View {
     @ViewState private var networks = ""
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            EditorHeader(icon:"building.2",title:"公司网络范围",subtitle:"VPN 连接后，这些目标走企业 VPN。每行一项，也可以用逗号分隔。")
-            Text("域名及其子域名").font(TypeScale.name.font)
-            NetworkLines(text:$domains)
-            Text("IP 地址或 CIDR 网段").font(TypeScale.name.font)
-            NetworkLines(text:$networks)
+            EditorHeader(icon:"building.2",title:"公司网络范围",subtitle:"VPN 连接后，这些目标走企业 VPN。每行一项，也可以用逗号分隔。",accent:Ink.indigo)
+            VStack(alignment:.leading,spacing:10) {
+                Text("域名及其子域名").font(TypeScale.name.font)
+                NetworkLines(text:$domains)
+                Text("IP 地址或 CIDR 网段").font(TypeScale.name.font)
+                NetworkLines(text:$networks)
+            }.cardSurface(fill:Ink.subtle.opacity(0.65),border:Ink.stroke,cornerRadius:11,padding:13,elevated:false)
             Text(core.state.bool("recovered") ? "已恢复上一版。核对并保存后恢复联网，VPN 未连接时仍使用普通规则。" : "VPN 断开后，已识别的内网目标按本机配置处理，其余目标按本地与订阅规则分流。").font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
             if !core.issue.isEmpty { Hint(core.issue,true) }
             HStack {
@@ -340,7 +368,7 @@ struct CompanyEditor: View {
                             if r["error"] == nil { close() }
                         }
                     }
-                }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+                }.buttonStyle(PrimaryButtonStyle(accent:Ink.indigo)).keyboardShortcut(.defaultAction)
             }
         }.formLayout()
         .onAppear { core.issue = "";domains = core.policy.strings("domains").joined(separator:"\n"); networks = core.policy.strings("networks").joined(separator:"\n") }

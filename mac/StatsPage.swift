@@ -43,7 +43,7 @@ struct StatsPage:View {
                                 Text(Format.kind(p)).font(TypeScale.note.font).foregroundStyle(p==period ? Ink.blue:Ink.soft)
                                 Text(Format.size(meter.snapshot.object(p).bytes)).font(TypeScale.metric.font).lineLimit(1)
                             }.frame(maxWidth:.infinity,alignment:.leading)
-                                .interactiveCard(selected:p==period,accent:Ink.blue,cornerRadius:10,paddingH:12,paddingV:10)
+                                .interactiveCard(selected:p==period,accent:Ink.blue,cornerRadius:11,paddingH:13,paddingV:11,baseFill:Ink.page)
                         }.buttonStyle(.plain).accessibilityAddTraits(period==p ? .isSelected:[])
                     }
                 }
@@ -54,36 +54,38 @@ struct StatsPage:View {
                         RateReadout(data:meter.snapshot,compact:true).frame(width:249)
                     }
                     RateGraph(samples:core.samples,height:117)
-                }.cardSurface(fill:Ink.subtle,cornerRadius:11,padding:14)
-                HStack(spacing:14) {
-                    GroupTitle(Format.kind(period)+"流量")
-                    Text("↓ "+Format.size(selection.number("down"))).foregroundStyle(Ink.blue)
-                    Text("↑ "+Format.size(selection.number("up"))).foregroundStyle(Ink.teal)
-                    Spacer()
-                    Options("分组",$dimension,[("exit","按出口"),("app","按应用"),("node","按节点"),("feed","按订阅")],113)
-                    FinderField("搜索分组",$search).frame(maxWidth:175)
-                }
-                if scope=="summary" || scope=="exits" && dimension != "exit" {
-                    HStack {
-                        Hint("当前统计范围未记录此维度。")
-                        LinkButton("统计设置"){nav.settingsSearch="统计";nav.page = .settings}
+                }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:15,elevated:true)
+                VStack(alignment:.leading,spacing:12) {
+                    HStack(spacing:14) {
+                        GroupTitle(Format.kind(period)+"流量")
+                        Text("↓ "+Format.size(selection.number("down"))).foregroundStyle(Ink.blue)
+                        Text("↑ "+Format.size(selection.number("up"))).foregroundStyle(Ink.teal)
+                        Spacer()
+                        Options("分组",$dimension,[("exit","按出口"),("app","按应用"),("node","按节点"),("feed","按订阅")],113)
+                        FinderField("搜索分组",$search).frame(maxWidth:175)
                     }
-                } else if stats.isEmpty {
-                    Text(search.isEmpty ? "此时段暂无该维度的流量。":"没有匹配的分组。").foregroundStyle(Ink.soft)
-                        .frame(maxWidth:.infinity,alignment:.center).padding(.vertical,20)
-                } else {
-                    HeaderLine {
-                        Text("分组").cell()
-                        Text("占时段总量").cell(150)
-                        Text("下载").cell(96,.trailing)
-                        Text("上传").cell(96,.trailing)
-                        Text("总计").cell(98,.trailing)
+                    if scope=="summary" || scope=="exits" && dimension != "exit" {
+                        HStack {
+                            Hint("当前统计范围未记录此维度。")
+                            LinkButton("统计设置"){nav.settingsSearch="统计";nav.page = .settings}
+                        }
+                    } else if stats.isEmpty {
+                        Text(search.isEmpty ? "此时段暂无该维度的流量。":"没有匹配的分组。").foregroundStyle(Ink.soft)
+                            .frame(maxWidth:.infinity,alignment:.center).padding(.vertical,20)
+                    } else {
+                        HeaderLine {
+                            Text("分组").cell()
+                            Text("占时段总量").cell(150)
+                            Text("下载").cell(96,.trailing)
+                            Text("上传").cell(96,.trailing)
+                            Text("总计").cell(98,.trailing)
+                        }
+                        LazyVStack(spacing:2) {
+                            ForEach(stats.dropFirst(offset).prefix(limit)){r in stat(r)}
+                        }
+                        if stats.count>limit {HStack{Spacer();PageBar(start:offset,count:limit,total:stats.count){offset=$0}}}
                     }
-                    LazyVStack(spacing:2) {
-                        ForEach(stats.dropFirst(offset).prefix(limit)){r in stat(r)}
-                    }
-                    if stats.count>limit {HStack{Spacer();PageBar(start:offset,count:limit,total:stats.count){offset=$0}}}
-                }
+                }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:15,elevated:true)
                 if meter.snapshot.bool("partial") && period=="total" {Hint("早期版本没有分项记录，累计分项只涵盖可用记录。",true)}
                 Hint("仅统计经过 Lanvia 的应用数据。上下行各计一次，忽略隧道外层和保活。按本地自然日统计，已清理的日期不再计入分时段数据。")
             }.padding(.bottom,15)

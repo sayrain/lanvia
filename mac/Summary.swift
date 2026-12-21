@@ -47,7 +47,7 @@ struct Overview:View {
                             RateGraph(samples:core.samples,height:graphHeight)
                         }
                         .frame(maxWidth:.infinity,alignment:.leading)
-                        .cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:12,padding:compact ? 12 : 15)
+                        .cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:compact ? 13 : 16,elevated:true)
 
                         VStack(alignment:.leading,spacing:compact ? 10 : 14) {
                             HStack {
@@ -81,7 +81,7 @@ struct Overview:View {
                             }
                         }
                         .frame(width:min(286,max(226,geometry.size.width*0.30)),alignment:.leading)
-                        .cardSurface(fill:Ink.subtle,border:Ink.stroke,cornerRadius:12,padding:compact ? 12 : 15)
+                        .cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:compact ? 13 : 16,elevated:true)
                     }.fixedSize(horizontal:false,vertical:true)
                 }.padding(.bottom,compact ? 4 : 16)
             }

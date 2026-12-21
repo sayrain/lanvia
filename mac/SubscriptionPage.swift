@@ -36,10 +36,23 @@ struct SubscriptionPage:View {
                     if shown.isEmpty {
                         EmptyState("magnifyingglass","没有匹配的订阅","请检查名称或来源。","清除搜索"){search=""}
                     } else {
-                        ScrollView {
-                            LazyVStack(spacing:3) {ForEach(shown,id:\.id) {feed in row(feed)} }
-                        }.frame(minHeight:64,maxHeight:min(230,CGFloat(shown.count)*62))
-                        Hairline()
+                        VStack(alignment:.leading,spacing:8) {
+                            ScrollView {
+                                LazyVStack(spacing:3) {ForEach(shown,id:\.id) {feed in row(feed)} }
+                            }.frame(minHeight:60,maxHeight:min(210,CGFloat(shown.count)*58))
+                            Button { nav.edit(.feed) } label: {
+                                HStack(spacing:8) {
+                                    Image(systemName:"tray.and.arrow.down").font(.system(size:12,weight:.medium)).foregroundStyle(Ink.blue)
+                                    Text("拖入本地 Clash YAML 文件，或点击粘贴 HTTPS 订阅链接一键预览导入")
+                                        .font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                                    Spacer(minLength:0)
+                                }
+                                .padding(.horizontal,12).padding(.vertical,8)
+                                .background(Ink.subtle.opacity(0.7),in:RoundedRectangle(cornerRadius:8,style:.continuous))
+                                .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Ink.stroke,style:StrokeStyle(lineWidth:1,dash:[4,3])))
+                                .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:12,elevated:true)
                         ScrollViewReader { reader in
                             ScrollView {detail(current,reader).padding(.bottom,16)}
                         }.id(current.id)
@@ -130,21 +143,21 @@ struct SubscriptionPage:View {
         let interval=f.number("interval")
         let remote=f.bool("remote")
         let history=f.rows("history")
-        return VStack(alignment:.leading,spacing:16) {
+        return VStack(alignment:.leading,spacing:14) {
             VStack(alignment:.leading,spacing:14) {
                 HStack {
-                    GroupTitle(f.label,"服务商数据").help(f.label)
+                    GroupTitle(f.label,"套餐与更新").help(f.label)
                     Spacer()
                     LinkButton("编辑"){nav.edit(.subscription,f)}
                     LinkButton("更换来源"){nav.edit(.feed,f)}
                     LinkButton("导出"){nav.edit(.subscriptionExport,f)}
                 }
                 KeyValue("来源",f.string("source"))
-                HStack(alignment:.top) {
-                    Pair("套餐总量",Format.size(q.total))
-                    Pair("已用流量",Format.size(q.used))
-                    Pair("剩余流量",Format.size(q.left),q.warning ? Ink.amber:Ink.teal)
-                    Pair("账户余额",q.balance.map{Format.decimal($0,2)} ?? "暂无数据")
+                HStack(alignment:.top,spacing:10) {
+                    Pair("套餐总量",Format.size(q.total)).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
+                    Pair("已用流量",Format.size(q.used)).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
+                    Pair("剩余流量",Format.size(q.left),q.warning ? Ink.amber:Ink.teal).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
+                    Pair("账户余额",q.balance.map{Format.decimal($0,2)} ?? "暂无数据").cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
                 }
                 if let fraction=q.fraction {ProgressView(value:fraction).tint(q.warning ? Ink.amber:Ink.blue).help("套餐剩余比例")}
                 HStack(alignment:.top) {
@@ -153,7 +166,7 @@ struct SubscriptionPage:View {
                     Pair("更新周期",remote ? interval==0 ? "手动":"每 \(interval) 小时":"本地文件")
                     Pair("下次更新",f.number("next")>0 ? Format.date(f.known("next"),short:true):"未安排")
                 }
-            }.cardSurface(fill:Ink.subtle,cornerRadius:11,padding:14)
+            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:15,elevated:true)
             if let summary=core.probeSummary(feedID:f.id),
                !core.issue.isEmpty || !core.notice.contains(summary) {
                 Hint(summary,true).accessibilityIdentifier("subscription-probe-summary")
@@ -163,19 +176,20 @@ struct SubscriptionPage:View {
                     reader.scrollTo("subscription-compatibility",anchor:.top)
                 }.id("subscription-compatibility")
             }
-            Hairline()
-            GroupTitle("更新记录","最多保留 20 条")
-            if history.isEmpty {Text("暂无更新记录").foregroundStyle(Ink.soft)}
-            ForEach(history.indices,id:\.self) { i in
-                let h=history[i]
-                let ok=h.string("result")=="ok"
-                HStack(spacing:14) {
-                    Text(Format.date(h.known("at"))).foregroundStyle(Ink.soft)
-                    StatusMark(ok ? "成功":"失败",ok ? Ink.teal:Ink.amber)
-                    Text(ok ? "\(h.number("count")) 个节点":Message.text(h.string("result"))).fixedSize(horizontal:false,vertical:true)
-                    Spacer()
+            VStack(alignment:.leading,spacing:10) {
+                GroupTitle("更新记录","最多保留 20 条")
+                if history.isEmpty {Text("暂无更新记录").foregroundStyle(Ink.soft)}
+                ForEach(history.indices,id:\.self) { i in
+                    let h=history[i]
+                    let ok=h.string("result")=="ok"
+                    HStack(spacing:14) {
+                        Text(Format.date(h.known("at"))).foregroundStyle(Ink.soft)
+                        StatusMark(ok ? "成功":"失败",ok ? Ink.teal:Ink.amber)
+                        Text(ok ? "\(h.number("count")) 个节点":Message.text(h.string("result"))).fixedSize(horizontal:false,vertical:true)
+                        Spacer()
+                    }
                 }
-            }
+            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:15,elevated:true)
         }
     }
 }
@@ -212,9 +226,10 @@ struct SubscriptionCompatibility:View {
                     Text(expanded ? "收起详情":"检查与处理").font(TypeScale.action.font).foregroundStyle(Ink.blue)
                     Image(systemName:expanded ? "chevron.up":"chevron.down")
                         .font(.system(size:11,weight:.medium)).foregroundStyle(Ink.blue)
-                }.padding(.horizontal,12).padding(.vertical,10)
+                }.padding(.horizontal,14).padding(.vertical,11)
                     .frame(maxWidth:.infinity,alignment:.leading)
-                    .background(hovering ? Ink.active:Ink.subtle,in:RoundedRectangle(cornerRadius:7))
+                    .background(hovering ? Ink.active.opacity(0.65) : Ink.page,in:RoundedRectangle(cornerRadius:11,style:.continuous))
+                    .overlay(RoundedRectangle(cornerRadius:11,style:.continuous).strokeBorder(warning ? Ink.amber.opacity(0.45) : Ink.teal.opacity(0.35),lineWidth:1))
                     .contentShape(Rectangle())
             }.buttonStyle(.plain).onHover{hovering=$0}
                 .accessibilityIdentifier("subscription-compatibility-toggle")

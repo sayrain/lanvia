@@ -22,7 +22,7 @@ import SwiftUI
     private var controller: NSHostingController<AnyView>?
     var tracking: ((Bool) -> Void)?
     private(set) var isOpen = false
-    private let logicalWidth: CGFloat = 356
+    private let logicalWidth: CGFloat = 360
 
     init(core: Core, navigation: Navigation) {
         self.core = core
@@ -100,27 +100,35 @@ private struct StatusPopoverView: View {
         let left = Quota(core.primaryFeed).left
         let vpnConnected = core.phase == .connected
         let profile = core.activeProfile
+        let vpnIP = core.vpn.string("address")
 
-        VStack(alignment: .leading, spacing: 11) {
-            // 顶部实时速率与今日流量摘要
+        VStack(alignment: .leading, spacing: 12) {
+            // 顶部极简去框化头部：叠岚图标 + 状态点 + 等宽实时速率
             HStack(alignment: .center, spacing: 8) {
-                HStack(spacing: 10) {
-                    Text("↓ \(down.amount) \(down.unit)/s").font(TypeScale.name.font).foregroundStyle(Ink.blue)
-                    Text("↑ \(up.amount) \(up.unit)/s").font(TypeScale.name.font).foregroundStyle(Ink.teal)
-                }.lineLimit(1)
+                Image(nsImage: NSApp.applicationIconImage)
+                    .resizable().interpolation(.high).frame(width: 24, height: 24)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Brand.name).font(TypeScale.emphasis.font).foregroundStyle(Ink.primary)
+                    HStack(spacing: 5) {
+                        Circle().fill(core.networkActive ? Ink.teal : Ink.soft.opacity(0.55)).frame(width: 6, height: 6)
+                        Text(core.networkActive ? "已接管" : "待命").font(TypeScale.caption.font)
+                            .foregroundStyle(core.networkActive ? Ink.teal : Ink.soft)
+                    }
+                }
                 Spacer(minLength: 4)
-                Text("今日 " + Format.size(meter.snapshot.object("today").bytes))
-                    .font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+                HStack(spacing: 10) {
+                    Text("↓ \(down.amount) \(down.unit)/s").foregroundStyle(Ink.blue)
+                    Text("↑ \(up.amount) \(up.unit)/s").foregroundStyle(Ink.teal)
+                }.font(TypeScale.caption.font).lineLimit(1)
             }
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Ink.subtle.opacity(0.85), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 2)
 
-            // 系统代理 & TUN 双控制磁贴
-            HStack(spacing: 9) {
+            // 系统代理 & TUN 双控制中心大圆角磨砂磁贴
+            HStack(spacing: 10) {
                 controlTile(
-                    icon: "network",
+                    icon: "globe",
                     title: "系统代理",
-                    subtitle: core.proxyChanging ? "切换中…" : (core.systemProxy ? (core.proxy.isEmpty ? "已开启" : core.proxy) : (core.canRepairService ? "需修复免密" : "已关闭")),
+                    subtitle: core.proxyChanging ? "切换中…" : (core.systemProxy ? (core.proxy.isEmpty ? "已开启" : core.proxy) : (core.canRepairService ? "需修复免密" : "待命")),
                     active: core.systemProxy,
                     accent: Ink.blue,
                     busy: core.proxyChanging,
@@ -131,7 +139,7 @@ private struct StatusPopoverView: View {
                 controlTile(
                     icon: "bolt.shield.fill",
                     title: "TUN 代理",
-                    subtitle: core.tunChanging ? (core.tunnelProgress.isEmpty ? "切换中…" : core.tunnelProgress) : (core.tun ? "全局接管中" : (core.serviceState == "enabled" ? (core.canRepairService ? "需修复服务" : "免密就绪") : "已关闭")),
+                    subtitle: core.tunChanging ? (core.tunnelProgress.isEmpty ? "切换中…" : core.tunnelProgress) : (core.tun ? "全局接管中" : (core.serviceState == "enabled" ? (core.canRepairService ? "需修复服务" : "免密就绪") : "待命")),
                     active: core.tun,
                     accent: Ink.teal,
                     busy: core.tunChanging,
@@ -141,29 +149,29 @@ private struct StatusPopoverView: View {
                 }
             }
 
-            // 企业 VPN 全宽状态卡片
+            // 全宽企业 VPN 控制中心圆角模块卡（安全靛紫语义）
             HStack(spacing: 10) {
                 Image(systemName: vpnConnected ? "lock.shield.fill" : "building.2")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(vpnConnected ? Ink.teal : Ink.soft)
-                    .frame(width: 28, height: 28)
-                    .background((vpnConnected ? Ink.teal : Ink.soft).opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(vpnConnected ? .white : Ink.soft)
+                    .frame(width: 34, height: 34)
+                    .background(vpnConnected ? Ink.indigo : Ink.stroke.opacity(0.8), in: Circle())
                 VStack(alignment: .leading, spacing: 2) {
                     Text(profile.isEmpty ? "企业 VPN" : profile.label)
-                        .font(TypeScale.emphasis.font).lineLimit(1).truncationMode(.middle)
-                    Text(profile.isEmpty ? "点击添加公司 VPN" : core.phaseLabel)
+                        .font(TypeScale.emphasis.font).foregroundStyle(Ink.primary).lineLimit(1).truncationMode(.middle)
+                    Text(profile.isEmpty ? "点击添加公司 VPN" : (vpnConnected && !vpnIP.isEmpty ? "已连接 · \(vpnIP)" : core.phaseLabel))
                         .font(TypeScale.caption.font)
-                        .foregroundStyle(vpnConnected ? Ink.teal : core.phase == .error ? Ink.amber : Ink.soft)
-                        .lineLimit(1)
+                        .foregroundStyle(vpnConnected ? Ink.indigo : core.phase == .error ? Ink.amber : Ink.soft)
+                        .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
                 VPNAction(profile: profile, compact: true)
             }
-            .padding(.horizontal, 10).padding(.vertical, 8)
-            .background(vpnConnected ? Ink.teal.opacity(0.08) : Ink.subtle.opacity(0.85), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(vpnConnected ? Ink.teal.opacity(0.45) : Ink.stroke, lineWidth: 1))
+            .padding(.horizontal, 12).padding(.vertical, 10)
+            .background(vpnConnected ? Ink.indigo.opacity(0.09) : Ink.page.opacity(0.82), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(vpnConnected ? Ink.indigo.opacity(0.40) : Ink.stroke.opacity(0.75), lineWidth: 1))
 
-            // 代理模式切换
+            // 代理模式分段胶囊
             if core.ready {
                 Picker("代理模式", selection: Binding(get: { core.mode }, set: { core.setMode($0) })) {
                     Text("规则").tag("rule")
@@ -172,24 +180,30 @@ private struct StatusPopoverView: View {
                 }.pickerStyle(.segmented).labelsHidden()
             }
 
-            // 主力策略组快速切节点
+            // 主力策略组带国旗图标的快捷出口卡片
             if core.ready && !core.nodes.isEmpty && core.mode != "direct" && !primaryGroup.isEmpty {
                 let g = primaryGroup
                 let selected = core.groupValue(g)
                 let members = g.strings("members")
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(g.label).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1)
-                        Spacer()
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        Text(g.label).font(TypeScale.emphasis.font).foregroundStyle(Ink.primary).lineLimit(1)
                         if let left {
                             Text("余 " + Format.size(left)).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
                         }
+                        Spacer(minLength: 4)
                         let probe = core.probeChoice
                         if !probe.isEmpty {
+                            let latColor = core.latencyColor(probe)
                             Button { core.probe([probe]) } label: {
-                                Label(core.latency(probe), systemImage: "bolt.fill")
-                                    .font(TypeScale.caption.font).foregroundStyle(core.latencyColor(probe))
-                            }.buttonStyle(GhostButtonStyle(compact: true)).disabled(core.busyJobs.bool(probe))
+                                HStack(spacing: 3) {
+                                    Image(systemName: "bolt.fill").font(.system(size: 9, weight: .semibold))
+                                    Text(core.latency(probe)).font(TypeScale.caption.font)
+                                }
+                                .foregroundStyle(latColor)
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(latColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }.buttonStyle(.plain).disabled(core.busyJobs.bool(probe)).help("单测当前出口节点延迟")
                         }
                         Button { close(); nav.selectedGroup = g.id; nav.show(.proxy) } label: {
                             HStack(spacing: 2) {
@@ -201,33 +215,44 @@ private struct StatusPopoverView: View {
                     if g.string("kind") == "select" {
                         let shown = Array(members.prefix(24))
                         let rows = (shown.count + 1) / 2
-                        let grid = LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
+                        let grid = LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
                             ForEach(shown, id: \.self) { id in
                                 let chosen = id == selected
+                                let entry = core.index.entries[id] ?? [:]
+                                let rawName = core.name(id)
+                                let isNode = core.index.entries[id] != nil && core.groupID(id).isEmpty
+                                let displayName = isNode ? RegionFlag.cleanTitle(rawName) : rawName
                                 Button { core.choose(id, in: g.id) } label: {
-                                    HStack(spacing: 4) {
-                                        Text(core.name(id)).font(TypeScale.caption.font)
-                                            .foregroundStyle(chosen ? Ink.blue : Ink.primary)
+                                    HStack(spacing: 5) {
+                                        if isNode {
+                                            RegionFlagView(region: entry.string("region"), name: rawName, size: 13, fallbackSymbol: "globe", fallbackColor: chosen ? .white : Ink.soft)
+                                        }
+                                        Text(displayName).font(TypeScale.caption.font)
+                                            .foregroundStyle(chosen ? .white : Ink.primary)
                                             .lineLimit(1).truncationMode(.tail)
                                         Spacer(minLength: 2)
-                                        if core.index.entries[id] != nil {
-                                            Text(core.latency(id)).font(.system(size: 10))
-                                                .foregroundStyle(core.latencyColor(id)).lineLimit(1)
+                                        if isNode {
+                                            Text(core.latency(id)).font(.system(size: 10, weight: .medium).monospacedDigit())
+                                                .foregroundStyle(chosen ? Color.white.opacity(0.92) : core.latencyColor(id)).lineLimit(1)
                                         }
                                     }
-                                    .interactiveCard(selected:chosen,accent:Ink.blue,cornerRadius:6,paddingH:8,paddingV:6,baseFill:Ink.page.opacity(0.85))
-                                }.buttonStyle(.plain).help(core.name(id))
+                                    .padding(.horizontal, 9).padding(.vertical, 7)
+                                    .background(chosen ? Ink.blue : Ink.subtle.opacity(0.9), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(chosen ? Ink.blue : Ink.stroke.opacity(0.65), lineWidth: 1))
+                                    .contentShape(Rectangle())
+                                }.buttonStyle(.plain).help(rawName)
                             }
                         }
                         if rows > 3 {
-                            ScrollView { grid.padding(.trailing, 2) }.frame(height: 112)
+                            ScrollView { grid.padding(.trailing, 2) }.frame(height: 118)
                         } else {
                             grid
                         }
                     }
                 }
-                .padding(.horizontal, 10).padding(.vertical, 8)
-                .background(Ink.subtle.opacity(0.75), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .background(Ink.page.opacity(0.84), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Ink.stroke.opacity(0.75), lineWidth: 1))
             }
 
             let problem = !core.issue.isEmpty ? core.issue : (core.canRepairService ? core.tunnelIssue : (core.phase == .error ? core.lastError : core.notice))
@@ -258,8 +283,9 @@ private struct StatusPopoverView: View {
 
             Hairline()
 
-            // 底部极简通透工具栏（原生 Control Center 风格，无灰色实心块）
+            // 底部极简通透工具栏（左侧含一键浅/深外观切换、终端代理、刷新订阅）
             HStack(spacing: 4) {
+                AppearanceQuickToggle(style: .icon)
                 Button { core.copyShellProxy() } label: {
                     Image(systemName: "terminal").font(.system(size: 12, weight: .medium))
                 }.buttonStyle(GhostButtonStyle(compact: true)).help("复制终端代理命令（⇧⌘C）").disabled(!core.ready)
@@ -268,39 +294,39 @@ private struct StatusPopoverView: View {
                 }.buttonStyle(GhostButtonStyle(compact: true)).help("更新全部订阅").disabled(!core.canRefresh)
                 Spacer(minLength: 4)
                 Button { close(); nav.show(nav.page) } label: {
-                    Label("主窗口", systemImage: "macwindow")
+                    Text("主窗口")
                 }.buttonStyle(GhostButtonStyle(compact: true))
                 Button { close(); nav.settingsSearch = ""; nav.show(.settings) } label: {
-                    Label("设置", systemImage: "gearshape")
+                    Text("设置")
                 }.buttonStyle(GhostButtonStyle(compact: true))
                 Button(role: .destructive) { close(); nav.quit?() } label: {
                     Text("退出")
                 }.buttonStyle(GhostButtonStyle(compact: true))
             }
         }
-        .padding(13)
+        .padding(15)
         .buttonStyle(ActionButtonStyle())
         .background {
             ZStack {
                 VisualEffectView(material: .popover, blendingMode: .behindWindow)
-                Ink.page.opacity(0.62)
+                Ink.canvas.opacity(0.72)
             }
         }
     }
 
     private func controlTile(icon: String, title: String, subtitle: String, active: Bool, accent: Color, busy: Bool, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 Group {
                     if busy {
                         ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: icon).font(.system(size: 14, weight: .semibold))
+                        Image(systemName: icon).font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(active ? .white : Ink.soft)
                     }
                 }
-                .frame(width: 28, height: 28)
-                .background(active ? accent : Ink.stroke.opacity(0.75), in: Circle())
+                .frame(width: 34, height: 34)
+                .background(active ? accent : Ink.stroke.opacity(0.8), in: Circle())
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(TypeScale.emphasis.font).foregroundStyle(Ink.primary).lineLimit(1)
                     Text(subtitle).font(TypeScale.caption.font).foregroundStyle(active ? accent : Ink.soft).lineLimit(1).truncationMode(.middle)
@@ -308,7 +334,10 @@ private struct StatusPopoverView: View {
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .interactiveCard(selected: active, accent: accent, cornerRadius: 9, paddingH: 9, paddingV: 8, baseFill: Ink.subtle.opacity(0.85))
+            .padding(.horizontal, 11).padding(.vertical, 10)
+            .background(active ? accent.opacity(0.12) : Ink.page.opacity(0.84), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(active ? accent.opacity(0.45) : Ink.stroke.opacity(0.75), lineWidth: 1))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -420,6 +449,11 @@ private struct StatusPopoverView: View {
             add("测速 · "+c.name(probe),enabled:!c.busyJobs.bool(probe)){c.probe([probe])}
         }
         add("网络诊断…",enabled:c.ready){nav.test(online:true)}
+        let curLook = c.preferences.string("appearance").isEmpty ? "system" : c.preferences.string("appearance")
+        let looks = submenu("外观")
+        for (val, label) in [("system","跟随系统"),("light","浅色"),("dark","深色")] {
+            add(label,to:looks,check:curLook==val,enabled:c.ready){c.setPreference("appearance",val)}
+        }
         menu.addItem(.separator())
         add("打开主窗口"){nav.show(nav.page)}
         add("设置…",key:","){nav.settingsSearch="";nav.show(.settings)}
@@ -445,7 +479,9 @@ private struct StatusPopoverView: View {
             }
             if !c.groups.isEmpty {choices.addItem(.separator())}
             for node in c.nodes.prefix(24) {
-                add(node.label,to:choices,check:c.selected==node.id){c.choose(node.id)}
+                let flag = RegionFlag.flag(region:node.string("region"),name:node.label)
+                let label = flag.map { $0 + " " + RegionFlag.cleanTitle(node.label) } ?? node.label
+                add(label,to:choices,check:c.selected==node.id){c.choose(node.id)}
             }
         }
         if c.mode != "direct" {
@@ -456,7 +492,11 @@ private struct StatusPopoverView: View {
                 let members=submenu(label)
                 if group.string("kind")=="select" {
                     for id in group.strings("members").prefix(40) {
-                        add(c.name(id),to:members,check:id==selected){c.choose(id,in:group.id)}
+                        let raw = c.name(id)
+                        let entry = c.index.entries[id] ?? [:]
+                        let isNode = c.index.entries[id] != nil && c.groupID(id).isEmpty
+                        let display = isNode ? (RegionFlag.flag(region:entry.string("region"),name:raw).map { $0 + " " + RegionFlag.cleanTitle(raw) } ?? raw) : raw
+                        add(display,to:members,check:id==selected){c.choose(id,in:group.id)}
                     }
                 } else {
                     add(Format.kind(group.string("kind"))+" · "+c.pathLabel(Array(path.dropFirst())),to:members,enabled:false){}
