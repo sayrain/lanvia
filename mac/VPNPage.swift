@@ -49,7 +49,11 @@ struct VPNPage:View {
                     Button("编辑…"){nav.edit(.profile,profile)}
                     Button("测试登录…"){nav.signIn(profile,"test")}
                 }
-                VPNAction(profile:profile)
+                if connected {
+                    Button("断开连接",role:.destructive){core.send("disconnect")}
+                } else {
+                    VPNAction(profile:profile)
+                }
                 Menu {
                     Button("输入凭据连接…"){nav.signIn(profile,"manual")}.disabled(core.isBusy)
                     Button("复制配置"){core.send("copyProfile",["id":profile.id])}.disabled(core.isBusy)
@@ -63,17 +67,29 @@ struct VPNPage:View {
                         }
                     }
             }
-            Hairline()
-            VStack(alignment:.leading,spacing:9) {
-                KeyValue("服务器",profile.string("gateway"))
-                KeyValue("认证方式",Format.auth(profile))
-                if profile.string("type")=="easyconnect" {
-                    let tlsText = profile.bool("legacyTLS") ? "登录 TLS 1.2+ · 数据隧道兼容 TLS 1.1" : "TLS 1.2 及以上"
-                    KeyValue("证书验证",(profile.string("ca").isEmpty ? "系统信任库":"指定企业 CA")+" · 主机名校验 · "+tlsText)
-                } else {
-                    KeyValue("允许网段",profile.strings("allowed").joined(separator:"、"))
+            Hairline().opacity(0.65)
+            // 单行三栏水平元数据条（1:1 还原设计稿，紧凑清晰）
+            HStack(spacing:16) {
+                HStack(spacing:5) {
+                    Text("协议：").foregroundStyle(Ink.soft)
+                    Text(profile.string("type") == "easyconnect" ? (profile.bool("legacyTLS") ? "EasyConnect（兼容 TLS 1.1）" : "EasyConnect") : "WireGuard")
+                        .lineLimit(1)
                 }
-            }
+                Separator().frame(height:13)
+                HStack(spacing:5) {
+                    Text("网关：").foregroundStyle(Ink.soft)
+                    Text(verbatim:profile.string("gateway")).textSelection(.enabled).lineLimit(1).truncationMode(.middle)
+                }
+                Separator().frame(height:13)
+                HStack(spacing:5) {
+                    Text(profile.string("type") == "easyconnect" ? "证书：" : "网段：").foregroundStyle(Ink.soft)
+                    Text(profile.string("type") == "easyconnect"
+                         ? (profile.string("ca").isEmpty ? "系统信任库 · 主机名校验" : "企业 CA · 主机名校验")
+                         : profile.strings("allowed").joined(separator:"、"))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength:0)
+            }.font(TypeScale.note.font)
             if !core.lastError.isEmpty {
                 HStack(alignment:.firstTextBaseline,spacing:10) {
                     Hint(core.lastError,true)
@@ -85,13 +101,14 @@ struct VPNPage:View {
             if core.vpn.bool("verified") { Hint("测试登录已通过。正式连接需重新认证，请使用新口令或验证码。") }
             if connected && !core.networkActive {Hint(NetworkSetup.connectedHint,true)}
             HStack(alignment:.top,spacing:10) {
-                Pair("连接时长",connected ? Format.elapsed(v.number("since")):"—").cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                Pair("虚拟 IP",connected ? v.string("address"):"—").cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                Pair("企业 DNS",connected ? v.strings("dns").joined(separator:"、"):"—").cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                Pair("今日下载",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("down")),Ink.blue).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                Pair("今日上传",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("up")),Ink.teal).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
+                telemetryTile("连接时长",connected ? Format.elapsed(v.number("since")):"—",Ink.primary)
+                telemetryTile("虚拟 IP",connected ? v.string("address"):"—",Ink.primary)
+                telemetryTile("企业 DNS",connected ? v.strings("dns").joined(separator:"、"):"—",Ink.primary)
+                telemetryTile("今日下载",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("down")),Ink.blue)
+                telemetryTile("今日上传",core.preferences.string("scope")=="summary" ? "未统计":Format.size(bytes.number("up")),Ink.teal)
             }
         }
+        .padding(.leading,4)
         .cardSurface(
             fill: Ink.page,
             border: connected ? Ink.indigo.opacity(0.55) : Ink.stroke,
@@ -100,10 +117,26 @@ struct VPNPage:View {
             lineWidth: connected ? 1.3 : 1,
             elevated: true
         )
+        .overlay(alignment:.leading) {
+            RoundedRectangle(cornerRadius:2,style:.continuous)
+                .fill(connected ? Ink.indigo : Ink.indigo.opacity(0.45))
+                .frame(width:3.5)
+                .padding(.vertical,10)
+                .padding(.leading,2)
+        }
         .contextMenu {
             Button("编辑…"){nav.edit(.profile,profile)}.disabled(core.isBusy)
             Button("复制"){core.send("copyProfile",["id":profile.id])}.disabled(core.isBusy)
         }
+    }
+
+    private func telemetryTile(_ title:String,_ value:String,_ color:Color)->some View {
+        VStack(alignment:.leading,spacing:5) {
+            Text(title).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+            Text(value.isEmpty ? "—" : value).font(TypeScale.metric.font).foregroundStyle(color).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+        }
+        .frame(maxWidth:.infinity,alignment:.leading)
+        .cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.7),cornerRadius:9,padding:11,elevated:false)
     }
 
     var lanSynergyCard:some View {

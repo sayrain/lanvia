@@ -1,5 +1,5 @@
 const catalog = {
-  "version": "0.10.8",
+  "version": "0.10.9",
   "items": [
     {
       "section": "认证与快捷操作",
@@ -9,8 +9,8 @@ const catalog = {
         "dark-login"
       ],
       "size": [
-        512,
-        274
+        392,
+        436
       ]
     },
     {
@@ -21,8 +21,8 @@ const catalog = {
         "dark-otp"
       ],
       "size": [
-        512,
-        274
+        392,
+        436
       ]
     },
     {
@@ -33,8 +33,8 @@ const catalog = {
         "dark-otp-input"
       ],
       "size": [
-        512,
-        274
+        392,
+        436
       ]
     },
     {
@@ -45,8 +45,8 @@ const catalog = {
         "dark-otp-retry"
       ],
       "size": [
-        512,
-        274
+        392,
+        436
       ]
     },
     {
@@ -57,8 +57,8 @@ const catalog = {
         "dark-zoom90-otp"
       ],
       "size": [
-        461,
-        247
+        353,
+        393
       ]
     },
     {
@@ -69,8 +69,8 @@ const catalog = {
         "dark-zoom80-otp"
       ],
       "size": [
-        410,
-        220
+        314,
+        349
       ]
     },
     {
@@ -81,8 +81,8 @@ const catalog = {
         "dark-panel"
       ],
       "size": [
-        272,
-        390
+        296,
+        564
       ]
     },
     {
@@ -310,7 +310,7 @@ const catalog = {
       ],
       "size": [
         512,
-        434
+        400
       ]
     },
     {
@@ -322,7 +322,7 @@ const catalog = {
       ],
       "size": [
         512,
-        442
+        443
       ]
     },
     {
@@ -334,7 +334,7 @@ const catalog = {
       ],
       "size": [
         512,
-        311
+        315
       ]
     },
     {
@@ -346,7 +346,7 @@ const catalog = {
       ],
       "size": [
         512,
-        173
+        177
       ]
     },
     {
@@ -358,7 +358,7 @@ const catalog = {
       ],
       "size": [
         512,
-        323
+        373
       ]
     },
     {
@@ -370,7 +370,7 @@ const catalog = {
       ],
       "size": [
         512,
-        221
+        225
       ]
     },
     {
@@ -382,7 +382,7 @@ const catalog = {
       ],
       "size": [
         512,
-        337
+        344
       ]
     },
     {
@@ -394,7 +394,7 @@ const catalog = {
       ],
       "size": [
         512,
-        317
+        393
       ]
     },
     {
@@ -406,7 +406,7 @@ const catalog = {
       ],
       "size": [
         512,
-        217
+        221
       ]
     },
     {
@@ -418,7 +418,7 @@ const catalog = {
       ],
       "size": [
         512,
-        174
+        178
       ]
     },
     {
@@ -430,7 +430,7 @@ const catalog = {
       ],
       "size": [
         512,
-        232
+        236
       ]
     },
     {
@@ -442,7 +442,7 @@ const catalog = {
       ],
       "size": [
         512,
-        429
+        466
       ]
     },
     {
@@ -454,7 +454,7 @@ const catalog = {
       ],
       "size": [
         512,
-        485
+        447
       ]
     },
     {
@@ -564,7 +564,7 @@ const catalog = {
       ],
       "size": [
         1728,
-        1131
+        1050
       ]
     },
     {
@@ -575,7 +575,7 @@ const catalog = {
       ],
       "size": [
         461,
-        392
+        361
       ]
     },
     {
@@ -585,8 +585,8 @@ const catalog = {
         "zoom125-login"
       ],
       "size": [
-        640,
-        343
+        490,
+        545
       ]
     }
   ]

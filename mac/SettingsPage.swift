@@ -4,10 +4,11 @@ import AppKit
 private struct Setting<Content:View>:View {
     let title:String
     let note:String
+    let showDivider:Bool
     let control:Content
     @EnvironmentObject var nav:Navigation
-    init(_ title:String,_ note:String,@ViewBuilder control:()->Content) {
-        self.title=title;self.note=note;self.control=control()
+    init(_ title:String,_ note:String,divider:Bool=true,@ViewBuilder control:()->Content) {
+        self.title=title;self.note=note;self.showDivider=divider;self.control=control()
     }
     var body:some View {
         let filter=nav.settingsSearch.clean
@@ -20,7 +21,7 @@ private struct Setting<Content:View>:View {
                     }.frame(maxWidth:.infinity,alignment:.leading)
                     control.fixedSize()
                 }.padding(.vertical,11)
-                Hairline().opacity(0.65)
+                if showDivider || !filter.isEmpty { Hairline().opacity(0.65) }
             }
         }
     }
@@ -90,12 +91,7 @@ struct SettingsPage:View {
     var prefs:Fields {core.preferences}
     var locked:Bool {core.isBusy || !core.busyJobs.isEmpty || core.tunChanging}
     var body:some View {
-        VStack(alignment:.leading,spacing:12) {
-            HStack {
-                FinderField("搜索设置，例如 TUN、统计、快捷键",$nav.settingsSearch)
-                Spacer()
-                Text(core.state.bool("persistent") ? "本机 0600 加密存储":"未保存任何配置").font(TypeScale.note.font).foregroundStyle(Ink.soft)
-            }
+        VStack(alignment:.leading,spacing:14) {
             if nav.settingsSearch.clean.isEmpty {
                 healthSummaryStrip
             }
@@ -196,10 +192,10 @@ struct SettingsPage:View {
                 }
             }.pickerStyle(.segmented).labelsHidden().disabled(!core.ready || core.recovery)
         }
-        Setting("菜单栏面板样式","控制中心面板支持一键切换代理、VPN 与常用节点；也可切回经典原生菜单。"){
-            Picker("菜单栏样式",selection:Binding(get:{prefs.bool("classicMenu")},set:{core.setPreference("classicMenu",$0)})){
-                Text("控制中心").tag(false)
-                Text("经典菜单").tag(true)
+        Setting("菜单栏样式","默认使用 macOS 原生菜单（支持系统图标、国旗节点、延迟与快捷键）；也可切换为磨砂控制中心面板。"){
+            Picker("菜单栏样式",selection:Binding(get:{prefs.bool("popoverMenu")},set:{core.setPreference("popoverMenu",$0)})){
+                Text("原生菜单").tag(false)
+                Text("控制中心").tag(true)
             }.pickerStyle(.segmented).labelsHidden().disabled(prefs.bool("hideMenu"))
         }
         Setting("登录时启动","启动时不自动接管网络或登录 VPN。"+(core.loginStatus=="missing" ? "请从应用程序目录启动后检查。":"登录项"+Format.service(core.loginStatus)+"。")) {
@@ -210,7 +206,7 @@ struct SettingsPage:View {
         Setting("显示实时网速","在菜单栏显示每秒下载和上传，隐藏窗口后仍每秒采样。"){toggle("showRate").disabled(prefs.bool("hideMenu"))}
         Setting("显示 VPN 状态文字","在菜单栏图标旁显示连接状态。"){toggle("showVPN").disabled(prefs.bool("hideMenu"))}
         Setting("全局快捷键","⌃⌥⌘L 打开主窗口。"+(core.hotkeyActive ? "当前可用。":prefs.bool("hotkey") ? "注册失败，请检查冲突。":"默认关闭。")){toggle("hotkey")}
-        Setting("本机通知","VPN 或 TUN 中断、到期前 7 天或套餐剩余不超过 10% 时提醒。"+(prefs.bool("alerts") ? "通知权限"+Format.service(core.alertStatus)+"。":"通知已关闭。")) {
+        Setting("本机通知","VPN 或 TUN 中断、到期前 7 天或套餐剩余不超过 10% 时提醒。"+(prefs.bool("alerts") ? "通知权限"+Format.service(core.alertStatus)+"。":"通知已关闭。"),divider:false) {
             Toggle("允许本机提醒",isOn:Binding(get:{prefs.bool("alerts")},set:{core.setAlerts($0)})).labelsHidden().selectStyle()
         }
     }
@@ -287,7 +283,7 @@ struct SettingsPage:View {
                 Button("检查并恢复…"){prompt = .proxy}.disabled(core.systemProxy || !core.hasRecovery || core.proxyChanging)
             }
         }
-        Setting("公司网络范围","VPN 连接后优先，其余时间遵循规则。历史授权 \(core.state.number("learnedCount")) 条。"){
+        Setting("公司网络范围","VPN 连接后优先，其余时间遵循规则。历史授权 \(core.state.number("learnedCount")) 条。",divider:false){
             HStack {
                 Button("清除历史授权…",role:.destructive){prompt = .learned}.disabled(locked || core.state.number("learnedCount")==0)
                 Button("编辑范围…"){nav.edit(.company)}
@@ -310,7 +306,7 @@ struct SettingsPage:View {
         Setting("内存日志条数","默认保留最近 500 条事件摘要，选 0 停止记录。"){
             numberOptions("logs",[0,100,500,1000,2000,5000]," 条")
         }
-        Setting("清理流量与日志","同时清除本机累计统计。此操作不可撤销。"){
+        Setting("清理流量与日志","同时清除本机累计统计。此操作不可撤销。",divider:false){
             Button("清除记录…",role:.destructive){prompt = .clear}
         }
     }
@@ -328,7 +324,7 @@ struct SettingsPage:View {
                 Button("恢复上一版…"){prompt = .previous}.disabled(locked || !core.state.bool("persistent"))
             }
         }
-        Setting("Lanvia "+Brand.version,"Apple Silicon · 不收集遥测，不自动上传日志。"){
+        Setting("Lanvia "+Brand.version,"Apple Silicon · 不收集遥测，不自动上传日志。",divider:false){
             HStack {
                 Button("诊断…"){nav.test(online:true)}
                 Button("开源声明"){if let url=Bundle.main.url(forResource:"ThirdPartyNotices",withExtension:"txt"){NSWorkspace.shared.open(url)}}
@@ -400,7 +396,7 @@ struct LocalHelp:View {
             EditorHeader(icon:"questionmark.circle",title:"Lanvia 使用帮助",subtitle:"版本 "+Brand.version+" · Apple Silicon")
             KeyValue("接管流量","启用后台网络服务后，系统代理与 TUN 均支持免密秒切且可独立或同时开启。外出连上公司 VPN 时也支持随时热切 TUN 不掉线。")
             KeyValue("四路协同","总览直观展示国外网站、国内网站、局域网与公司网络（企业 VPN）四路状态，支持在卡片内直接切换国外出口或连断公司 VPN。")
-            KeyValue("菜单栏控制中心","点击菜单栏图标展开毛玻璃控制中心，快速切换系统代理、TUN、模式、常用节点与企业 VPN；右键或在设置中可切换经典菜单。")
+            KeyValue("菜单栏快捷控制","点击菜单栏图标展开 macOS 原生菜单，一键切换系统代理、TUN、模式、带国旗图标的节点出口与企业 VPN；也可在设置中切为磨砂控制中心面板。")
             KeyValue("全应用等比缩放","支持 80%–150% 六档等比例缩放（⌘+ / ⌘− / ⌘0），主窗口、全部弹窗、独立认证窗与菜单栏面板同步缩放。")
             KeyValue("问题反馈","在「网络活动 → 日志诊断」查看事件并导出脱敏日志。Lanvia 不收集遥测，不会自动上传。")
             HStack {

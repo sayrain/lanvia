@@ -11,7 +11,7 @@ struct RoutePreview {
     var isNode:Bool {symbol=="point.3.connected.trianglepath.dotted"}
     init(_ row:Fields,core:Core) {
         example=row.string("example")
-        let meta=["international":("国外网站示例","globe"),"domestic":("国内网站示例","mappin.and.ellipse"),
+        let meta=["international":("国外网站","globe"),"domestic":("国内网站","mappin.and.ellipse"),
                   "fallback":("其余流量","arrow.turn.down.right"),
                   "lan":("局域网","desktopcomputer"),"company":("公司网络","building.2")][example]
         title=meta?.0 ?? "目标"
@@ -97,8 +97,14 @@ struct RouteSummary:View {
                     Text("其余流量").font(TypeScale.name.font)
                     Text(row.reason).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength:6)
-                    Image(systemName:row.symbol).font(.system(size:11)).foregroundStyle(row.color==Ink.primary ? Ink.soft:row.color)
-                    Text(row.output+" · "+row.detail).font(TypeScale.note.font).foregroundStyle(row.color).lineLimit(1).truncationMode(.middle)
+                    if row.isNode && !row.candidate.isEmpty {
+                        let nodeEntry = core.index.entries[row.candidate] ?? [:]
+                        RegionFlagView(region:nodeEntry.string("region"),name:row.detail,size:13,fallbackSymbol:row.symbol,fallbackColor:row.color)
+                        Text(row.output+" · "+RegionFlag.cleanTitle(row.detail)).font(TypeScale.note.font).foregroundStyle(row.color).lineLimit(1).truncationMode(.middle)
+                    } else {
+                        Image(systemName:row.symbol).font(.system(size:11)).foregroundStyle(row.color==Ink.primary ? Ink.soft:row.color)
+                        Text(row.output+" · "+row.detail).font(TypeScale.note.font).foregroundStyle(row.color).lineLimit(1).truncationMode(.middle)
+                    }
                     LinkButton("查看规则"){nav.rulesSource="";nav.page = .rules}
                 }.padding(.horizontal,14).padding(.vertical,9)
                     .background(Ink.page,in:RoundedRectangle(cornerRadius:10,style:.continuous))
@@ -116,7 +122,8 @@ struct RouteSummary:View {
             guard !gid.isEmpty, let g = core.groups.first(where: { $0.id == gid }), g.string("kind") == "select" else { return nil }
             return g
         }()
-        let accent: Color = row.example == "domestic" ? Ink.teal : (row.isNode ? Ink.blue : Ink.soft)
+        let badgeFill: Color = row.example == "domestic" ? Ink.tealFill : Ink.blueFill
+        let pillFill: Color = row.example == "domestic" ? Ink.tealFill : (row.isNode ? Ink.blueFill : Ink.slateFill)
         let selectedNode = core.index.entries[row.candidate] ?? [:]
         let selectedDisplay: String = {
             if let f = RegionFlag.flag(region: selectedNode.string("region"), name: row.detail) {
@@ -127,9 +134,9 @@ struct RouteSummary:View {
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:10) {
                 Image(systemName:row.icon).font(.system(size:14,weight:.semibold))
-                    .foregroundStyle(accent)
+                    .foregroundStyle(.white)
                     .frame(width:32,height:32)
-                    .background(accent.opacity(0.12),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                    .background(badgeFill,in:RoundedRectangle(cornerRadius:9,style:.continuous))
                 VStack(alignment:.leading,spacing:2) {
                     Text(row.title).font(TypeScale.emphasis.font).lineLimit(1)
                     Text(row.host).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
@@ -138,7 +145,9 @@ struct RouteSummary:View {
                 if row.isNode && !row.candidate.isEmpty {
                     Pill(core.latency(row.candidate), core.latencyColor(row.candidate))
                 } else {
-                    Pill(row.output, row.color == Ink.primary ? Ink.teal : row.color)
+                    Text(row.output).font(TypeScale.badge.font).foregroundStyle(.white)
+                        .padding(.horizontal,9).padding(.vertical,3)
+                        .background(pillFill,in:Capsule())
                 }
             }
             Hairline().opacity(0.6)
@@ -217,19 +226,21 @@ struct LANPreview:View {
         let blocked=config.string("target")=="REJECT"
         let covered=core.fallback.string("rule")=="MATCH" && core.fallback.string("source")=="local"
         let enabled=config.bool("enabled") && !covered
-        let label=enabled ? (blocked ? "阻断":"直连"):(covered ? "本地覆盖":"已停用")
+        let label=enabled ? (blocked ? "阻断":"本地直连"):(covered ? "本地覆盖":"已停用")
         let networks=config.strings("networks").count
         let domains=config.strings("domains").count
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:10) {
-                Image(systemName:"desktopcomputer").font(.system(size:14,weight:.semibold)).foregroundStyle(Ink.soft)
-                    .frame(width:32,height:32).background(Ink.soft.opacity(0.12),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                Image(systemName:"desktopcomputer").font(.system(size:14,weight:.semibold)).foregroundStyle(.white)
+                    .frame(width:32,height:32).background(Ink.slateFill,in:RoundedRectangle(cornerRadius:9,style:.continuous))
                 VStack(alignment:.leading,spacing:2) {
                     Text("局域网 / 内网").font(TypeScale.emphasis.font).lineLimit(1)
                     Text("\(networks) 网段 · \(domains) 域名").font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
                 }
                 Spacer(minLength:4)
-                Pill(label, enabled && blocked ? Ink.amber : Ink.soft)
+                Text(label).font(TypeScale.badge.font).foregroundStyle(.white)
+                    .padding(.horizontal,9).padding(.vertical,3)
+                    .background(enabled && blocked ? Ink.amber : Ink.slateFill,in:Capsule())
             }
             Hairline().opacity(0.6)
             HStack(spacing:8) {
@@ -280,27 +291,40 @@ struct CompanyPreview:View {
     var body:some View {
         let scope=CompanyScope(core)
         let connected = core.phase == .connected
+        let vpnIP = core.vpn.string("address")
+        let totalScope = core.manualScopeCount + (connected ? core.state.number("activeGrants") : 0)
         VStack(alignment:.leading,spacing:10) {
             HStack(spacing:10) {
                 Image(systemName:connected ? "lock.shield.fill":"building.2").font(.system(size:14,weight:.semibold))
-                    .foregroundStyle(connected ? Ink.indigo : Ink.soft)
+                    .foregroundStyle(.white)
                     .frame(width:32,height:32)
-                    .background((connected ? Ink.indigo : Ink.soft).opacity(0.13),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                    .background(connected ? Ink.indigoFill : Ink.indigoFill.opacity(0.78),in:RoundedRectangle(cornerRadius:9,style:.continuous))
                 VStack(alignment:.leading,spacing:2) {
                     Text("公司网络").font(TypeScale.emphasis.font).lineLimit(1)
-                    Text(core.activeProfile.label.isEmpty ? "企业 VPN" : core.activeProfile.label)
+                    Text(core.activeProfile.label.isEmpty ? "企业 VPN" : core.activeProfile.label + (connected ? " · 已连接" : ""))
                         .font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength:4)
-                Pill(scope.status, connected ? Ink.indigo : core.phase == .error ? Ink.amber : Ink.soft)
+                if connected {
+                    Text("已连接").font(TypeScale.badge.font).foregroundStyle(.white)
+                        .padding(.horizontal,9).padding(.vertical,3)
+                        .background(Ink.indigoFill,in:Capsule())
+                } else {
+                    Pill(scope.status, core.phase == .error ? Ink.amber : Ink.soft)
+                }
             }
             Hairline().opacity(0.6)
             HStack(spacing:8) {
                 Button {nav.edit(.company)} label:{
-                    VStack(alignment:.leading,spacing:1) {
-                        Text(scope.title).font(TypeScale.note.font).foregroundStyle(connected ? Ink.indigo : Ink.blue).lineLimit(1)
-                        Text(scope.detail).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
-                    }.contentShape(Rectangle())
+                    if connected && !vpnIP.isEmpty {
+                        Text("虚拟 IP \(vpnIP) · \(totalScope) 条授权范围")
+                            .font(TypeScale.note.font).foregroundStyle(Ink.primary).lineLimit(1).truncationMode(.middle)
+                    } else {
+                        VStack(alignment:.leading,spacing:1) {
+                            Text(scope.title).font(TypeScale.note.font).foregroundStyle(Ink.indigo).lineLimit(1)
+                            Text(scope.detail).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                        }
+                    }
                 }.buttonStyle(.plain).help("编辑公司网络范围。VPN 未连接时，目标按当前的局域网配置与分流规则处理。")
                     .frame(maxWidth:.infinity,alignment:.leading)
                 VPNAction().fixedSize()
@@ -308,8 +332,8 @@ struct CompanyPreview:View {
         }
         .frame(maxWidth:.infinity,minHeight:pad < 12 ? 88 : 98,alignment:.topLeading)
         .cardSurface(
-            fill: Ink.page,
-            border: connected ? Ink.indigo.opacity(0.55) : Ink.stroke,
+            fill: connected ? Ink.indigo.opacity(0.05) : Ink.page,
+            border: connected ? Ink.indigo.opacity(0.60) : Ink.stroke,
             cornerRadius:12,
             padding:pad,
             lineWidth: connected ? 1.3 : 1,

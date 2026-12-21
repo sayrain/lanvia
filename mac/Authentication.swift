@@ -165,7 +165,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         fields.cancel={ [weak self] in self?.cancelAuth() }
         let view=NSHostingView(rootView:AuthenticationView(form:fields).scaledInterface(core.zoom))
         let size=view.fittingSize
-        naturalSize=NSSize(width:FormMetrics.width,height:(size.height/core.zoom.factor).rounded())
+        naturalSize=NSSize(width:AuthMetrics.width,height:(size.height/core.zoom.factor).rounded())
         view.sizingOptions=[]
         // Keep keyboard focus in the independent authentication window as
         // the server asks for another factor. Never reopen the main window.

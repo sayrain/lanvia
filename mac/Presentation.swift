@@ -204,6 +204,30 @@ struct Quota {
         for id in [example.string("target"),fallback.string("target")] where !groupID(id).isEmpty {return id}
         return groups.first?.id ?? ""
     }
+    /// 沿默认策略链路向下定位首个包含真实节点的 select 策略组，供代理页首屏与菜单栏快捷节点直达展示。
+    var firstNodeGroup:String {
+        func hasRealNode(_ g:Fields)->Bool {
+            g.string("kind")=="select" && g.strings("members").contains { id in
+                index.entries[id] != nil && groupID(id).isEmpty
+            }
+        }
+        var visited=Set<String>()
+        var cursor=firstGroup
+        while !cursor.isEmpty && !visited.contains(cursor) {
+            visited.insert(cursor)
+            guard let g=groups.first(where:{$0.id==cursor}) else {break}
+            if hasRealNode(g) {return g.id}
+            let next=groupValue(g)
+            if !groupID(next).isEmpty {
+                cursor=next
+            } else if let child=g.strings("members").first(where:{!groupID($0).isEmpty}) {
+                cursor=child
+            } else {
+                break
+            }
+        }
+        return groups.first(where:hasRealNode)?.id ?? firstGroup
+    }
     var probeChoice:String {
         let paths=state.rows("projections").prefix(2).map{$0.strings("candidates").first ?? ""}+[choice]
         return paths.first{!(index.entries[$0]?.string("feed") ?? "").isEmpty} ?? ""

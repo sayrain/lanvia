@@ -68,7 +68,7 @@ struct ProxyPage:View {
             .onAppear {
                 if !nav.pendingNode.isEmpty {
                     search=core.name(nav.pendingNode);nav.pendingNode=""
-                } else if nav.selectedGroup.isEmpty {nav.selectedGroup=core.firstGroup}
+                } else if nav.selectedGroup.isEmpty {nav.selectedGroup=core.firstNodeGroup}
                 compute()
             }
             .onChange(of:nav.selectedGroup){reset()}
@@ -114,8 +114,8 @@ struct ProxyPage:View {
                                 }
                             }
                             .padding(.horizontal,12).padding(.vertical,7)
-                            .background(active ? Ink.blue : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
-                            .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(active ? Ink.blue : Ink.stroke,lineWidth:1))
+                            .background(active ? Ink.blueFill : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                            .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(active ? Ink.blueFill : Ink.stroke,lineWidth:1))
                             .contentShape(Rectangle())
                         }.buttonStyle(.plain).help(g.label + " · " + core.name(g.string("feed")))
                     }
@@ -124,8 +124,8 @@ struct ProxyPage:View {
                         Text("全部节点").font(allActive ? TypeScale.emphasis.font : TypeScale.name.font)
                             .foregroundStyle(allActive ? .white : Ink.primary)
                             .padding(.horizontal,12).padding(.vertical,7)
-                            .background(allActive ? Ink.blue : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
-                            .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(allActive ? Ink.blue : Ink.stroke,lineWidth:1))
+                            .background(allActive ? Ink.blueFill : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                            .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(allActive ? Ink.blueFill : Ink.stroke,lineWidth:1))
                             .contentShape(Rectangle())
                     }.buttonStyle(.plain)
                 }.padding(.vertical,1)

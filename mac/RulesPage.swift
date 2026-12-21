@@ -166,7 +166,16 @@ struct RulesPage:View {
         return HStack(spacing:12) {
             Text(enabled && r.number("order")>0 ? String(r.number("order")):"—").foregroundStyle(Ink.soft).cell(44)
             Pill(source, sourceColor).frame(width:84,alignment:.leading).help(source)
-            NameDetail(r.string("value").isEmpty ? "其余目标":r.string("value"),category+extra,enabled ? Ink.primary:Ink.soft).cell()
+            HStack(spacing:7) {
+                Text(r.string("value").isEmpty ? "其余目标":r.string("value"))
+                    .font(TypeScale.name.font).foregroundStyle(enabled ? Ink.primary:Ink.soft)
+                    .lineLimit(1).truncationMode(.middle)
+                Text(category+extra)
+                    .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                    .padding(.horizontal,6).padding(.vertical,2)
+                    .background(Ink.subtle,in:RoundedRectangle(cornerRadius:5,style:.continuous))
+                    .lineLimit(1)
+            }.cell().help((r.string("value").isEmpty ? "其余目标":r.string("value")) + " · " + category + extra)
             if !routeGroup.isEmpty {
                 let path=core.groupPath(routeGroup)
                 let leaf = path.last ?? ""

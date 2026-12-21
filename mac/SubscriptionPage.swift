@@ -9,6 +9,7 @@ struct SubscriptionPage:View {
     @ViewState private var dropTargeted=false
     var shown:[Fields] {core.feeds.filter{$0.includes(search,"name","source")}}
     var current:Fields {shown.first{$0.id==nav.selectedFeed} ?? shown.first ?? [:]}
+    private var enabledCount:Int {core.feeds.filter{$0.bool("enabled")}.count}
     var body:some View {
         Group {
             if core.feeds.isEmpty {
@@ -17,47 +18,39 @@ struct SubscriptionPage:View {
                     LinkButton("从加密订阅文件恢复…"){nav.edit(.restore)}
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
-                VStack(alignment:.leading,spacing:14) {
-                    HStack {
-                        FinderField("搜索订阅或来源",$search)
-                        Text("\(shown.count) 个订阅").foregroundStyle(Ink.soft)
-                        Spacer()
-                        LinkButton("恢复订阅文件…"){nav.edit(.restore)}
-                        LinkButton("只导入规则…"){nav.edit(.routing)}
-                    }
-                    HeaderLine {
-                        Text("订阅与来源").cell()
-                        Text("可用 / 总数").cell(102)
-                        Text("剩余 / 套餐").cell(117)
-                        Text("到期").cell(90)
-                        Text("启用").cell(49)
-                        Text("操作").cell(58,.trailing)
-                    }
-                    if shown.isEmpty {
-                        EmptyState("magnifyingglass","没有匹配的订阅","请检查名称或来源。","清除搜索"){search=""}
-                    } else {
-                        VStack(alignment:.leading,spacing:8) {
-                            ScrollView {
-                                LazyVStack(spacing:3) {ForEach(shown,id:\.id) {feed in row(feed)} }
-                            }.frame(minHeight:60,maxHeight:min(210,CGFloat(shown.count)*58))
-                            Button { nav.edit(.feed) } label: {
-                                HStack(spacing:8) {
-                                    Image(systemName:"tray.and.arrow.down").font(.system(size:12,weight:.medium)).foregroundStyle(Ink.blue)
-                                    Text("拖入本地 Clash YAML 文件，或点击粘贴 HTTPS 订阅链接一键预览导入")
-                                        .font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                                    Spacer(minLength:0)
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(alignment:.leading,spacing:14) {
+                            // 顶部轻量工具条
+                            HStack(spacing:10) {
+                                FinderField("搜索订阅或来源",$search)
+                                Pill(core.feeds.count > 1 ? "\(core.feeds.count) 个订阅 · \(enabledCount) 个启用" : "已导入 \(core.feeds.count) 个订阅", enabledCount > 0 ? Ink.blue : Ink.soft)
+                                if enabledCount > 1 {
+                                    Text("多个订阅同时启用中").font(TypeScale.caption.font).foregroundStyle(Ink.amber)
                                 }
-                                .padding(.horizontal,12).padding(.vertical,8)
-                                .background(Ink.subtle.opacity(0.7),in:RoundedRectangle(cornerRadius:8,style:.continuous))
-                                .overlay(RoundedRectangle(cornerRadius:8,style:.continuous).strokeBorder(Ink.stroke,style:StrokeStyle(lineWidth:1,dash:[4,3])))
-                                .contentShape(Rectangle())
-                            }.buttonStyle(.plain)
-                        }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:12,elevated:true)
-                        ScrollViewReader { reader in
-                            ScrollView {detail(current,reader).padding(.bottom,16)}
-                        }.id(current.id)
+                                Spacer(minLength:4)
+                                LinkButton("恢复订阅文件…"){nav.edit(.restore)}
+                                LinkButton("只导入规则…"){nav.edit(.routing)}
+                            }
+
+                            if shown.isEmpty {
+                                EmptyState("magnifyingglass","没有匹配的订阅","请检查名称或来源。","清除搜索"){search=""}
+                                    .frame(minHeight:180)
+                            } else {
+                                // 多订阅 Bento 卡片网格 + 末尾「+ 导入新订阅」虚线卡
+                                LazyVGrid(columns:[GridItem(.flexible(),spacing:12),GridItem(.flexible(),spacing:12)],spacing:12) {
+                                    ForEach(shown,id:\.id) { feed in
+                                        feedCard(feed)
+                                    }
+                                    addFeedTile
+                                }
+
+                                // 当前选中订阅的精炼详情区
+                                detail(current,reader)
+                            }
+                        }.padding(.bottom,18)
                     }
-                }
+                }.id(current.id)
             }
         }
         .overlay {
@@ -102,35 +95,158 @@ struct SubscriptionPage:View {
         }
         return true
     }
-    func row(_ f:Fields)->some View {
+
+    /// 现代 macOS 订阅卡片（支持多订阅共存、一键互斥切换、内嵌套餐进度条，无冗余“暂无数据”）
+    private func feedCard(_ f:Fields)->some View {
         let q=Quota(f)
         let busy=core.busyJobs.bool(f.id)
+        let enabled=f.bool("enabled")
         let selected=f.id==current.id
-        let used=core.primaryFeed.id==f.id && core.feeds.count>1
-        let count=core.available(f.id)
+        let remote=f.bool("remote")
+        let isOnlyEnabled = enabled && enabledCount == 1
         let error=f.rows("history").first?.string("result") ?? "ok"
-        return HStack(spacing:12) {
-            HStack(spacing:8) {
-                NameDetail(f.label,f.string("source"))
-                if error != "ok" {
-                    Image(systemName:"exclamationmark.triangle").foregroundStyle(Ink.amber).help(Message.text(error))
+        let nodeCount=f.number("nodes")
+        let availText=core.available(f.id)
+        let interval=f.number("interval")
+        let syncDesc = remote ? (interval == 0 ? "手动更新" : "每 \(interval) 小时同步") : "本地配置文件"
+        return VStack(alignment:.leading,spacing:11) {
+            // 顶部：语义图标徽章 + 订阅名/来源 + 状态胶囊/开关
+            HStack(alignment:.center,spacing:10) {
+                Image(systemName:remote ? "cloud.fill" : "doc.text.fill")
+                    .font(.system(size:14,weight:.semibold))
+                    .foregroundStyle(enabled ? .white : Ink.soft)
+                    .frame(width:32,height:32)
+                    .background(enabled ? Ink.blueFill : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                VStack(alignment:.leading,spacing:2) {
+                    HStack(spacing:5) {
+                        Text(f.label).font(TypeScale.emphasis.font).foregroundStyle(Ink.primary).lineLimit(1).truncationMode(.tail)
+                        if error != "ok" {
+                            Image(systemName:"exclamationmark.triangle.fill").font(.system(size:11)).foregroundStyle(Ink.amber).help(Message.text(error))
+                        }
+                    }
+                    Text(f.string("source")).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
                 }
-                if used {Pill("总览",Ink.blue).fixedSize().help("总览显示此订阅的用量，具体出口按规则分别选择。")}
-            }.cell()
-            NameDetail(count,"共 \(f.number("nodes")) 个节点").cell(102)
-            NameDetail(Format.size(q.left),q.total==nil ? "暂无套餐数据":"共 "+Format.size(q.total),q.warning ? Ink.amber:Ink.primary).cell(117)
-            Text(q.days.map{$0>0 ? "余 \($0) 天":"已到期"} ?? "暂无数据").foregroundStyle(q.warning ? Ink.amber:Ink.soft).cell(90)
-            Toggle("启用订阅",isOn:Binding(get:{f.bool("enabled")},set:{core.send("enableFeed",["id":f.id,"on":$0])})).labelsHidden().selectStyle().disabled(busy).cell(49)
-            HStack(spacing:7) {
-                if busy {ProgressView().controlSize(.small)}
-                else if f.bool("remote") {IconButton("arrow.clockwise","更新订阅"){core.send("refresh",["id":f.id])}}
-                else {IconButton("doc.badge.arrow.up","重新选择文件"){nav.edit(.feed,f)}}
-                Menu {actions(f)} label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize().disabled(busy)
-            }.cell(58,.trailing)
-        }.rowsStyle(selected).onTapGesture{nav.selectedFeed=f.id}
-            .contextMenu{actions(f)}
+                Spacer(minLength:4)
+                Toggle("启用订阅",isOn:Binding(get:{enabled},set:{core.send("enableFeed",["id":f.id,"on":$0])}))
+                    .labelsHidden().selectStyle().disabled(busy)
+            }
+
+            // 中部：有套餐数据时展示纤细进度条与余量，无套餐数据时展示干净真实的节点与同步信息
+            if let total = q.total, let fraction = q.fraction {
+                VStack(alignment:.leading,spacing:6) {
+                    GeometryReader { geo in
+                        ZStack(alignment:.leading) {
+                            Capsule().fill(Ink.stroke.opacity(0.65))
+                            Capsule().fill(q.warning ? Ink.amber : Ink.blueFill)
+                                .frame(width:max(4, geo.size.width * CGFloat(max(0, min(1, fraction)))))
+                        }
+                    }.frame(height:5)
+                    HStack(spacing:6) {
+                        Text("余 \(Format.size(q.left)) / \(Format.size(total))")
+                            .font(TypeScale.caption.font.monospacedDigit())
+                            .foregroundStyle(q.warning ? Ink.amber : Ink.primary)
+                        Spacer(minLength:4)
+                        if let days = q.days {
+                            Text(days > 0 ? "余 \(days) 天" : "已到期")
+                                .font(TypeScale.caption.font).foregroundStyle(q.warning ? Ink.amber : Ink.soft)
+                        }
+                    }
+                }
+            } else {
+                HStack(spacing:6) {
+                    Text("\(nodeCount) 个节点")
+                        .font(TypeScale.caption.font).foregroundStyle(Ink.primary)
+                        .padding(.horizontal,7).padding(.vertical,2.5)
+                        .background(Ink.subtle,in:RoundedRectangle(cornerRadius:5,style:.continuous))
+                    Text(availText)
+                        .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                        .padding(.horizontal,7).padding(.vertical,2.5)
+                        .background(Ink.subtle,in:RoundedRectangle(cornerRadius:5,style:.continuous))
+                    Spacer(minLength:4)
+                    Text(syncDesc).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
+                }
+            }
+
+            Hairline().opacity(0.55)
+
+            // 底部：主状态/一键仅用此订阅 + 快捷操作
+            HStack(spacing:8) {
+                if core.feeds.count > 1 && !isOnlyEnabled {
+                    Button {
+                        core.send("enableFeed",["id":f.id,"on":true,"exclusive":true])
+                        nav.selectedFeed = f.id
+                    } label: {
+                        Label("仅用此订阅",systemImage:"checkmark.circle")
+                            .font(TypeScale.caption.font).foregroundStyle(Ink.blue)
+                            .padding(.horizontal,8).padding(.vertical,3.5)
+                            .background(Ink.blue.opacity(0.10),in:RoundedRectangle(cornerRadius:6,style:.continuous))
+                    }.buttonStyle(.plain).disabled(busy).help("启用此订阅并自动停用其余订阅，避免多套机场规则冲突")
+                } else if enabled {
+                    HStack(spacing:4) {
+                        Circle().fill(Ink.teal).frame(width:6,height:6)
+                        Text(core.feeds.count > 1 ? "当前唯一生效" : "已启用 · \(nodeCount) 个节点")
+                            .font(TypeScale.caption.font).foregroundStyle(Ink.teal)
+                    }
+                } else {
+                    Text("已停用").font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                }
+                Spacer(minLength:4)
+                if busy {
+                    ProgressView().controlSize(.small)
+                } else if remote {
+                    IconButton("arrow.clockwise","更新订阅"){core.send("refresh",["id":f.id])}
+                } else {
+                    IconButton("doc.badge.arrow.up","重新选择文件"){nav.edit(.feed,f)}
+                }
+                Menu {actions(f)} label:{
+                    Image(systemName:"ellipsis.circle").font(.system(size:14)).foregroundStyle(Ink.soft)
+                }.menuStyle(.borderlessButton).fixedSize().disabled(busy)
+            }
+        }
+        .frame(maxWidth:.infinity,minHeight:114,alignment:.topLeading)
+        .cardSurface(
+            fill: selected ? Ink.active.opacity(0.35) : Ink.page,
+            border: selected ? Ink.blue.opacity(0.65) : Ink.stroke,
+            cornerRadius: 12,
+            padding: 14,
+            lineWidth: selected ? 1.4 : 1,
+            elevated: true
+        )
+        .contentShape(Rectangle())
+        .onTapGesture { nav.selectedFeed = f.id }
+        .contextMenu { actions(f) }
     }
+
+    /// 网格末尾固定展示的虚线「+ 导入新订阅」卡片，直观传达多订阅共存与一键导入能力
+    private var addFeedTile:some View {
+        Button { nav.edit(.feed) } label: {
+            VStack(spacing:8) {
+                Image(systemName:"plus")
+                    .font(.system(size:16,weight:.semibold))
+                    .foregroundStyle(Ink.blue)
+                    .frame(width:34,height:34)
+                    .background(Ink.blue.opacity(0.10),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+                Text("导入新订阅").font(TypeScale.emphasis.font).foregroundStyle(Ink.primary)
+                Text("支持添加备用订阅，粘贴 HTTPS 链接或直接拖入 .yaml 文件")
+                    .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                    .multilineTextAlignment(.center).lineLimit(2)
+            }
+            .frame(maxWidth:.infinity,minHeight:114,maxHeight:.infinity)
+            .padding(14)
+            .background(Ink.subtle.opacity(0.55),in:RoundedRectangle(cornerRadius:12,style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:12,style:.continuous).strokeBorder(Ink.stroke,style:StrokeStyle(lineWidth:1.2,dash:[5,4])))
+            .contentShape(Rectangle())
+        }.buttonStyle(.plain)
+    }
+
     @ViewBuilder func actions(_ f:Fields)->some View {
+        if core.feeds.count > 1 && !(f.bool("enabled") && enabledCount == 1) {
+            Button("仅启用此订阅（切换为主订阅）"){
+                core.send("enableFeed",["id":f.id,"on":true,"exclusive":true])
+                nav.selectedFeed = f.id
+            }
+            Divider()
+        }
         Button("编辑名称与更新…"){nav.edit(.subscription,f)}
         Button("更换来源并预览…"){nav.edit(.feed,f)}
         Button("复制为停用的副本"){core.send("copyFeed",["id":f.id]){r in if !r.string("data").isEmpty{nav.selectedFeed=r.string("data")}}}
@@ -138,33 +254,63 @@ struct SubscriptionPage:View {
         Divider()
         Button("删除订阅…",role:.destructive){removal=f}
     }
+
     func detail(_ f:Fields,_ reader:ScrollViewProxy)->some View {
         let q=Quota(f)
         let interval=f.number("interval")
         let remote=f.bool("remote")
         let history=f.rows("history")
+        let hasQuota = q.total != nil || q.used != nil || q.left != nil || q.expires != nil
+        let latestAt = history.first.map { Format.date($0.known("at"), short: true) } ?? "尚未同步"
         return VStack(alignment:.leading,spacing:14) {
             VStack(alignment:.leading,spacing:14) {
-                HStack {
-                    GroupTitle(f.label,"套餐与更新").help(f.label)
-                    Spacer()
+                HStack(spacing:8) {
+                    GroupTitle(f.label, hasQuota ? "套餐与同步" : "订阅概览").help(f.label)
+                    Text(f.string("source"))
+                        .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                        .lineLimit(1).truncationMode(.middle)
+                        .padding(.horizontal,8).padding(.vertical,3)
+                        .background(Ink.subtle,in:RoundedRectangle(cornerRadius:6,style:.continuous))
+                    Spacer(minLength:6)
                     LinkButton("编辑"){nav.edit(.subscription,f)}
                     LinkButton("更换来源"){nav.edit(.feed,f)}
                     LinkButton("导出"){nav.edit(.subscriptionExport,f)}
                 }
-                KeyValue("来源",f.string("source"))
-                HStack(alignment:.top,spacing:10) {
-                    Pair("套餐总量",Format.size(q.total)).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                    Pair("已用流量",Format.size(q.used)).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                    Pair("剩余流量",Format.size(q.left),q.warning ? Ink.amber:Ink.teal).cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                    Pair("账户余额",q.balance.map{Format.decimal($0,2)} ?? "暂无数据").cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.8),cornerRadius:9,padding:10,elevated:false)
-                }
-                if let fraction=q.fraction {ProgressView(value:fraction).tint(q.warning ? Ink.amber:Ink.blue).help("套餐剩余比例")}
-                HStack(alignment:.top) {
-                    Pair("到期日期",Format.date(q.expires,time:false))
-                    Pair("下次重置",Format.date(q.reset))
-                    Pair("更新周期",remote ? interval==0 ? "手动":"每 \(interval) 小时":"本地文件")
-                    Pair("下次更新",f.number("next")>0 ? Format.date(f.known("next"),short:true):"未安排")
+                if hasQuota {
+                    HStack(alignment:.top,spacing:10) {
+                        quotaKPI("剩余流量",Format.size(q.left),q.warning ? Ink.amber:Ink.teal)
+                        quotaKPI("已用流量",Format.size(q.used),Ink.primary)
+                        quotaKPI("套餐总量",Format.size(q.total),Ink.primary)
+                        quotaKPI("到期日期",Format.date(q.expires,time:false),q.warning ? Ink.amber:Ink.primary)
+                    }
+                    if let fraction=q.fraction {
+                        GeometryReader { geo in
+                            ZStack(alignment:.leading) {
+                                Capsule().fill(Ink.stroke.opacity(0.65))
+                                Capsule().fill(q.warning ? Ink.amber : Ink.blueFill)
+                                    .frame(width:max(4, geo.size.width * CGFloat(max(0, min(1, fraction)))))
+                            }
+                        }.frame(height:6).help("套餐剩余比例")
+                    }
+                    HStack(spacing:16) {
+                        metaItem("更新周期", remote ? (interval==0 ? "手动更新":"每 \(interval) 小时") : "本地文件")
+                        if q.reset != nil { metaItem("下次重置", Format.date(q.reset)) }
+                        if let bal = q.balance { metaItem("账户余额", Format.decimal(bal,2)) }
+                        if f.number("next") > 0 { metaItem("下次更新", Format.date(f.known("next"), short: true)) }
+                        Spacer(minLength:0)
+                    }
+                } else {
+                    HStack(alignment:.top,spacing:10) {
+                        quotaKPI("节点总数","\(f.number("nodes")) 个",Ink.primary)
+                        quotaKPI("测速状态",core.available(f.id),Ink.blue)
+                        quotaKPI("更新方式",remote ? (interval==0 ? "手动更新":"每 \(interval) 小时") : "本地文件",Ink.primary)
+                        quotaKPI("最近同步",latestAt,Ink.teal)
+                    }
+                    HStack(spacing:6) {
+                        Image(systemName:"info.circle").font(.system(size:11)).foregroundStyle(Ink.soft)
+                        Text(remote ? "当前订阅地址未返回服务商流量余量信息，不影响节点连接与自动更新。" : "本地导入的 Clash 配置文件不含在线套餐余量，随时可点击「更换来源」覆盖或导入新订阅。")
+                            .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                    }
                 }
             }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:15,elevated:true)
             if let summary=core.probeSummary(feedID:f.id),
@@ -177,20 +323,45 @@ struct SubscriptionPage:View {
                 }.id("subscription-compatibility")
             }
             VStack(alignment:.leading,spacing:10) {
-                GroupTitle("更新记录","最多保留 20 条")
-                if history.isEmpty {Text("暂无更新记录").foregroundStyle(Ink.soft)}
-                ForEach(history.indices,id:\.self) { i in
-                    let h=history[i]
-                    let ok=h.string("result")=="ok"
-                    HStack(spacing:14) {
-                        Text(Format.date(h.known("at"))).foregroundStyle(Ink.soft)
-                        StatusMark(ok ? "成功":"失败",ok ? Ink.teal:Ink.amber)
-                        Text(ok ? "\(h.number("count")) 个节点":Message.text(h.string("result"))).fixedSize(horizontal:false,vertical:true)
-                        Spacer()
+                HStack {
+                    GroupTitle("更新记录","最多保留 20 条")
+                    Spacer()
+                    Text("\(history.count) 条记录").font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                }
+                if history.isEmpty {
+                    Text("暂无更新记录").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                } else {
+                    VStack(spacing:0) {
+                        ForEach(history.indices,id:\.self) { i in
+                            let h=history[i]
+                            let ok=h.string("result")=="ok"
+                            HStack(spacing:12) {
+                                Text(Format.date(h.known("at"))).font(TypeScale.note.font.monospacedDigit()).foregroundStyle(Ink.soft)
+                                StatusMark(ok ? "成功":"失败",ok ? Ink.teal:Ink.amber)
+                                Text(ok ? "同步 \(h.number("count")) 个节点":Message.text(h.string("result")))
+                                    .font(TypeScale.note.font).foregroundStyle(Ink.primary)
+                                    .fixedSize(horizontal:false,vertical:true)
+                                Spacer()
+                            }.padding(.vertical,6)
+                            if i < history.count - 1 { Hairline().opacity(0.45) }
+                        }
                     }
                 }
             }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:15,elevated:true)
         }
+    }
+    private func metaItem(_ label:String,_ value:String)->some View {
+        HStack(spacing:5) {
+            Text(label).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+            Text(value).font(TypeScale.note.font).foregroundStyle(Ink.primary)
+        }
+    }
+    private func quotaKPI(_ title:String,_ value:String,_ color:Color)->some View {
+        VStack(alignment:.leading,spacing:5) {
+            Text(title).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+            Text(value.isEmpty ? "—" : value).font(TypeScale.metric.font).foregroundStyle(color).lineLimit(1).minimumScaleFactor(0.78).truncationMode(.tail)
+        }.frame(maxWidth:.infinity,alignment:.leading)
+            .cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.75),cornerRadius:9,padding:11,elevated:false)
     }
 }
 
@@ -226,10 +397,10 @@ struct SubscriptionCompatibility:View {
                     Text(expanded ? "收起详情":"检查与处理").font(TypeScale.action.font).foregroundStyle(Ink.blue)
                     Image(systemName:expanded ? "chevron.up":"chevron.down")
                         .font(.system(size:11,weight:.medium)).foregroundStyle(Ink.blue)
-                }.padding(.horizontal,14).padding(.vertical,11)
+                }.padding(.horizontal,12).padding(.vertical,10)
                     .frame(maxWidth:.infinity,alignment:.leading)
-                    .background(hovering ? Ink.active.opacity(0.65) : Ink.page,in:RoundedRectangle(cornerRadius:11,style:.continuous))
-                    .overlay(RoundedRectangle(cornerRadius:11,style:.continuous).strokeBorder(warning ? Ink.amber.opacity(0.45) : Ink.teal.opacity(0.35),lineWidth:1))
+                    .background(hovering ? Ink.active : (warning ? Ink.amber.opacity(0.08) : Ink.page),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+                    .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(warning ? Ink.amber.opacity(0.45) : Ink.teal.opacity(0.35),lineWidth:1))
                     .contentShape(Rectangle())
             }.buttonStyle(.plain).onHover{hovering=$0}
                 .accessibilityIdentifier("subscription-compatibility-toggle")

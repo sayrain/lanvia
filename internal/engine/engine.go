@@ -51,6 +51,7 @@ type command struct {
 	Name          string             `json:"name"`
 	Interval      int                `json:"interval"`
 	On            bool               `json:"on"`
+	Exclusive     bool               `json:"exclusive"`
 	Scene         string             `json:"scene"`
 	Mode          string             `json:"mode"`
 	Selected      string             `json:"selected"`

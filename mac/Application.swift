@@ -406,7 +406,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.sendAction(on: [])
         item.menu = statusMenu.menu
         #else
-        let classic = core.preferences.bool("classicMenu")
+        let classic = !core.preferences.bool("popoverMenu")
         guard lastClassicMenu != classic, let button = item?.button else { return }
         lastClassicMenu = classic
         if classic {

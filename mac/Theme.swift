@@ -17,10 +17,15 @@ enum Ink {
     static let stroke=pair(0xe1e7ef,0x2d3543)
     static let active=pair(0xe0eeff,0x1b3554)
     static let blue=pair(0x005ac5,0x70b4ff)
+    static let blueFill=pair(0x0066d6,0x1f6feb)
     static let teal=pair(0x006c62,0x4cd4bc)
+    static let tealFill=pair(0x007a6e,0x0f8a7c)
     static let indigo=pair(0x4f46e5,0x8b90ff)
+    static let indigoFill=pair(0x4f46e5,0x5e5ce6)
+    static let slateFill=pair(0x4b5c72,0x475569)
     static let amber=pair(0x914606,0xffbd75)
     static let bad=pair(0xa52d37,0xff8b8e)
+    static let badFill=pair(0xb92b36,0xc93c46)
 }
 struct Hairline:View {
     var body:some View { Rectangle().fill(Ink.stroke).frame(height:1).accessibilityHidden(true) }
@@ -116,7 +121,7 @@ struct ActionButtonStyle:ButtonStyle {
 /// 统一主操作按钮样式（主色底白字），与 ActionButtonStyle 严格同高同圆角，支持语义主色（品牌蓝 / 企业靛紫）。
 struct PrimaryButtonStyle:ButtonStyle {
     var compact:Bool=false
-    var accent:Color=Ink.blue
+    var accent:Color=Ink.blueFill
     func makeBody(configuration:Configuration)->some View {
         PrimaryButtonBody(configuration:configuration,compact:compact,accent:accent)
     }
@@ -128,7 +133,7 @@ struct PrimaryButtonStyle:ButtonStyle {
         let accent:Color
         var body:some View {
             let destructive = configuration.role == .destructive
-            let base = destructive ? Ink.bad : accent
+            let base = destructive ? Ink.badFill : accent
             let shape = RoundedRectangle(cornerRadius:7,style:.continuous)
             configuration.label
                 .font(compact ? TypeScale.note.font : TypeScale.action.font).lineLimit(1)
@@ -511,6 +516,7 @@ private struct RowSurface:ViewModifier {
 }
 /// 统一可交互卡片表面（节点卡、时段卡、快捷磁贴）：默认柔和描边，悬停语义提亮，选中态高对比度边框。
 private struct InteractiveCard:ViewModifier {
+    @Environment(\.colorScheme) private var scheme
     let selected:Bool
     var accent:Color=Ink.blue
     var cornerRadius:CGFloat=10
@@ -530,6 +536,7 @@ private struct InteractiveCard:ViewModifier {
             .padding(.horizontal,paddingH).padding(.vertical,paddingV)
             .background(fill,in:shape)
             .overlay(shape.strokeBorder(border,lineWidth:selected ? 1.4 : 1).allowsHitTesting(false))
+            .shadow(color: Color.black.opacity(scheme == .dark ? 0.22 : (hovering || selected ? 0.06 : 0.035)), radius: hovering || selected ? 5 : 3, x: 0, y: 1)
             .contentShape(Rectangle())
             .onHover{hovering=$0}
     }

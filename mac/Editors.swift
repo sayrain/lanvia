@@ -94,7 +94,7 @@ struct ProfileEditor: View {
                     GridRow {
                         Text("网关地址").foregroundStyle(Ink.soft)
                         HStack(spacing:8) {
-                            TextField("https://vpn.example.test:443",text:$gateway)
+                            TextField("",text:$gateway,prompt:Text(verbatim:"https://vpn.example.test:443"))
                             Button("导入…") {
                                 do {
                                     if let value = try LocalFile.read(limit:1024,fileTypes:[.plainText])?.clean {
@@ -167,7 +167,7 @@ struct ProfileEditor: View {
                             Spacer()
                         }
                     }
-                    GridRow {Text("对端地址").foregroundStyle(Ink.soft);TextField("vpn.example.test:51820",text:$gateway)}
+                    GridRow {Text("对端地址").foregroundStyle(Ink.soft);TextField("",text:$gateway,prompt:Text(verbatim:"vpn.example.test:51820"))}
                     GridRow {Text("对端公钥").foregroundStyle(Ink.soft);TextField("Base64 格式",text:$publicKey)}
                     GridRow {Text("本机隧道 IP").foregroundStyle(Ink.soft);TextField("10.20.0.2, fd00:12::2",text:$address)}
                     GridRow {
@@ -210,7 +210,7 @@ struct ProfileEditor: View {
                 }
                 Spacer()
                 Button("取消",action:close).keyboardShortcut(.cancelAction)
-                Button("保存",action:save).buttonStyle(PrimaryButtonStyle(accent:Ink.indigo)).keyboardShortcut(.defaultAction)
+                Button("保存",action:save).buttonStyle(PrimaryButtonStyle(accent:Ink.indigoFill)).keyboardShortcut(.defaultAction)
                     .disabled(name.clean.isEmpty || gateway.clean.isEmpty || pending)
             }
         }.formLayout()
@@ -368,7 +368,7 @@ struct CompanyEditor: View {
                             if r["error"] == nil { close() }
                         }
                     }
-                }.buttonStyle(PrimaryButtonStyle(accent:Ink.indigo)).keyboardShortcut(.defaultAction)
+                }.buttonStyle(PrimaryButtonStyle(accent:Ink.indigoFill)).keyboardShortcut(.defaultAction)
             }
         }.formLayout()
         .onAppear { core.issue = "";domains = core.policy.strings("domains").joined(separator:"\n"); networks = core.policy.strings("networks").joined(separator:"\n") }
@@ -387,6 +387,7 @@ struct ImportEditor: View {
     @ViewState private var active = true
     @ViewState private var interval = 0
     @ViewState private var acceptRemoval=false
+    @ViewState private var exclusiveImport=true
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             EditorHeader(icon:"square.and.arrow.down",title:original.isEmpty ? "导入订阅" : "更新订阅来源",
@@ -461,6 +462,17 @@ struct ImportEditor: View {
                         }.disabled(pending)
                     }
                 }
+                if original.isEmpty && !core.feeds.isEmpty {
+                    VStack(alignment:.leading,spacing:4) {
+                        Toggle("停用其他订阅，仅启用此订阅（推荐）",isOn:$exclusiveImport).disabled(pending)
+                        Text("避免多套机场订阅的同名策略组与兜底规则冲突；如需同时叠加多份节点可取消勾选。")
+                            .font(TypeScale.caption.font).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
+                    }
+                    .padding(.horizontal,11).padding(.vertical,9)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    .background(Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                    .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
+                }
             }
             if !core.issue.isEmpty { Hint(core.issue,true) }
             HStack {
@@ -472,7 +484,9 @@ struct ImportEditor: View {
                         pending=true
                         core.persist(onFailure:{_ in pending=false}) {
                             guard active else {return}
-                            core.send("applyPreview",["id":preview.string("token"),"name":name.clean,"interval":interval,"on":acceptRemoval]) { result in
+                            var payload:Fields=["id":preview.string("token"),"name":name.clean,"interval":interval,"on":acceptRemoval]
+                            if original.isEmpty && !core.feeds.isEmpty && exclusiveImport { payload["exclusive"]=true }
+                            core.send("applyPreview",payload) { result in
                                 pending=false
                                 if result["error"] == nil { close() }
                             }

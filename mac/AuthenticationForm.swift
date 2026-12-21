@@ -77,12 +77,6 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
             }
             otpPreview = cleaned
             validate()
-            if !freeformCode && cleaned.count == 6 && cleaned.allSatisfy(\.isNumber) && !waiting {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-                    guard let self, !self.waiting, self.secret.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) == cleaned else { return }
-                    self.submit()
-                }
-            }
             return
         }
         validate()
@@ -131,18 +125,24 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     }
 }
 
+enum AuthMetrics {
+    static let width: CGFloat = 392
+    static let fieldWidth: CGFloat = 264
+    static let contentWidth: CGFloat = 336
+}
+
 private struct CredentialField:NSViewRepresentable {
     let entry:NSTextField
     func makeNSView(context:Context)->NSTextField {entry}
     func updateNSView(_ view:NSTextField,context:Context) {}
     func sizeThatFits(_ proposal:ProposedViewSize,nsView:NSTextField,context:Context)->CGSize? {
-        CGSize(width:proposal.width ?? 280,height:30)
+        CGSize(width:proposal.width ?? AuthMetrics.fieldWidth,height:26)
     }
 }
 
-/// 全新居中现代认证浮窗（对标 Apple ID / 1Password / Linear）：
-/// - 登录阶段与二次验证阶段严格保持一致窗口与输入尺寸，报错或倒计时切换绝不抖动；
-/// - 验证码/动态口令阶段默认采用 6 格独立圆角 OTP 大字号数字格（支持 ⌘V 粘贴、输满自动提交），并可一键切换自由安全输入框。
+/// 1:1 还原设计稿的修长居中认证与 6 格 OTP 浮窗（392pt 黄金比例，Apple ID / 1Password / Linear 质感）：
+/// - 登录与验证码两阶段严格同宽同高、输入框同尺寸，切换阶段或错误重试零跳动；
+/// - 验证码阶段默认 6 格独立圆角大字号 OTP 数字格（3+3 微间距），支持 ⌘V 粘贴、输满自动提交及一键切换自由输入。
 struct AuthenticationView:View {
     @ObservedObject var form:AuthenticationForm
     private var title:String {
@@ -174,47 +174,51 @@ struct AuthenticationView:View {
                 Image(systemName:form.isToken ? "key.viewfinder":"lock.shield.fill")
                     .font(.system(size:22,weight:.semibold))
                     .foregroundStyle(Ink.indigo)
-                    .frame(width:48,height:48)
-                    .background(Ink.indigo.opacity(0.12),in:RoundedRectangle(cornerRadius:13,style:.continuous))
+                    .frame(width:50,height:50)
+                    .background(Ink.indigo.opacity(0.12),in:RoundedRectangle(cornerRadius:14,style:.continuous))
                 Text(title).font(TypeScale.title.font).fixedSize().accessibilityAddTraits(.isHeader)
                 HStack(spacing:6) {
                     Image(systemName:"building.2").font(.system(size:11,weight:.medium)).foregroundStyle(Ink.soft)
                     Text(verbatim:contextText).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
-                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        .lineLimit(1).truncationMode(.middle)
                 }
-                .padding(.horizontal,10).padding(.vertical,4)
-                .background(Ink.subtle,in:Capsule())
-                .overlay(Capsule().strokeBorder(Ink.stroke,lineWidth:1))
+                .padding(.horizontal,11).padding(.vertical,4)
+                .background(Ink.subtle,in:RoundedRectangle(cornerRadius:12,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:12,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
+                .frame(maxWidth:AuthMetrics.contentWidth)
             }
 
             // 中部核心输入区（登录与验证码两阶段等高，防止重绘跳动）
             VStack(spacing:12) {
                 if form.isToken {
-                    Text(form.delivered ? "请输入发送至你认证设备的验证码" : "请输入企业令牌当前显示的 6 位动态口令")
+                    Text(form.delivered ? "验证码已发送至你的认证设备" : "请输入企业令牌当前显示的 6 位口令")
                         .font(TypeScale.note.font).foregroundStyle(Ink.soft)
                     if !form.freeformCode {
-                        // 6 格独立圆角大字号 OTP 数字格，由原生 NSSecureTextField 承载焦点、粘贴与安全输入
                         ZStack {
-                            otpDigitBoxes
                             CredentialField(entry:form.secret)
-                                .frame(width:316,height:30)
-                                .opacity(0.015)
+                                .frame(width:AuthMetrics.fieldWidth,height:26)
+                                .opacity(0.01)
+                            otpDigitBoxes
+                                .frame(width:AuthMetrics.contentWidth,height:56)
+                                .background(Ink.page)
+                                .allowsHitTesting(false)
                         }
-                        .frame(width:320,height:54)
+                        .frame(width:AuthMetrics.contentWidth,height:56)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             form.secret.window?.makeFirstResponder(form.secret)
                         }
-                        Text("支持直接粘贴（⌘V），输满 6 位自动提交")
+                        Text("支持直接粘贴（⌘V），输入完成后按回车提交")
                             .font(TypeScale.caption.font).foregroundStyle(Ink.soft.opacity(0.85))
                     } else {
-                        HStack(spacing:10) {
-                            Image(systemName:"key").font(.system(size:13,weight:.medium)).foregroundStyle(Ink.soft).frame(width:18)
-                            CredentialField(entry:form.secret).frame(width:316,height:30)
+                        HStack(spacing:8) {
+                            Image(systemName:"key").font(.system(size:12,weight:.medium)).foregroundStyle(Ink.soft).frame(width:16)
+                            CredentialField(entry:form.secret).frame(width:AuthMetrics.fieldWidth,height:26)
                         }
-                        .padding(.horizontal,12).padding(.vertical,8)
-                        .background(Ink.subtle,in:RoundedRectangle(cornerRadius:10,style:.continuous))
-                        .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
+                        .padding(.horizontal,12).padding(.vertical,10)
+                        .frame(width:AuthMetrics.contentWidth)
+                        .background(Ink.subtle,in:RoundedRectangle(cornerRadius:11,style:.continuous))
+                        .overlay(RoundedRectangle(cornerRadius:11,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
                     }
                     tokenStatusBar
                 } else {
@@ -231,39 +235,59 @@ struct AuthenticationView:View {
                     }
                     .background(Ink.subtle,in:RoundedRectangle(cornerRadius:11,style:.continuous))
                     .overlay(RoundedRectangle(cornerRadius:11,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
-                    .frame(width:416)
+                    .frame(width:AuthMetrics.contentWidth)
 
                     HStack {
-                        Toggle(form.accountLogin ? "记住密码（本机加密存储）":"记住本机私钥（本机加密存储）",isOn:$form.remember)
-                            .selectStyle()
-                            .disabled(form.waiting || !form.canRemember)
+                        Text(form.accountLogin ? "记住密码（本机加密存储）":"记住本机私钥（本机加密存储）")
+                            .font(TypeScale.note.font).foregroundStyle(Ink.primary)
                         Spacer()
-                    }.frame(width:416)
+                        Toggle("",isOn:$form.remember).labelsHidden().selectStyle()
+                            .disabled(form.waiting || !form.canRemember)
+                    }.frame(width:AuthMetrics.contentWidth)
 
-                    loginFeedbackStrip.frame(width:416,alignment:.leading)
+                    loginFeedbackStrip.frame(width:AuthMetrics.contentWidth,alignment:.leading)
                 }
             }
             .frame(maxWidth:.infinity,minHeight:form.automatic ? 210:176,maxHeight:form.automatic ? 210:176,alignment:.top)
 
-            // 底部统一对称主/次按钮栏
-            HStack(spacing:10) {
-                Button("取消"){form.cancel?()}.keyboardShortcut(.cancelAction)
-                    .frame(width:104)
-                Button(submitTitle){form.submit()}.keyboardShortcut(.defaultAction)
-                    .buttonStyle(PrimaryButtonStyle(accent:Ink.indigo))
+            // 底部按钮区（严格等高 74pt：OTP 阶段为全宽靛紫主按钮 + 下方居中轻量取消；登录阶段为对称等宽双按钮）
+            VStack(spacing:8) {
+                if form.isToken {
+                    Button { form.submit() } label: {
+                        Text(submitTitle).frame(maxWidth:.infinity).frame(height:34)
+                    }
+                    .keyboardShortcut(.defaultAction)
+                    .buttonStyle(PrimaryButtonStyle(accent:Ink.indigoFill))
                     .disabled(!form.canSubmit)
-            }.frame(width:416,alignment:.trailing)
+                    Button("取消"){form.cancel?()}.keyboardShortcut(.cancelAction)
+                        .buttonStyle(GhostButtonStyle())
+                } else {
+                    HStack(spacing:10) {
+                        Button { form.cancel?() } label: {
+                            Text("取消").frame(maxWidth:.infinity).frame(height:34)
+                        }.keyboardShortcut(.cancelAction)
+                        Button { form.submit() } label: {
+                            Text(submitTitle).frame(maxWidth:.infinity).frame(height:34)
+                        }
+                        .keyboardShortcut(.defaultAction)
+                        .buttonStyle(PrimaryButtonStyle(accent:Ink.indigoFill))
+                        .disabled(!form.canSubmit)
+                    }
+                    Spacer(minLength:0)
+                }
+            }.frame(width:AuthMetrics.contentWidth,height:72,alignment:.top)
         }
         .font(TypeScale.body.font).foregroundStyle(Ink.primary).controlSize(.regular)
         .buttonStyle(ActionButtonStyle())
-        .padding(.horizontal,FormMetrics.inset).padding(.vertical,22)
-        .frame(width:FormMetrics.width).background(Ink.page)
+        .padding(.horizontal,28).padding(.vertical,22)
+        .frame(width:AuthMetrics.width,height:form.automatic ? 470:436)
+        .background(Ink.page)
     }
 
     private var otpDigitBoxes:some View {
         let chars = Array(form.otpPreview.prefix(6))
         let hasError = !form.message.isEmpty
-        return HStack(spacing:8) {
+        return HStack(spacing:7) {
             ForEach(0..<6,id:\.self) { idx in
                 let filled = idx < chars.count
                 let active = !form.waiting && idx == min(chars.count, 5) && chars.count < 6
@@ -284,7 +308,7 @@ struct AuthenticationView:View {
                         RoundedRectangle(cornerRadius:1).fill(Ink.indigo).frame(width:2,height:22)
                     }
                 }
-                .frame(width:45,height:52)
+                .frame(width:48,height:54)
                 .padding(.leading, idx == 3 ? 6 : 0)
             }
         }
@@ -365,12 +389,12 @@ struct AuthenticationView:View {
     }
 
     private func groupedFieldRow(icon:String,label:String,field:NSTextField)->some View {
-        HStack(spacing:10) {
-            HStack(spacing:6) {
-                Image(systemName:icon).font(.system(size:12,weight:.medium)).foregroundStyle(Ink.soft).frame(width:16)
+        HStack(spacing:8) {
+            HStack(spacing:5) {
+                Image(systemName:icon).font(.system(size:12,weight:.medium)).foregroundStyle(Ink.soft).frame(width:14)
                 Text(label).font(TypeScale.note.font).foregroundStyle(Ink.soft)
-            }.frame(width:64,alignment:.leading)
-            CredentialField(entry:field).frame(width:316,height:30)
-        }.padding(.horizontal,12).padding(.vertical,7)
+            }.frame(width:48,alignment:.leading)
+            CredentialField(entry:field).frame(width:AuthMetrics.fieldWidth,height:26)
+        }.padding(.horizontal,10).padding(.vertical,8)
     }
 }

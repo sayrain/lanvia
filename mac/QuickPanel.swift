@@ -89,7 +89,7 @@ private struct StatusPopoverView: View {
     let close: () -> Void
 
     private var primaryGroup: Fields {
-        let id = core.firstGroup
+        let id = core.firstNodeGroup
         return core.groups.first { $0.id == id } ?? [:]
     }
 
@@ -168,16 +168,29 @@ private struct StatusPopoverView: View {
                 VPNAction(profile: profile, compact: true)
             }
             .padding(.horizontal, 12).padding(.vertical, 10)
-            .background(vpnConnected ? Ink.indigo.opacity(0.09) : Ink.page.opacity(0.82), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(vpnConnected ? Ink.indigo.opacity(0.40) : Ink.stroke.opacity(0.75), lineWidth: 1))
+            .background(vpnConnected ? Ink.indigo.opacity(0.11) : Ink.page.opacity(0.86), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(vpnConnected ? Ink.indigo.opacity(0.40) : Ink.stroke.opacity(0.65), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.05), radius: 3, x: 0, y: 1)
 
-            // 代理模式分段胶囊
+            // 定制 Apple Control Center 级浮起三段模式滑块
             if core.ready {
-                Picker("代理模式", selection: Binding(get: { core.mode }, set: { core.setMode($0) })) {
-                    Text("规则").tag("rule")
-                    Text("全局").tag("global")
-                    Text("直连").tag("direct")
-                }.pickerStyle(.segmented).labelsHidden()
+                HStack(spacing: 3) {
+                    ForEach([("rule", "规则"), ("global", "全局"), ("direct", "直连")], id: \.0) { value, label in
+                        let selected = core.mode == value
+                        Button { core.setMode(value) } label: {
+                            Text(label)
+                                .font(selected ? TypeScale.emphasis.font : TypeScale.name.font)
+                                .foregroundStyle(selected ? Ink.primary : Ink.soft)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .background(selected ? Ink.page : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .shadow(color: selected ? Color.black.opacity(0.08) : .clear, radius: 2, x: 0, y: 1)
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }
+                .padding(3)
+                .background(Ink.stroke.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             // 主力策略组带国旗图标的快捷出口卡片
@@ -237,8 +250,8 @@ private struct StatusPopoverView: View {
                                         }
                                     }
                                     .padding(.horizontal, 9).padding(.vertical, 7)
-                                    .background(chosen ? Ink.blue : Ink.subtle.opacity(0.9), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(chosen ? Ink.blue : Ink.stroke.opacity(0.65), lineWidth: 1))
+                                    .background(chosen ? Ink.blueFill : Ink.subtle.opacity(0.9), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(chosen ? Ink.blueFill : Ink.stroke.opacity(0.65), lineWidth: 1))
                                     .contentShape(Rectangle())
                                 }.buttonStyle(.plain).help(rawName)
                             }
@@ -250,9 +263,10 @@ private struct StatusPopoverView: View {
                         }
                     }
                 }
-                .padding(.horizontal, 12).padding(.vertical, 10)
-                .background(Ink.page.opacity(0.84), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(Ink.stroke.opacity(0.75), lineWidth: 1))
+                .padding(.horizontal, 12).padding(.vertical, 11)
+                .background(Ink.page.opacity(0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Ink.stroke.opacity(0.65), lineWidth: 1))
+                .shadow(color: Color.black.opacity(0.05), radius: 3, x: 0, y: 1)
             }
 
             let problem = !core.issue.isEmpty ? core.issue : (core.canRepairService ? core.tunnelIssue : (core.phase == .error ? core.lastError : core.notice))
@@ -309,7 +323,7 @@ private struct StatusPopoverView: View {
         .background {
             ZStack {
                 VisualEffectView(material: .popover, blendingMode: .behindWindow)
-                Ink.canvas.opacity(0.72)
+                Ink.canvas.opacity(0.28)
             }
         }
     }
@@ -335,8 +349,9 @@ private struct StatusPopoverView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 11).padding(.vertical, 10)
-            .background(active ? accent.opacity(0.12) : Ink.page.opacity(0.84), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous).strokeBorder(active ? accent.opacity(0.45) : Ink.stroke.opacity(0.75), lineWidth: 1))
+            .background(active ? accent.opacity(0.14) : Ink.page.opacity(0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(active ? accent.opacity(0.45) : Ink.stroke.opacity(0.65), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.05), radius: 3, x: 0, y: 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -345,17 +360,22 @@ private struct StatusPopoverView: View {
     }
 }
 
-/// Leave anchoring, focus, vibrancy, submenus, dismissal and keyboard
-/// navigation to AppKit. Only the read-only rate summary uses a custom view.
+/// macOS 旗舰级原生菜单栏（AppKit NSMenu）：
+/// 100% 交由系统负责毛玻璃、锚定、聚焦、子菜单级联与键盘导航；
+/// 融合统一 SF Symbols 模板图标、macOS 14+ 原生分组小标题、国旗节点与延迟胶囊。
 @MainActor final class StatusMenu:NSObject,NSMenuDelegate {
     let menu=NSMenu(title:Brand.name)
     private let core:Core
     private let navigation:Navigation
-    private let metrics=NSView(frame:NSRect(x:0,y:0,width:272,height:48))
-    private let rate=NSTextField(labelWithString:"")
-    private let total=NSTextField(labelWithString:"")
+    private let metrics=NSView(frame:NSRect(x:0,y:0,width:296,height:54))
+    private let dot=NSView(frame:NSRect(x:14,y:33,width:7,height:7))
+    private let statusLabel=NSTextField(labelWithString:"")
+    private let rateLabel=NSTextField(labelWithString:"")
+    private let todayLabel=NSTextField(labelWithString:"")
+    private let quotaLabel=NSTextField(labelWithString:"")
     var tracking:((Bool)->Void)?
     private(set) var isOpen=false
+
     init(core:Core,navigation:Navigation) {
         self.core=core
         self.navigation=navigation
@@ -364,23 +384,65 @@ private struct StatusPopoverView: View {
         menu.delegate=self
         menu.minimumWidth=metrics.frame.width
         menu.font=TypeScale.body.native
-        for (label,y,style) in [(rate,24,TypeScale.name),(total,4,TypeScale.note)] {
-            label.frame=NSRect(x:18,y:y,width:238,height:19)
-            label.lineBreakMode = .byTruncatingTail
-            label.autoresizingMask=[.width]
-            label.font=style.native
-            label.textColor=label===rate ? .labelColor:.secondaryLabelColor
-            metrics.addSubview(label)
-        }
+
+        dot.wantsLayer=true
+        dot.layer?.cornerRadius=3.5
+        metrics.addSubview(dot)
+
+        statusLabel.frame=NSRect(x:27,y:28,width:118,height:17)
+        statusLabel.font=TypeScale.emphasis.native
+        statusLabel.textColor = .labelColor
+        statusLabel.lineBreakMode = .byTruncatingTail
+
+        rateLabel.frame=NSRect(x:146,y:28,width:136,height:17)
+        rateLabel.font=TypeScale.caption.native
+        rateLabel.alignment = .right
+        rateLabel.lineBreakMode = .byTruncatingHead
+
+        todayLabel.frame=NSRect(x:14,y:8,width:136,height:16)
+        todayLabel.font=TypeScale.caption.native
+        todayLabel.textColor = .secondaryLabelColor
+        todayLabel.lineBreakMode = .byTruncatingTail
+
+        quotaLabel.frame=NSRect(x:152,y:8,width:130,height:16)
+        quotaLabel.font=TypeScale.caption.native
+        quotaLabel.textColor = .secondaryLabelColor
+        quotaLabel.alignment = .right
+        quotaLabel.lineBreakMode = .byTruncatingHead
+
+        for v in [statusLabel,rateLabel,todayLabel,quotaLabel] { metrics.addSubview(v) }
     }
+
     func updateMetrics() {
         let snapshot=core.traffic
         let speeds=snapshot.object("rate")
         let left=Quota(core.primaryFeed).left
-        rate.stringValue="↓ "+Format.size(speeds.number("down"))+"/s      ↑ "+Format.size(speeds.number("up"))+"/s"
-        rate.setAccessibilityLabel("下载 "+Format.size(speeds.number("down"))+"/s，上传 "+Format.size(speeds.number("up"))+"/s")
-        total.stringValue="今日 "+Format.size(snapshot.object("today").bytes)+"     "+(left==nil ? "暂无套餐用量":"剩余 "+Format.size(left))
+        let active=core.networkActive
+        let vpnOn=core.phase == .connected
+
+        dot.layer?.backgroundColor=(active ? NSColor.systemTeal : vpnOn ? NSColor.systemIndigo : NSColor.tertiaryLabelColor).cgColor
+        var stateText = active ? "已接管 · \(Format.kind(core.mode))" : "待命"
+        if vpnOn { stateText += " · VPN" }
+        statusLabel.stringValue = stateText
+
+        let downStr = "↓ \(Format.size(speeds.number("down")))/s"
+        let upStr = "↑ \(Format.size(speeds.number("up")))/s"
+        let rateAttr = NSMutableAttributedString(string: downStr, attributes: [
+            .font: TypeScale.caption.native,
+            .foregroundColor: NSColor.systemBlue
+        ])
+        rateAttr.append(NSAttributedString(string: "   ", attributes: [.font: TypeScale.caption.native]))
+        rateAttr.append(NSAttributedString(string: upStr, attributes: [
+            .font: TypeScale.caption.native,
+            .foregroundColor: NSColor.systemTeal
+        ]))
+        rateLabel.attributedStringValue = rateAttr
+        rateLabel.setAccessibilityLabel("下载 \(Format.size(speeds.number("down")))/s，上传 \(Format.size(speeds.number("up")))/s")
+
+        todayLabel.stringValue = "今日 \(Format.size(snapshot.object("today").bytes))"
+        quotaLabel.stringValue = left == nil ? "暂无套餐用量" : "剩余 \(Format.size(left!))"
     }
+
     func menuWillOpen(_ menu:NSMenu) {
         isOpen=true
         tracking?(true)
@@ -394,26 +456,79 @@ private struct StatusPopoverView: View {
         guard let action=sender.representedObject as? Action else {return}
         action()
     }
-    @discardableResult private func add(_ title:String,to parent:NSMenu?=nil,check:Bool=false,
-                        enabled:Bool=true,key:String="",_ action:@escaping Action)->NSMenuItem {
+
+    private func symbol(_ name:String)->NSImage? {
+        guard !name.isEmpty,
+              let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+        let styled = img.withSymbolConfiguration(cfg) ?? img
+        styled.isTemplate = true
+        return styled
+    }
+
+    private func section(_ title:String) {
+        if #available(macOS 14.0, *) {
+            menu.addItem(.sectionHeader(title: title))
+        } else {
+            menu.addItem(.separator())
+        }
+    }
+
+    /// 格式化单个节点/出口的展示名称：真实节点自动前置国旗图标并去除冗余前缀。
+    private func displayExit(_ id:String)->String {
+        let raw = core.name(id)
+        let entry = core.index.entries[id] ?? [:]
+        let isNode = core.index.entries[id] != nil && core.groupID(id).isEmpty
+        if isNode, let flag = RegionFlag.flag(region: entry.string("region"), name: raw) {
+            return "\(flag) \(RegionFlag.cleanTitle(raw))"
+        }
+        return raw
+    }
+
+    /// 构造「主标题 + 全角空格 + 柔和副值」的原生双色标题，同时保留完整纯文本 title 兼容系统搜索与测试。
+    private func pairAttributed(_ lead:String,_ detail:String)->NSAttributedString {
+        let attr = NSMutableAttributedString(string: lead, attributes: [
+            .font: TypeScale.body.native,
+            .foregroundColor: NSColor.labelColor
+        ])
+        attr.append(NSAttributedString(string: "　"+detail, attributes: [
+            .font: TypeScale.note.native,
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]))
+        return attr
+    }
+
+    @discardableResult private func add(_ title:String,to parent:NSMenu?=nil,icon:String?=nil,check:Bool=false,
+                        enabled:Bool=true,key:String="",badge:String?=nil,_ action:@escaping Action)->NSMenuItem {
         let label=title.split(whereSeparator:\.isNewline).joined(separator:" ")
-        let short=label.count>26 ? String(label.prefix(25))+"…":label
+        let short=label.count>34 ? String(label.prefix(33))+"…":label
         let row=(parent ?? menu).addItem(withTitle:short,action:#selector(performEntry(_:)),keyEquivalent:key)
         row.target=self
         row.representedObject=action
         row.state=check ? .on:.off
         row.isEnabled=enabled
+        if let icon, let img = symbol(icon) {
+            row.image = img
+            if #available(macOS 27.0, *) { row.preferredImageVisibility = .visible }
+        }
+        if #available(macOS 14.0, *), let badge, !badge.isEmpty {
+            row.badge = NSMenuItemBadge(string: badge)
+        }
         if label != short {row.toolTip=label}
         return row
     }
-    private func submenu(_ title:String)->NSMenu {
+
+    private func submenu(_ title:String,icon:String?=nil,detail:String?=nil)->NSMenu {
         let branch=NSMenu(title:title)
         branch.autoenablesItems=false
         branch.font=menu.font
-        let item=add(title){}
+        let full = detail.map { title+"　"+$0 } ?? title
+        let item=add(full,icon:icon){}
+        if let detail { item.attributedTitle = pairAttributed(title, detail) }
         item.submenu=branch
         return branch
     }
+
     func menuNeedsUpdate(_ menu:NSMenu) {
         guard menu===self.menu,!isOpen else {return}
         let c=core,nav=navigation
@@ -423,14 +538,21 @@ private struct StatusPopoverView: View {
         header.view=metrics
         menu.addItem(header)
         menu.addItem(.separator())
-        add("系统代理",check:c.systemProxy,enabled:c.canToggleNetwork){c.setSystemProxy(!c.systemProxy)}
-        add(c.tunnelProgress.isEmpty ? "TUN":"TUN · "+c.tunnelProgress,check:c.tun,enabled:c.canToggleNetwork){c.toggleTunnel(!c.tun,navigation:nav)}.toolTip=c.tunnelHelp
+
+        section("代理与出口")
+        add("系统代理",icon:"globe",check:c.systemProxy,enabled:c.canToggleNetwork){c.setSystemProxy(!c.systemProxy)}
+        add(c.tunnelProgress.isEmpty ? "TUN":"TUN · "+c.tunnelProgress,icon:"bolt.shield",check:c.tun,enabled:c.canToggleNetwork){c.toggleTunnel(!c.tun,navigation:nav)}.toolTip=c.tunnelHelp
         if c.ready {policy()}
+
         menu.addItem(.separator())
+        section("企业 VPN")
         vpn()
+
         let problem = !c.issue.isEmpty ? c.issue : (c.canRepairService ? c.tunnelIssue : (c.phase == .error ? c.lastError:c.notice))
         if !problem.isEmpty {
-            let info=add(c.canRepairService ? "修复后台网络服务（影响 TUN 与系统代理）…":problem){
+            menu.addItem(.separator())
+            let info=add(c.canRepairService ? "修复后台网络服务（影响 TUN 与系统代理）…":problem,
+                         icon:c.issue.isEmpty && !c.canRepairService && c.phase != .error ? "info.circle":"exclamationmark.triangle"){
                 if c.canRepairService {
                     nav.settingsSearch="TUN"
                     nav.show(.settings)
@@ -439,97 +561,109 @@ private struct StatusPopoverView: View {
                 }
             }
             info.toolTip=problem
-            info.image=NSImage(systemSymbolName:c.issue.isEmpty && !c.canRepairService && c.phase != .error ? "info.circle":"exclamationmark.triangle",accessibilityDescription:nil)
         }
+
         menu.addItem(.separator())
-        add("复制终端代理命令",enabled:c.ready){c.copyShellProxy()}
-        add("更新订阅",enabled:c.canRefresh){c.refreshFeeds()}
+        section("常用工具")
+        add("复制终端代理命令",icon:"terminal",enabled:c.ready){c.copyShellProxy()}
+        add("更新订阅",icon:"arrow.clockwise",enabled:c.canRefresh){c.refreshFeeds()}
         let probe=c.probeChoice
         if !probe.isEmpty {
-            add("测速 · "+c.name(probe),enabled:!c.busyJobs.bool(probe)){c.probe([probe])}
+            let lat = c.latency(probe)
+            let latBadge = (lat == "未测速" || lat == "测速中") ? nil : lat
+            add("测速 · "+displayExit(probe),icon:"bolt",enabled:!c.busyJobs.bool(probe),badge:latBadge){c.probe([probe])}
         }
-        add("网络诊断…",enabled:c.ready){nav.test(online:true)}
+        add("网络诊断…",icon:"stethoscope",enabled:c.ready){nav.test(online:true)}
         let curLook = c.preferences.string("appearance").isEmpty ? "system" : c.preferences.string("appearance")
-        let looks = submenu("外观")
-        for (val, label) in [("system","跟随系统"),("light","浅色"),("dark","深色")] {
-            add(label,to:looks,check:curLook==val,enabled:c.ready){c.setPreference("appearance",val)}
+        let lookNames = ["system":"跟随系统","light":"浅色","dark":"深色"]
+        let looks = submenu("外观",icon:"circle.lefthalf.filled",detail:lookNames[curLook] ?? "跟随系统")
+        for (val, label, ico) in [("system","跟随系统","desktopcomputer"),("light","浅色","sun.max"),("dark","深色","moon")] {
+            add(label,to:looks,icon:ico,check:curLook==val,enabled:c.ready){c.setPreference("appearance",val)}
         }
+
         menu.addItem(.separator())
-        add("打开主窗口"){nav.show(nav.page)}
-        add("设置…",key:","){nav.settingsSearch="";nav.show(.settings)}
-        add("退出 Lanvia",key:"q"){nav.quit?()}
+        add("打开主窗口",icon:"macwindow"){nav.show(nav.page)}
+        add("设置…",icon:"gearshape",key:","){nav.settingsSearch="";nav.show(.settings)}
+        add("退出 Lanvia",icon:"power",key:"q"){nav.quit?()}
     }
+
     private func policy() {
         let c=core,nav=navigation
-        let modes=submenu("代理模式　"+Format.kind(c.mode))
-        for kind in ["rule","global","direct"] {
-            add(Format.kind(kind),to:modes,check:c.mode==kind){c.setMode(kind)}
+        let modes=submenu("代理模式",icon:"arrow.triangle.branch",detail:Format.kind(c.mode))
+        for (kind, ico) in [("rule","checklist"),("global","globe"),("direct","arrow.right")] {
+            add(Format.kind(kind),to:modes,icon:ico,check:c.mode==kind){c.setMode(kind)}
         }
         guard !c.nodes.isEmpty else {
-            add(c.feeds.isEmpty ? "导入订阅…":"管理订阅…"){
+            add(c.feeds.isEmpty ? "导入订阅…":"管理订阅…",icon:"tray.and.arrow.down"){
                 nav.show(.subscriptions)
                 if c.feeds.isEmpty {nav.edit(.feed)}
             }
             return
         }
         if c.usesSelection {
-            let choices=submenu(c.selectionLabel+"　"+c.name(c.selected))
+            let choices=submenu(c.selectionLabel,icon:"point.3.connected.trianglepath.dotted",detail:displayExit(c.selected))
             for group in c.groups.prefix(24) {
-                add(group.label,to:choices,check:c.selected==group.id){c.choose(group.id)}
+                add(group.label,to:choices,icon:"square.stack.3d.up",check:c.selected==group.id){c.choose(group.id)}
             }
             if !c.groups.isEmpty {choices.addItem(.separator())}
             for node in c.nodes.prefix(24) {
-                let flag = RegionFlag.flag(region:node.string("region"),name:node.label)
-                let label = flag.map { $0 + " " + RegionFlag.cleanTitle(node.label) } ?? node.label
-                add(label,to:choices,check:c.selected==node.id){c.choose(node.id)}
+                let lat = c.latency(node.id)
+                let latBadge = (lat == "未测速" || lat == "测速中") ? nil : lat
+                add(displayExit(node.id),to:choices,check:c.selected==node.id,badge:latBadge){c.choose(node.id)}
             }
         }
         if c.mode != "direct" {
             for group in c.groups.prefix(3) {
                 let path=c.groupPath(group.id)
                 let selected=c.groupValue(group)
-                let label=group.label+"　"+(path.last.map{c.name($0)} ?? "不可用")
-                let members=submenu(label)
+                let leaf = path.last.map { displayExit($0) } ?? "不可用"
+                let members=submenu(group.label,icon:"point.3.connected.trianglepath.dotted",detail:leaf)
                 if group.string("kind")=="select" {
                     for id in group.strings("members").prefix(40) {
-                        let raw = c.name(id)
-                        let entry = c.index.entries[id] ?? [:]
                         let isNode = c.index.entries[id] != nil && c.groupID(id).isEmpty
-                        let display = isNode ? (RegionFlag.flag(region:entry.string("region"),name:raw).map { $0 + " " + RegionFlag.cleanTitle(raw) } ?? raw) : raw
-                        add(display,to:members,check:id==selected){c.choose(id,in:group.id)}
+                        let lat = isNode ? c.latency(id) : ""
+                        let latBadge = (isNode && lat != "未测速" && lat != "测速中") ? lat : nil
+                        add(displayExit(id),to:members,check:id==selected,badge:latBadge){c.choose(id,in:group.id)}
                     }
                 } else {
                     add(Format.kind(group.string("kind"))+" · "+c.pathLabel(Array(path.dropFirst())),to:members,enabled:false){}
                 }
                 if !members.items.isEmpty {members.addItem(.separator())}
-                add("查看组员…",to:members){nav.selectedGroup=group.id;nav.show(.proxy)}
+                add("查看组员…",to:members,icon:"square.grid.2x2"){nav.selectedGroup=group.id;nav.show(.proxy)}
             }
         }
-        add("全部节点与策略…"){nav.selectedGroup=c.firstGroup;nav.show(.proxy)}
+        add("全部节点与策略…",icon:"square.grid.2x2"){nav.selectedGroup=c.firstNodeGroup;nav.show(.proxy)}
     }
+
     private func vpn() {
         let c=core,nav=navigation
         let profile=c.activeProfile
         let label=profile.isEmpty ? "企业 VPN":"企业 VPN · "+profile.label
         let ok=c.ready && !c.tunChanging && !c.recovery
+        let vpnIcon = c.phase == .connected ? "lock.shield.fill" : "building.2"
         if c.profiles.count>1 && !c.isBusy {
-            let profiles=submenu(label)
+            let profiles=submenu(label,icon:vpnIcon,detail:c.phaseLabel)
             for p in c.profiles {add(p.label,to:profiles,check:p.id==profile.id){c.send("current",["id":p.id])}}
             profiles.addItem(.separator())
-            add("管理企业 VPN…",to:profiles){nav.show(.vpn)}
+            add("管理企业 VPN…",to:profiles,icon:"slider.horizontal.3"){nav.show(.vpn)}
         } else if !profile.isEmpty {
-            add(label+" · "+c.phaseLabel){nav.show(.vpn)}
+            let ip = c.phase == .connected ? c.vpn.string("address") : ""
+            let sub = ip.isEmpty ? c.phaseLabel : "已连接 · \(ip)"
+            let row = add(label+"　"+sub,icon:vpnIcon){nav.show(.vpn)}
+            row.attributedTitle = pairAttributed(label, sub)
         }
         switch c.phase {
         case .connected:
-            add("断开企业 VPN",enabled:ok){c.send("disconnect")}
-            add("重新认证…",enabled:ok){nav.signIn(c.activeProfile,"reconnect")}
+            add("断开企业 VPN",icon:"xmark.shield",enabled:ok){c.send("disconnect")}
+            add("重新认证…",icon:"person.badge.key",enabled:ok){nav.signIn(c.activeProfile,"reconnect")}
         case .otp:
-            add(c.awaitingMessage ? "输入验证码…":"输入动态口令…",enabled:ok){nav.enterCode?()}
-            add("取消连接"){c.send("disconnect")}
-        case .connecting: add("取消连接"){c.send("disconnect")}
+            add(c.awaitingMessage ? "输入验证码…":"输入动态口令…",icon:"key.viewfinder",enabled:ok){nav.enterCode?()}
+            add("取消连接",icon:"xmark.circle"){c.send("disconnect")}
+        case .connecting:
+            add("取消连接",icon:"xmark.circle"){c.send("disconnect")}
         case .error,.off:
-            add(profile.isEmpty ? "添加企业 VPN…":c.phase == .error ? "重新连接企业 VPN…":"连接企业 VPN…",enabled:ok){
+            add(profile.isEmpty ? "添加企业 VPN…":c.phase == .error ? "重新连接企业 VPN…":"连接企业 VPN…",
+                icon:profile.isEmpty ? "plus.circle":"lock.shield",enabled:ok){
                 nav.signIn(c.current)
             }
         }

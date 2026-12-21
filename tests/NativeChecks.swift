@@ -309,7 +309,7 @@ enum NativeChecks {
                     }
                     try check(input.alignment == .left && input.font?.pointSize==12 && font.pointSize==12 && TypeScale.code.weight==400 &&
                         font.familyName=="Google Sans","inconsistent native type")
-                    try check(input.frame.height>=24 && input.frame.height<=28 && input.frame.width>300,
+                    try check(input.frame.height>=24 && input.frame.height<=28 && input.frame.width>=240,
                               "incorrect input size \(input.frame)")
                     try check(input.stringValue.isEmpty,"secret present before input")
                 }
@@ -351,7 +351,7 @@ enum NativeChecks {
                 guard let panel = d.auth.qaPanel else { throw Failure.check("missing panel") }
                 try checkSecureField()
                 try check(credentialsBox==panel.frame && credentialsInput==d.auth.qaFrame.size &&
-                          panel.frame.width==FormMetrics.width,"credential and code geometry differs \(credentialsBox) -> \(panel.frame)")
+                          panel.frame.width==AuthMetrics.width,"credential and code geometry differs \(credentialsBox) -> \(panel.frame)")
                 try await paired(panel,"otp")
                 for _ in 0..<3 { c.send("snapshot") }
                 try await Task.sleep(nanoseconds:150_000_000)

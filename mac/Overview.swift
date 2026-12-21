@@ -36,14 +36,14 @@ struct VPNAction:View {
         Group {
             switch core.phase {
             case .otp:
-                Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigo))
+                Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
             case .connecting:
                 Button("取消"){core.send("disconnect")}
             case .connected:
                 Button("断开"){core.send("disconnect")}
             default:
                 let p=profile.isEmpty ? core.current : profile
-                Button(p.isEmpty ? "添加配置" : core.phase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigo))
+                Button(p.isEmpty ? "添加配置" : core.phase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
             }
         }.disabled(!core.ready || core.tunChanging || core.recovery)
     }
@@ -76,63 +76,50 @@ struct RateGraph:View {
         let step=pow(1024.0,Double(min(6,Int(log(Double(peak))/log(1024)))))
         let maximum=max(1,ceil(Double(peak)/step*1.1))
         let unit=Format.value(peak).unit
-        VStack(spacing:8){
-            HStack(alignment:.top,spacing:6) {
-                VStack(alignment:.leading,spacing:0) {
-                    Text(Format.decimal(maximum,0))
-                    Spacer()
-                    Text(Format.decimal(maximum/2,Int(maximum)%2==0 ? 0:1))
-                    Spacer()
-                    Text("0")
-                }.frame(width:40,alignment:.leading)
-                .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
-                Canvas { context,size in
-                    for y in [0.0,size.height/2,size.height] {
-                        var p=Path()
-                        p.move(to:CGPoint(x:0,y:y))
-                        p.addLine(to:CGPoint(x:size.width,y:y))
-                        context.stroke(p,with:.color(Ink.stroke),style:StrokeStyle(lineWidth:1,dash:y==size.height ? []:[4,4]))
+        VStack(spacing:6){
+            Canvas { context,size in
+                for y in [0.0,size.height*0.33,size.height*0.67,size.height] {
+                    var p=Path()
+                    p.move(to:CGPoint(x:0,y:y))
+                    p.addLine(to:CGPoint(x:size.width,y:y))
+                    context.stroke(p,with:.color(Ink.stroke.opacity(0.75)),style:StrokeStyle(lineWidth:1,dash:y==size.height ? []:[3,3]))
+                }
+                guard let last=samples.last else {return}
+                for upload in [false,true] {
+                    let color=upload ? Ink.teal:Ink.blue
+                    var line=Path()
+                    var previous:SpeedSample?
+                    var start=0.0
+                    var end=CGPoint.zero
+                    func draw(_ context:inout GraphicsContext) {
+                        var area=line
+                        area.addLine(to:CGPoint(x:end.x,y:size.height))
+                        area.addLine(to:CGPoint(x:start,y:size.height))
+                        area.closeSubpath()
+                        context.fill(area,with:.linearGradient(Gradient(colors:[color.opacity(0.20),color.opacity(0.01)]),startPoint:.zero,endPoint:CGPoint(x:0,y:size.height)))
+                        context.stroke(line,with:.color(color),style:StrokeStyle(lineWidth:2.0,lineCap:.round,lineJoin:.round))
                     }
-                    guard let last=samples.last else {return}
-                    for upload in [false,true] {
-                        let color=upload ? Ink.teal:Ink.blue
-                        var line=Path()
-                        var previous:SpeedSample?
-                        var start=0.0
-                        var end=CGPoint.zero
-                        func draw(_ context:inout GraphicsContext) {
-                            var area=line
-                            area.addLine(to:CGPoint(x:end.x,y:size.height))
-                            area.addLine(to:CGPoint(x:start,y:size.height))
-                            area.closeSubpath()
-                            context.fill(area,with:.linearGradient(Gradient(colors:[color.opacity(0.19),color.opacity(0.02)]),startPoint:.zero,endPoint:CGPoint(x:0,y:size.height)))
-                            context.stroke(line,with:.color(color),style:StrokeStyle(lineWidth:1.8,lineCap:.round,lineJoin:.round))
+                    for sample in samples {
+                        let x=size.width*(1-Double(last.at-sample.at)/60)
+                        let y=size.height*(1-Double(upload ? sample.up:sample.down)/(step*maximum))
+                        let point=CGPoint(x:x,y:y)
+                        if let prior=previous,sample.at-prior.at<=2 {
+                            line.addLine(to:point)
+                        } else {
+                            if previous != nil {draw(&context);line=Path()}
+                            start=x
+                            line.move(to:point)
                         }
-                        for sample in samples {
-                            let x=size.width*(1-Double(last.at-sample.at)/60)
-                            let y=size.height*(1-Double(upload ? sample.up:sample.down)/(step*maximum))
-                            let point=CGPoint(x:x,y:y)
-                            if let prior=previous,sample.at-prior.at<=2 {
-                                line.addLine(to:point)
-                            } else {
-                                if previous != nil {draw(&context);line=Path()}
-                                start=x
-                                line.move(to:point)
-                            }
-                            end=point
-                            previous=sample
-                        }
-                        draw(&context)
-                        context.fill(Path(ellipseIn:CGRect(x:end.x-3,y:end.y-3,width:6,height:6)),with:.color(color))
+                        end=point
+                        previous=sample
                     }
-                }.padding(.vertical,7).padding(.trailing,4)
-            }.frame(height:height)
+                    draw(&context)
+                    context.fill(Path(ellipseIn:CGRect(x:end.x-3,y:end.y-3,width:6,height:6)),with:.color(color))
+                }
+            }.padding(.vertical,6).frame(height:height)
             HStack {
-                Text("60 秒前");Spacer();Text("45 秒");Spacer();Text("30 秒");Spacer();Text("15 秒");Spacer();Text("现在")
-            }.padding(.leading,46).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
-            HStack {
-                Text("Lanvia 本机计量");Spacer();Text(unit+"/s")
-            }.font(TypeScale.note.font).foregroundStyle(Ink.soft).padding(.top,4)
+                Text("60 秒前");Spacer();Text("30 秒");Spacer();Text("现在 · 峰值 \(Format.decimal(maximum,0)) \(unit)/s")
+            }.font(TypeScale.caption.font).foregroundStyle(Ink.soft)
         }.accessibilityElement(children:.ignore).accessibilityLabel("60 秒上传和下载趋势，单位为 \(unit)/s，未采样时段留空")
     }
 }

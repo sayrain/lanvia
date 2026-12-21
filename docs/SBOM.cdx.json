@@ -6,7 +6,7 @@
     "component": {
       "type": "application",
       "name": "Lanvia",
-      "version": "0.10.8",
+      "version": "0.10.9",
       "bom-ref": "lanvia",
       "licenses": [
         {

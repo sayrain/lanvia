@@ -64,7 +64,8 @@ extension NativeChecks {
             let items=menu.menu.items
             try check(!items.contains{$0.title.hasPrefix("默认出口")},"unexpected default override")
             guard let list=items.first(where:{$0.title.hasPrefix(group+"　")})?.submenu,
-                  let next=list.item(withTitle:name),let previous=list.item(withTitle:checked) else {throw Failure.check("menu "+group)}
+                  let next=list.items.first(where:{RegionFlag.cleanTitle($0.title)==name}),
+                  let previous=list.items.first(where:{RegionFlag.cleanTitle($0.title)==checked}) else {throw Failure.check("menu "+group)}
             try check(previous.state == .on && next.state == .off,"stale menu choice")
             list.performActionForItem(at:list.index(of:next))
         }

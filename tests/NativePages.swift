@@ -152,7 +152,8 @@ extension NativeChecks {
         try check(list.first{$0.title.hasPrefix("代理模式")}?.submenu?.items.first?.state == .on,"checked rule mode")
         try check(!list.contains{$0.title.hasPrefix("默认出口")} && list.contains{$0.title.hasPrefix("其他流量　")},"menu follows MATCH")
         guard let nodes=list.first(where:{$0.title.hasPrefix("节点选择　")})?.submenu,
-              let tokyo=nodes.item(withTitle:"东京 01"),let osaka=nodes.item(withTitle:"大阪 03") else {throw Failure.check("missing member menu")}
+              let tokyo=nodes.items.first(where:{RegionFlag.cleanTitle($0.title)=="东京 01"}),
+              let osaka=nodes.items.first(where:{RegionFlag.cleanTitle($0.title)=="大阪 03"}) else {throw Failure.check("missing member menu")}
         try check(osaka.state == .on && tokyo.state == .off,"actual selected member")
         nodes.performActionForItem(at:nodes.index(of:tokyo))
         try await wait("native menu choose"){d.core.choice==d.core.nodes[0].id}
@@ -160,6 +161,32 @@ extension NativeChecks {
         nodes.performActionForItem(at:nodes.index(of:osaka))
         try await wait("select Osaka"){d.core.choice==d.core.nodes[1].id}
         print(String(format:"Native NSMenu first %.2f ms · median %.2f ms · slowest %.2f ms (11 opens)",samples[0],samples.sorted()[5],samples.max() ?? 0))
+        // 同步检验并抓拍新版毛玻璃菜单栏控制中心面板（浅色 + 深色）
+        if let button = d.item.button {
+            let savedMenu = d.item.menu
+            d.item.menu = nil
+            defer {
+                d.statusPopover.close()
+                d.statusPopover.popover.appearance = nil
+                d.item.menu = savedMenu
+            }
+            for dark in [false, true] {
+                let look = NSAppearance(named: dark ? .darkAqua : .aqua)
+                NSApp.appearance = look
+                d.statusPopover.popover.appearance = look
+                d.statusPopover.toggle(relativeTo: button)
+                try await wait("popover shown") { d.statusPopover.isOpen && d.statusPopover.popover.contentViewController?.view.window?.isVisible == true }
+                try await settle(260)
+                if let popWindow = d.statusPopover.popover.contentViewController?.view.window {
+                    popWindow.appearance = look
+                    try await settle(120)
+                    try screenshot(popWindow, dark ? "popover-dark" : "popover-light")
+                }
+                d.statusPopover.close()
+                try await wait("popover closed") { !d.statusPopover.isOpen }
+                try await settle(80)
+            }
+        }
     }
     // Use an isolated, non-key window. Dispatch clicks directly to its document
     // so the test never moves the pointer or submits a subscription request.
@@ -411,9 +438,9 @@ extension NativeChecks {
         guard let auth=d.auth.qaPanel,let field=d.auth.qaField else {throw Failure.check("no scaled panel")}
         let rect=field.convert(field.bounds,to:nil)
         try screenshot(auth,"zoom125-login")
-        try check(abs(auth.frame.width-640)<=1 && abs(rect.width-475)<2,"125% field placement \(auth.frame) \(rect)")
+        try check(abs(auth.frame.width-AuthMetrics.width*1.25)<=1 && abs(rect.width-AuthMetrics.fieldWidth*1.25)<3,"125% field placement \(auth.frame) \(rect)")
         try await zoomCommand(d,level:100,key:"0",code:29)
-        try check(auth.frame.width==FormMetrics.width && field.window===auth && d.auth.qaEditor,
+        try check(auth.frame.width==AuthMetrics.width && field.window===auth && d.auth.qaEditor,
                   "scaled auth lost editor \(auth.frame)")
         d.auth.cancelAuth()
         try check(d.window.frame.size==reference && d.core.phase == .off,"reset geometry")

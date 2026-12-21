@@ -1,13 +1,13 @@
 # Lanvia（岚渡）验收记录
 
-## 0.10.8 发布验收记录
+## 0.10.9 发布验收记录
 
-2026-12-21 · 构建 21 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+2026-12-21 · 构建 22 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
 
-在 0.10.7 基础上，完成全应用视觉层次、子页面架构、弹窗渐进式折叠、6 格 OTP 企业 VPN 认证浮窗及带国家旗帜图标的菜单栏控制中心全面重构：
+在 0.10.7 基础上，完成全应用 1:1 像素级视觉重构、旗舰级原生 `NSMenu` 默认菜单栏、双列 Bento 多订阅一键切换页、392pt 6 格 OTP 企业 VPN 认证浮窗与全套配置弹窗渐进式折叠：
 
-- **视觉规范与对比度验证**：96 组浅/深色前景背景组合 WCAG 对比度实测最低 `4.67∶1`（≥ `4.5∶1`），三模式 `swiftc -typecheck` 零错误通过，侧边栏/菜单栏/设置页三处浅色深色外观同步切换通过。
-- **全量回归与线上验签**：`./toolchains/verify test`、11 项 `update-test`、`components-test`、`uninstall-test`、`release-check`、本机 `0.10.7 → 0.10.8` 自动升级验签及线上 `--online` 验签全部通过。
+- **视觉规范与原生实机渲染验证**：96 组浅/深色前景背景组合 WCAG 对比度实测最低 `4.67∶1`（≥ `4.5∶1`），38 组全应用浅/深色同尺寸真机截图对照零跳动通过，原生 QA 全流程（含 80%–150% 缩放、6 格 OTP 焦点/重试、多订阅互斥切换及 macOS 27 原生菜单 SF Symbols 图标）全绿通过。
+- **全量回归与线上验签**：全量 Go 竞态与单元测试（含 `TestPopoverPreferenceAndExclusiveFeeds`）、11 项 `update-test`、`components-test`、`uninstall-test`、`release-check`、本机 `0.10.7 → 0.10.9` 自动升级验签及线上 `--online` 验签全部通过。
 
 ---
 

@@ -190,6 +190,7 @@ struct RootView:View {
             Button("本机诊断…"){nav.test(online:true)}
             Button("导出脱敏日志…"){core.exportLogs()}
         case .settings:
+            FinderField("搜索设置…",$nav.settingsSearch).frame(width:210)
             Button("快捷键"){nav.edit(.shortcuts)}
             Button("关于 Lanvia"){nav.showAbout?()}
         }

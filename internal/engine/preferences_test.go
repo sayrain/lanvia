@@ -86,3 +86,48 @@ func TestZoomPersistsWithoutReplacingNetworkRollback(t *testing.T) {
 		t.Fatal("zoom replaced disk rollback or rollback reset zoom")
 	}
 }
+
+func TestPopoverPreferenceAndExclusiveFeeds(t *testing.T) {
+	e := newEngine(t.TempDir(), func(event) {})
+	defer e.close()
+	if err := e.start(""); err != nil {
+		t.Fatal(err)
+	}
+	if e.doc.Preferences.PopoverMenu {
+		t.Fatal("default menu bar style must be native NSMenu")
+	}
+	if _, err := e.handle(command{Op: "preference", Name: "popoverMenu", Value: json.RawMessage("true")}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.doc.Preferences.PopoverMenu {
+		t.Fatal("popoverMenu preference not persisted")
+	}
+	importFeed := func(name, node string, exclusive bool) string {
+		t.Helper()
+		yaml := "proxies:\n  - {name: " + node + ", type: socks5, server: 127.0.0.1, port: 1}\nproxy-groups:\n  - {name: 节点选择, type: select, proxies: [" + node + "]}\nrules:\n  - MATCH,节点选择\n"
+		res, err := e.handle(command{Op: "previewFile", Name: name, Text: yaml})
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := res.(event)["token"].(string)
+		id, err := e.handle(command{Op: "applyPreview", ID: token, Name: name, Exclusive: exclusive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id.(string)
+	}
+	first := importFeed("主机场", "东京 01", false)
+	second := importFeed("备用机场", "新加坡 02", true)
+	if len(e.doc.Feeds) != 2 || e.doc.Feeds[0].ID != first || e.doc.Feeds[1].ID != second {
+		t.Fatal("unexpected feed list", len(e.doc.Feeds))
+	}
+	if e.doc.Feeds[0].Enabled || !e.doc.Feeds[1].Enabled {
+		t.Fatal("exclusive import did not deactivate previous feed")
+	}
+	if _, err := e.handle(command{Op: "enableFeed", ID: first, On: true, Exclusive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.doc.Feeds[0].Enabled || e.doc.Feeds[1].Enabled {
+		t.Fatal("exclusive enableFeed did not switch active feed")
+	}
+}

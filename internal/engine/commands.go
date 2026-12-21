@@ -461,17 +461,25 @@ func (e *Engine) handle(c command) (any, error) {
 		if i >= 0 {
 			d.Feeds[i] = f
 		} else {
-			d.Feeds = append(d.Feeds, f)
-			// Adopt the subscription's safe runtime settings on first import only;
-			// later refreshes must not clobber the user's mode or port choice.
-			if f.Parsed.Mode != "" {
-				d.Policy.Mode = f.Parsed.Mode
+			if c.Exclusive {
+				for j := range d.Feeds {
+					if !e.running[d.Feeds[j].ID] {
+						d.Feeds[j].Enabled = false
+					}
+				}
 			}
-			if f.Parsed.Port > 0 {
-				d.Preferences.Port = f.Parsed.Port
+			d.Feeds = append(d.Feeds, f)
+			// 仅首次导入时采用订阅自带的安全运行参数，避免覆盖用户已选模式或端口。
+			if len(d.Feeds) == 1 {
+				if f.Parsed.Mode != "" {
+					d.Policy.Mode = f.Parsed.Mode
+				}
+				if f.Parsed.Port > 0 {
+					d.Preferences.Port = f.Parsed.Port
+				}
 			}
 		}
-		if d.Policy.Selected == "" {
+		if d.Policy.Selected == "" || (i < 0 && c.Exclusive) {
 			d.Policy.Selected = f.Parsed.Nodes[0].ID
 			for _, g := range f.Parsed.Groups {
 				if len(g.Members) > 0 {
@@ -538,6 +546,22 @@ func (e *Engine) handle(c command) (any, error) {
 			d.Feeds = append(d.Feeds, f)
 			returnValue = f.ID
 		case "enableFeed":
+			if c.On && c.Exclusive {
+				for j := range d.Feeds {
+					if j != i && !e.running[d.Feeds[j].ID] {
+						d.Feeds[j].Enabled = false
+					}
+				}
+				if len(d.Feeds[i].Parsed.Nodes) > 0 {
+					d.Policy.Selected = d.Feeds[i].Parsed.Nodes[0].ID
+					for _, g := range d.Feeds[i].Parsed.Groups {
+						if len(g.Members) > 0 {
+							d.Policy.Selected = g.ID
+							break
+						}
+					}
+				}
+			}
 			d.Feeds[i].Enabled = c.On
 			if err := d.SetInterval(c.ID, f.Interval); err != nil {
 				return nil, err
@@ -554,7 +578,7 @@ func (e *Engine) handle(c command) (any, error) {
 			"hideDock": &p.HideDock, "hideMenu": &p.HideMenu, "showRate": &p.ShowRate,
 			"showVPN": &p.ShowVPN, "hotkey": &p.Hotkey, "appearance": &p.Appearance,
 			"probeMode": &p.ProbeMode, "autoTakeover": &p.AutoTakeover, "classicMenu": &p.ClassicMenu,
-			"proxyIPv6": &p.ProxyIPv6,
+			"popoverMenu": &p.PopoverMenu, "proxyIPv6": &p.ProxyIPv6,
 		}
 		dst, ok := fields[c.Name]
 		if !ok || bytes.Equal(bytes.TrimSpace(c.Value), []byte("null")) || json.Unmarshal(c.Value, dst) != nil {
