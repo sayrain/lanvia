@@ -85,11 +85,8 @@ def build(dest):
         '-DLV_CLIENT_REQ='+json.dumps(allowed),'helper/Network.c','-framework','Security',
         '-framework','SystemConfiguration','-framework','CoreFoundation','-o',helper)
     hashes['network']=sign(helper,'network')
-    registration=dict(Label=service,BundleProgram=str(helper.relative_to(app)),MachServices={service:True},
-                      AssociatedBundleIdentifiers=[BUNDLE],RunAtLoad=False,KeepAlive=False)
-    folder=contents/'Library'/'LaunchDaemons'
-    folder.mkdir(parents=True)
-    (folder/(service+'.plist')).write_bytes(plistlib.dumps(registration))
+    # 后台网络服务已全面采用标准系统级 /Library/LaunchDaemons + /Library/PrivilegedHelperTools，
+    # 不再在应用包内放置 Contents/Library/LaunchDaemons/*.plist，避免 macOS BTM 重复扫描建档。
     (contents/'Info.plist').write_bytes(plistlib.dumps(metadata))
     swift('LanviaUI',sorted((ROOT/'mac').glob('*.swift')),exe/product)
     sign(app)

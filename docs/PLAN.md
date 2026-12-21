@@ -1,6 +1,6 @@
 # Lanvia（岚渡）六阶段记录
 
-2026-12-21 · 0.10.5（构建 18）· 交付 Apple Silicon 专属固定代码签名证书正式版及对应源码，将后台网络服务升级为标准系统级 LaunchDaemon（/Library/LaunchDaemons + /Library/PrivilegedHelperTools），彻底摆脱 macOS SMAppService BTM 历史 ad hoc 缓存死锁。使用本版时请以[当前规则](USAGE.md)为准。
+2026-12-21 · 0.10.6（构建 19）· 交付 Apple Silicon 专属固定代码签名证书正式版及对应源码，彻底移除包内旧版 `Contents/Library/LaunchDaemons` 清单与 `SMAppService.daemon` 调用，防止 macOS BTM 重复建档。使用本版时请以[当前规则](USAGE.md)为准。
 
 |阶段|已完成和验证|边界与剩余事项|
 |---|---|---|

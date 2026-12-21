@@ -26,11 +26,7 @@ for file in fonts.iterdir():
 assert b'The Google Sans Project Authors' in (contents/'Resources/ThirdPartyNotices.txt').read_bytes()
 service=meta['LanviaHelper']
 assert service==bundle+'.network'
-folder=contents/'Library/LaunchDaemons'
-assert {x.name for x in folder.iterdir()}=={service+'.plist'}
-pl=plistlib.loads((folder/(service+'.plist')).read_bytes())
-assert pl==dict(Label=service,BundleProgram=str(network.relative_to(app)),AssociatedBundleIdentifiers=[bundle],
-                MachServices={service:True},KeepAlive=False,RunAtLoad=False)
+assert not (contents/'Library/LaunchDaemons').exists(), '不应在应用包内残留旧版 SMAppService LaunchDaemons 清单'
 core_report = subprocess.check_output(['codesign','-dvvv',core],stderr=subprocess.STDOUT,text=True)
 if 'Authority=' in core_report:
     cert_leaf = meta.get('LanviaCodeSigningFingerprint', '')

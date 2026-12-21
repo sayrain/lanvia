@@ -1,5 +1,11 @@
 # Lanvia（岚渡）更新记录
 
+## 0.10.6 · 2026-12-21 · 构建 19
+
+- **彻底移除包内旧版 `SMAppService` LaunchDaemons 清单与调用**：
+  - 构建产物不再包含 `Contents/Library/LaunchDaemons/*.plist`，`Tunnel.swift` 彻底移除对 `SMAppService.daemon` 的全部调用，后台网络服务 100% 仅由标准系统级 `/Library/PrivilegedHelperTools` + `/Library/LaunchDaemons` 托管。
+  - 彻底防止 macOS `backgroundtaskmanagementd` 再次扫描建档旧版后台服务条目，保持系统 BTM 数据库干净。
+
 ## 0.10.5 · 2026-12-21 · 构建 18
 
 - **彻底根治后台网络服务注册/修复「错误 1」（切换为标准系统级 LaunchDaemon）**：

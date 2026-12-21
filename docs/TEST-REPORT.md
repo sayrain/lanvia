@@ -1,5 +1,16 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.6 发布验收记录
+
+2026-12-21 · 构建 19 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+
+在 0.10.5 系统级 LaunchDaemon 实机验证通过基础上，彻底清除包内与代码中残留的旧版 `SMAppService` 后台服务痕迹：
+
+- **零 BTM 扫描建档**：`tools/build.py` 移除 `Contents/Library/LaunchDaemons/*.plist`，`tests/bundle.py` 锁定断言该目录不存在，`Tunnel.swift` 移除全部 `SMAppService.daemon` 调用，后台服务完全走标准 `/Library/PrivilegedHelperTools` + `/Library/LaunchDaemons`。
+- **全量回归与线上验签**：双模式 `swiftc -typecheck`、`./toolchains/verify test`、11 项 `update-test`、`components-test`、`uninstall-test`、`release-check`、本机 `0.10.5 → 0.10.6` 自动升级验签及线上 `--online` 验签全部通过。
+
+---
+
 ## 0.10.5 发布验收记录
 
 2026-12-21 · 构建 18 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版

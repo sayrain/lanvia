@@ -211,7 +211,6 @@ extension Core {
         if !tunnelFailure.isEmpty && issue==tunnelIssue {issue=""}
         tunnelFailure=""
     }
-    private var legacySMService: SMAppService { .daemon(plistName:Brand.value("LanviaHelper")+".plist") }
     /// 判断应用包内是否完整包含通过签名校验的网络服务可执行文件，且不在只读镜像或随机隔离路径中运行。
     private var hasBundledService: Bool {
         let appURL = Bundle.main.bundleURL
@@ -256,9 +255,6 @@ extension Core {
                 serviceState = "enabled"
                 if tunnelFailure.isEmpty { tunnelFailure = "tun_service_down" }
             }
-        } else if legacySMService.status == .enabled {
-            // 兼容此前曾通过 SMAppService 启用过的设备；若后续探针报签名失配，点「修复服务…」将平滑迁移至系统级 LaunchDaemon。
-            serviceState = "enabled"
         } else {
             serviceState = hasBundledService ? "absent" : "missing"
         }
@@ -333,7 +329,7 @@ extension Core {
             notice = serviceSummary
             return
         }
-        if !register && !SystemDaemon.filesInstalled && legacySMService.status != .enabled && legacySMService.status != .requiresApproval {
+        if !register && !SystemDaemon.filesInstalled {
             notice = "后台网络服务尚未安装。"
             return
         }
@@ -345,13 +341,8 @@ extension Core {
         clearMessages()
         networkServiceChanging = true
         NSApp.activate(ignoringOtherApps: true)
-        let legacy = legacySMService
         Task { @MainActor in
             defer { networkServiceChanging = false }
-            // 无论旧版 SMAppService 处于何种已登记状态，安装或移除前都尝试静默彻底注销，确保无旧进程/旧注册冲突（仅限 Lanvia 自身标签，绝不影响其他应用与用户配置）。
-            if legacy.status != .notFound {
-                try? await legacy.unregister()
-            }
             let outcome: SystemDaemon.Outcome
             if register, let binary = verifiedBinary {
                 outcome = await Task.detached(priority: .userInitiated) {
