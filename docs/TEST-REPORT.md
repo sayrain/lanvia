@@ -1,5 +1,16 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.3 发布验收记录
+
+2026-12-21 · 构建 16 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+
+在 0.10.2 桥接版实机验证通过后，正式启用 10 年期专属固定代码签名证书（SHA-1：`c87ab4f9bd32cae6427b4d7a11c3afa9ef119842`）签发主程序与全部 5 个内嵌组件：
+
+- **证书签名与 XPC 互认校验**：`tools/build.py` 注入 `build.CertLeaf` 并将 `lanvia-network` 的 `LV_CLIENT_REQ` 切换为固定叶证书指纹匹配；`tests/bundle.py`、`tests/components.py`、`tests/independence.py` 与 `tools/verify_image.py` 全项验证 6 个 arm64 证书签名可执行文件及镜像完整性。
+- **升级链路与全量回归**：验证由本机 `0.10.2`（构建 15）向 `0.10.3`（构建 16，证书签名版）自动升级端到端验签通过，同时 `./toolchains/verify test`、11 项 `update-test`、`deliver.py`、`release_files.py`（严格 7 个公开附件）与线上 `--online` 更新链验签全部通过。
+
+---
+
 ## 0.10.2 发布验收记录
 
 2026-12-21 · 构建 15 · Apple Silicon / macOS / arm64
