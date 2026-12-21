@@ -84,11 +84,22 @@ enum SystemDaemon {
         }
     }
 
-    /// 构造标准系统 LaunchDaemon plist（指向 root:wheel 0755 的 /Library/PrivilegedHelperTools/<label>）。
+    /// 检查已安装的系统级 LaunchDaemon plist 是否缺少 AssociatedBundleIdentifiers（补齐后系统设置「后台 App 活动」才能关联显示 Lanvia 图标）。
+    static var needsMetadataRefresh: Bool {
+        guard filesInstalled,
+              let data = try? Data(contentsOf: plistURL),
+              let doc = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
+        else { return false }
+        let associated = doc["AssociatedBundleIdentifiers"] as? [String] ?? []
+        return !associated.contains(Brand.bundleID)
+    }
+
+    /// 构造标准系统 LaunchDaemon plist（指向 root:wheel 0755 的 /Library/PrivilegedHelperTools/<label>，并关联主应用 Bundle ID 以正确显示后台图标）。
     private static func plistData(label: String) throws -> Data {
         let doc: [String: Any] = [
             "Label": label,
             "Program": "/Library/PrivilegedHelperTools/\(label)",
+            "AssociatedBundleIdentifiers": [Brand.bundleID],
             "MachServices": [label: true],
             "RunAtLoad": false,
             "KeepAlive": false
@@ -198,6 +209,9 @@ extension Core {
                 ? "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「修复服务…」更新系统服务。"
                 : "后台网络服务没有响应，会影响 TUN 与系统代理免密切换。可稍后重试或点「修复服务…」。"
         }
+        if serviceState == "enabled" && serviceNeedsMetadataRefresh {
+            return "后台网络服务已就绪。点「更新服务信息…」可补齐系统设置「后台 App 活动」中的 Lanvia 图标。"
+        }
         return NetworkSetup.summary(serviceState)
     }
     var canRepairService:Bool {
@@ -245,6 +259,7 @@ extension Core {
     func inspectService(probeHealth: Bool = false, manual: Bool = false) {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
         serviceState = "absent"
+        serviceNeedsMetadataRefresh = false
         #else
         let previous = serviceState
         if SystemDaemon.filesInstalled {
@@ -255,8 +270,10 @@ extension Core {
                 serviceState = "enabled"
                 if tunnelFailure.isEmpty { tunnelFailure = "tun_service_down" }
             }
+            serviceNeedsMetadataRefresh = SystemDaemon.needsMetadataRefresh
         } else {
             serviceState = hasBundledService ? "absent" : "missing"
+            serviceNeedsMetadataRefresh = false
         }
         if serviceState == "enabled" && ["absent", "approval"].contains(previous) {
             if issue == NetworkSetup.summary(previous) { issue = "" }

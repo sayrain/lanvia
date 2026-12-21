@@ -30,7 +30,7 @@ private enum Confirmation:String,Identifiable {
     var description:String {
         switch self {
         case .register:return "安装 Lanvia 系统级后台网络服务？首次安装需要管理员授权一次；安装后日常开关 TUN 与系统代理均免密秒切，后续同证书升级也无需重复授权，且不会自动开启接管。"
-        case .repair:return "重新安装并加载当前版本的后台网络服务？将更新系统守护进程（不会影响你的订阅、规则与 VPN 凭据），完成后 TUN 与系统代理均可免密切换。"
+        case .repair:return "重新安装并加载当前版本的后台网络服务？将更新系统守护进程并同步系统设置中的应用图标（不会影响你的订阅、规则与 VPN 凭据），完成后 TUN 与系统代理均可免密切换。"
         case .unregister:return "移除 Lanvia 的后台网络服务？将停用并删除系统守护进程（不会删除你的配置、订阅或 VPN 凭据）。下次使用 TUN 需重新安装。"
         case .previous:return "回到上一次保存的本机配置？当前配置将成为上一版。"
         case .undo:return "撤销上一次配置修改？流量记录、登录项和已清理的凭据无法撤销。"
@@ -125,8 +125,8 @@ struct SettingsPage:View {
         UpdateSettings(updates:core.updates)
         if CertificateTrust.available {
             Setting("应用签名证书",core.certificateTrusted
-                    ? "本机已信任 Lanvia 代码签名证书，后续版本升级钥匙串与后台网络服务免重复授权。"
-                    : "首次安装仅需管理员授权一次；安装后后续升级将保持固定应用身份，免重复输入密码。") {
+                    ? "本机已信任 Lanvia 代码签名证书，后续版本升级保持固定应用身份，后台网络服务免重复授权。"
+                    : "首次安装仅需管理员授权一次；安装后后续升级将保持固定应用身份，后台网络服务免重复授权。") {
                 HStack(spacing:12) {
                     if core.certificateInstalling {
                         ProgressView().controlSize(.small)
@@ -183,7 +183,12 @@ struct SettingsPage:View {
                     case "approval":Button("打开登录项与扩展…"){core.openLoginItems()}.buttonStyle(PrimaryButtonStyle())
                     case "enabled":
                         if core.canRepairService {Button("修复服务…"){prompt = .repair}.buttonStyle(PrimaryButtonStyle())}
-                        else {StatusMark("已就绪",Ink.teal)}
+                        else {
+                            StatusMark("已就绪",Ink.teal)
+                            if core.serviceNeedsMetadataRefresh {
+                                Button("更新服务信息…"){prompt = .repair}.disabled(serviceBusy)
+                            }
+                        }
                     default: EmptyView()
                     }
                     LinkButton("重新检查"){core.refreshService()}

@@ -1,6 +1,6 @@
 # Lanvia（岚渡）六阶段记录
 
-2026-12-21 · 0.10.6（构建 19）· 交付 Apple Silicon 专属固定代码签名证书正式版及对应源码，彻底移除包内旧版 `Contents/Library/LaunchDaemons` 清单与 `SMAppService.daemon` 调用，防止 macOS BTM 重复建档。使用本版时请以[当前规则](USAGE.md)为准。
+2026-12-21 · 0.10.7（构建 20）· 交付 Apple Silicon 专属固定代码签名证书正式版及对应源码，全面切换配置主密钥与 VPN 凭据至本机 `0600` 加密存储（含旧钥匙串自动平滑迁移，根除升级钥匙串密码弹窗），并补齐系统级后台网络服务 `AssociatedBundleIdentifiers` 以正常显示系统设置图标。使用本版时请以[当前规则](USAGE.md)为准。
 
 |阶段|已完成和验证|边界与剩余事项|
 |---|---|---|

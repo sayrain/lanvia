@@ -1,4 +1,4 @@
-# Lanvia（岚渡）0.10.6 安全、隐私与通信清单
+# Lanvia（岚渡）0.10.7 安全、隐私与通信清单
 
 审查截至 2026-12-21。本文记录当前实现、实际验证的边界和剩余风险。上游的版本配对、源码证据及排除决定见[参考实现审查](REFERENCE-AUDIT.md)。这是本地开发审查，未做第三方渗透测试或正式安全认证。
 
@@ -7,14 +7,14 @@
 |数据|何时使用|保存与可见边界|
 |---|---|---|
 |网关、用户名、DNS、公司网段、规则及订阅|用户填写或选择文件、确认预览，网关下发授权|保存在专属加密配置。用户名可不保存。网关地址与资源可在配置及授权页面查看。订阅 URL 默认只显示来源主机及掩码，主机本身仍可能敏感|
-|账号密码、WireGuard 私钥|用户点击连接、测试或重新认证|安全输入框经继承管道传至内核。只有用户选择记住时，成功后才尝试写入本设备钥匙串。身份按配置 ID、类型、网关、CA、账号及适用的公钥与地址区分。私钥不发给对端。删除配置会请求一并删除对应钥匙串项。若钥匙串拒绝要单独核对|
+|账号密码、WireGuard 私钥|用户点击连接、测试或重新认证|安全输入框经继承管道传至内核。只有用户选择记住时，成功后才由本机主密钥经 HKDF-SHA256 派生的独立密钥以 AES-256-GCM 加密写入 `credentials.lv`（权限 `0600`），并自动平滑迁移旧版钥匙串项。身份按配置 ID、类型、网关、CA、账号及适用的公钥与地址区分。私钥不发给对端。删除配置或清除凭据时会同步删除本地加密项及旧版钥匙串残留|
 |手机令牌、消息验证码、自动 TOTP 密钥、会话标识|收到对应挑战或建立、维持及注销会话|口令、验证码和可选密钥只在认证过程中使用。两分钟内用进程随机密钥产生的 HMAC 摘要检测同一网关和账号的重复口令或验证码，重启会清空。活动会话标识留在内存，只对目标网关使用。均不写入配置、参数、日志或备份|
 |订阅密钥、节点密码、UUID|获取订阅、连接所选节点|加密保存允许的重建子集和订阅 URL。跳过的原始字段、脚本和控制端密钥不写入重建文件。默认导出移除凭据，显式加密备份可包含订阅凭据|
 |进程、应用、目标、解析结果、连接明细|流量接入后按套接字判断归属，用户查看详情、匹配和诊断|只按当前用户、协议和两端地址端口比对，不读取进程 argv 或环境。活动连接存在内存，历史统计存应用和出口等汇总，不保存逐连接目标历史。Fake-IP 在当前内核的映射表内留存，可能超过 DNS TTL|
 |流量与事件|有转发或状态改变时|历史默认启用，按本地日保存 31 天与独立累计值，日明细按 8 MiB 预算裁剪。可选择维度、1 至 366 天和最高 32 MiB。日志默认内存 500 条，最多 5,000 条，设为 0 可停用。关闭历史或清理会删除相应统计|
 |文件、剪贴板与权限|明确选择文件、手动粘贴、同意系统提示时|无后台剪贴板读取、全盘搜索或键盘监听。使用原生输入与文件选择器。私有文件写入权限 0600。仅注册指定全局热键，无键盘事件录制。系统及第三方剪贴板管理器的留存不由本程序控制|
 
-`mac/Core.swift` 使用 [Keychain Services](https://developer.apple.com/documentation/security/keychain-services)，请求本机非同步、解锁时可用的通用密码项。默认服务名为 `local.lanvia.development.vault`。主密钥为 32 字节随机值。`internal/store/vault.go` 使用 AES-GCM 加密 `settings.lv`、`previous.lv`、`traffic.lv`，历史与配置使用不同附加认证数据。目录 0700，检查所有者、权限、文件类型、链接数和打开后的文件身份。临时文件同步后原子替换。`core.lock`、`proxy.lock` 防止并行持有。`proxy-recovery.lv` 使用从主密钥单独派生的密钥，记录需要恢复的字段。
+`mac/Core.swift` 将 32 字节随机主密钥存放在用户私有目录 `~/Library/Application Support/Lanvia/vault.key`（目录 `0700`、文件 `0600`，严格校验所有者、普通文件类型、单硬链接、`O_NOFOLLOW` 与 `fstat` 身份，原子写入替换），并通过 HKDF-SHA256 独立派生密钥将记住的 VPN 凭据 AES-256-GCM 加密保存在同目录 `credentials.lv`（`0600`，AAD 为 `Lanvia credentials v1`）；若检测到旧版 `0.10.6` 及更早版本留下的钥匙串项（默认服务名 `local.lanvia.development.vault`），仅在首次迁移时读取并平滑迁入本地加密存储，避免无 Apple Team ID 签名证书在每次升级后因 macOS `partition_id` 变更反复弹出钥匙串密码框。须注意：本机私有文件方案依赖操作系统当前用户权限隔离，同用户权限下的不可信本机进程原则上可访问同属主文件；若需系统级钥匙串硬件/进程 ACL 隔离，需使用 Apple Developer ID 正式签名证书。`internal/store/vault.go` 使用 AES-GCM 加密 `settings.lv`、`previous.lv`、`traffic.lv`，历史与配置使用不同附加认证数据。目录 0700，检查所有者、权限、文件类型、链接数和打开后的文件身份。临时文件同步后原子替换。`core.lock`、`proxy.lock` 防止并行持有。`proxy-recovery.lv` 使用从主密钥单独派生的密钥，记录需要恢复的字段。
 
 可移植加密备份使用独立口令、随机 16 字节盐、Argon2id（64 MiB、3 次、4 路）与 AES-GCM。工作参数固定，参考 [RFC 9106 第 7.4 节](https://www.rfc-editor.org/rfc/rfc9106.html#section-7.4)。认证文件类型与盐，错密或篡改时停止。完整导入沿用本机隐私选项，合并已知公司边界，关闭导入的周期更新，重新分配 VPN 身份。单订阅加密文件仅追加停用副本。默认未加密导出仍有网关和内部地址，不能公开分享。
 
@@ -60,7 +60,7 @@
 - 主程序和内核是普通用户进程。控制面走父子进程的管道。转发入口限 `127.0.0.1`，没有独立客户端认证，能访问本机回环端口的其他进程也可能使用。多用户及不可信本机进程环境要格外谨慎。
 - 关闭主窗口会临时隐藏程序坞图标，菜单栏和内核继续运行。网络接管、VPN 和已启用的订阅定时刷新不会因关窗停止。需要停止时请关闭对应开关、断开 VPN 或选择「退出 Lanvia」。正常退出会释放网络接管并断开 VPN。
 - 系统代理采用非特权辅助进程、系统授权、主网络服务快照、逐字段归属检查和恢复记录。只恢复本应用持有且未被改动的字段。若两个进程都被强制停止，可能需要下次手动恢复。网卡切换、睡眠与外部软件竞争仍需实测。
-- TUN 使用 [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice) 显式注册。XPC 通过[对端签名要求](https://developer.apple.com/documentation/xpc/xpc_connection_set_peer_code_signing_requirement%28_%3A_%3A%29)、控制台用户、接口版本、授权和租约状态限制。仅允许身份检查、准备、提交、刷新和释放。刷新只允许当前控制台用户的同一已认证会话，重新读取系统提供的路径，不接受调用方指定的地址，不写入路由。未提交租约 12 秒回收。检测到路径变化后，服务等待有效刷新最多 8 秒。失去控制台用户或临时 DNS 所有权时撤销接管。固定工具使用参数数组，无可由客户端指定的命令。DNS 使用[临时系统配置](https://developer.apple.com/documentation/systemconfiguration/scdynamicstoreaddtemporaryvalue%28_%3A_%3A_%3A%29)。不安装原项目服务或其他客户端清理逻辑。
+- 后台网络服务采用标准系统级 LaunchDaemon（`/Library/PrivilegedHelperTools/<label>` `root:wheel 0755` 与 `/Library/LaunchDaemons/<label>.plist` `root:wheel 0644`，声明 `AssociatedBundleIdentifiers` 关联主应用图标），由用户显式管理员授权安装一次。XPC 通过[对端签名要求](https://developer.apple.com/documentation/xpc/xpc_connection_set_peer_code_signing_requirement%28_%3A_%3A%29)（锚定固定代码签名证书叶指纹）、控制台用户、接口版本、授权和租约状态限制。仅允许身份检查、系统代理托管、TUN 准备、提交、刷新和释放。刷新只允许当前控制台用户的同一已认证会话，重新读取系统提供的路径，不接受调用方指定的地址，不写入路由。未提交租约 12 秒回收。检测到路径变化后，服务等待有效刷新最多 8 秒。失去控制台用户或临时 DNS 所有权时撤销接管。固定工具使用参数数组，无可由客户端指定的命令。DNS 使用[临时系统配置](https://developer.apple.com/documentation/systemconfiguration/scdynamicstoreaddtemporaryvalue%28_%3A_%3A_%3A%29)。不安装原项目服务或其他客户端清理逻辑。
 - 通知仅在用户同意后本机触发。参考 [Apple 通知权限](https://developer.apple.com/documentation/usernotifications/asking-permission-to-use-notifications)。正文不含具体网关、账号、节点或访问内容。拒绝通知不会触发上传或远程轮询。
 
 ## 修复与剩余风险

@@ -1,5 +1,15 @@
 # Lanvia（岚渡）更新记录
 
+## 0.10.7 · 2026-12-21 · 构建 20
+
+- **彻底消除升级与重装时的系统钥匙串密码弹窗（本机 `0600` 加密存储 + 自动平滑迁移）**：
+  - 由于 macOS 传统文件型钥匙串对非 Apple Team ID 签名的二进制强制写入每版变动的 `cdhash` 分区标识（`partition_id`），此前即使用固定代码签名证书，每次版本升级仍会弹出 `local.lanvia.development.vault` 钥匙串授权框。
+  - 本版起将 32 字节配置主密钥托管至用户私有目录 `~/Library/Application Support/Lanvia/vault.key`（目录 `0700`、文件 `0600`，单链接 `O_NOFOLLOW` 严格校验与原子替换），并通过 HKDF-SHA256 独立派生子密钥以 AES-256-GCM 加密保存记住的企业 VPN 密码/私钥至 `credentials.lv`（`0600`）。
+  - 老用户从旧版升级首次启动时自动从原钥匙串无缝迁移已有配置主密钥与记住的 VPN 凭据，新装设备全程不触发钥匙串弹窗；迁移完成后后续所有版本升级、重装与连接 VPN 均 100% 零钥匙串弹窗。
+- **修复系统设置「后台 App 活动」中 Lanvia 显示空白网格图标的问题**：
+  - 系统级 LaunchDaemon plist（`/Library/LaunchDaemons/local.lanvia.development.network.plist`）补齐 `AssociatedBundleIdentifiers: ["local.lanvia.development"]`，使 macOS 系统设置正确关联 `/Applications/Lanvia.app` 显示叠岚图标。
+  - 已安装旧版 plist 的用户在「设置 → 网络接管」可一键点击「更新服务信息…」补齐图标关联，无需手动折腾系统文件。
+
 ## 0.10.6 · 2026-12-21 · 构建 19
 
 - **彻底移除包内旧版 `SMAppService` LaunchDaemons 清单与调用**：

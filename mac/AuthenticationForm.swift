@@ -184,7 +184,7 @@ struct AuthenticationView:View {
                     if form.accountLogin {row("账号",form.user)}
                     row(form.accountLogin ? "密码":"本机私钥",form.secret)
                     if form.automatic {row("TOTP 密钥",form.seed)}
-                    Toggle(form.accountLogin ? "使用钥匙串记住密码":"使用钥匙串记住本机私钥",isOn:$form.remember)
+                    Toggle(form.accountLogin ? "记住密码（本机加密存储）":"记住本机私钥（本机加密存储）",isOn:$form.remember)
                         .disabled(form.waiting || !form.canRemember).padding(.leading,84)
                 }
                 if form.waiting && !form.isToken {

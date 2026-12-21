@@ -118,7 +118,7 @@ enum CertificateTrust {
 @MainActor
 extension Core {
     var certificatePromptMessage: String {
-        "安装一次 Lanvia 签名证书后，后续升级将保持固定应用身份，钥匙串与后台网络服务免重复授权。"
+        "安装一次 Lanvia 签名证书后，后续升级将保持固定应用身份，后台网络服务免重复授权。"
     }
 
     func inspectCertificateTrust() {

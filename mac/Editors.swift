@@ -152,7 +152,7 @@ struct ProfileEditor: View {
                     if !importedPrivateKey.isEmpty {
                         GridRow {
                             Text("本机私钥")
-                            Toggle("已解析 PrivateKey，保存时写入本机钥匙串",isOn:$saveImportedKey)
+                            Toggle("已解析 PrivateKey，保存时写入本机加密存储",isOn:$saveImportedKey)
                         }
                     }
                 }
@@ -245,7 +245,7 @@ struct ProfileEditor: View {
             }
         }
     }
-    /// 解析标准 WireGuard .conf 文本，自动剔除全网默认路由并保护私钥仅存于内存/钥匙串。
+    /// 解析标准 WireGuard .conf 文本，自动剔除全网默认路由并保护私钥仅存于内存或本机加密存储。
     private func parseWireGuardConf(_ text:String) {
         core.issue = ""
         importNote = ""

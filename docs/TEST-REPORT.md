@@ -1,5 +1,17 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.7 发布验收记录
+
+2026-12-21 · 构建 20 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+
+在 0.10.6 基础上，完成非公证升级钥匙串零弹窗改造与系统设置后台图标修复：
+
+- **本机 `0600` 加密存储与平滑迁移验证**：独立实测 `Vault` 私有目录 `0700`、密钥文件 `vault.key` `0600`、HKDF-SHA256 独立派生密钥 + AES-256-GCM 加密 `credentials.lv` `0600`、密文防明文泄露、宽权限/篡改拒绝、跨不同二进制 `CDHash` 零弹窗读写及移除清理全部通过。
+- **后台服务图标元数据补齐**：`SystemDaemon.plistData` 写入 `AssociatedBundleIdentifiers: ["local.lanvia.development"]`，新增只读 `needsMetadataRefresh` 检查与设置页「更新服务信息…」一键刷新引导。
+- **全量回归与线上验签**：双模式 `swiftc -typecheck`、`./toolchains/verify test`、11 项 `update-test`、`components-test`、`uninstall-test`、`release-check`、本机 `0.10.6 → 0.10.7` 自动升级验签及线上 `--online` 验签全部通过。
+
+---
+
 ## 0.10.6 发布验收记录
 
 2026-12-21 · 构建 19 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版

@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -26,14 +27,138 @@ enum Vault {
     static func save(_ data:Data,account:String) throws { fixture[account]=data }
     static func master(create:Bool) throws -> String { throw Issue.access }
     #else
-    static func query(_ account: String) -> Fields {
+    private static let lock = NSLock()
+    private static let masterAccount = "config-v1"
+    private static let credentialsSalt = Data("Lanvia-vault-v1".utf8)
+    private static let credentialsAAD = Data("Lanvia credentials v1".utf8)
+    private static let maxCredentialsFileBytes = 4 * 1024 * 1024
+
+    private static var keyFileURL: URL { Brand.data.appendingPathComponent("vault.key") }
+    private static var credentialsFileURL: URL { Brand.data.appendingPathComponent("credentials.lv") }
+
+    private static var hasLegacyEncryptedFiles: Bool {
+        ["settings.lv", "previous.lv", "traffic.lv", "proxy-recovery.lv"].contains {
+            FileManager.default.fileExists(atPath: Brand.data.appendingPathComponent($0).path)
+        }
+    }
+
+    private static func isPrivate(_ st: stat, directory: Bool) -> Bool {
+        guard st.st_uid == geteuid(), (st.st_mode & 0o077) == 0 else { return false }
+        if directory { return (st.st_mode & S_IFMT) == S_IFDIR }
+        return (st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1
+    }
+
+    private static func ensurePrivateDirectory() throws {
+        let dir = Brand.data
+        var st = stat()
+        if lstat(dir.path, &st) != 0 {
+            guard errno == ENOENT else { throw Issue.access }
+            do {
+                try FileManager.default.createDirectory(at: dir.deletingLastPathComponent(), withIntermediateDirectories: true)
+            } catch {
+                throw Issue.access
+            }
+            if mkdir(dir.path, 0o700) != 0 && errno != EEXIST {
+                throw Issue.access
+            }
+            guard lstat(dir.path, &st) == 0 else { throw Issue.access }
+        }
+        guard isPrivate(st, directory: true) else { throw Issue.access }
+    }
+
+    private static func readPrivateFile(_ url: URL, maxBytes: Int) throws -> Data? {
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            if errno == ENOENT { return nil }
+            throw Issue.access
+        }
+        guard isPrivate(st, directory: false), st.st_size >= 0, st.st_size <= off_t(maxBytes) else {
+            throw Issue.access
+        }
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { throw Issue.access }
+        defer { close(fd) }
+        var actual = stat()
+        guard fstat(fd, &actual) == 0,
+              isPrivate(actual, directory: false),
+              actual.st_dev == st.st_dev,
+              actual.st_ino == st.st_ino,
+              actual.st_size >= 0,
+              actual.st_size <= off_t(maxBytes) else {
+            throw Issue.access
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(fd, &buffer, buffer.count)
+            if n > 0 {
+                if data.count + n > maxBytes { throw Issue.access }
+                data.append(contentsOf: buffer[0..<n])
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw Issue.access
+            }
+        }
+        return data
+    }
+
+    private static func writePrivateFile(_ data: Data, to url: URL) throws {
+        try ensurePrivateDirectory()
+        let tempURL = Brand.data.appendingPathComponent(".vault-tmp-\(UUID().uuidString)")
+        let fd = open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw Issue.access }
+        var closed = false
+        let cleanup: () -> Void = {
+            if !closed { close(fd); closed = true }
+            unlink(tempURL.path)
+        }
+        do {
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let n = write(fd, base.advanced(by: written), raw.count - written)
+                    if n > 0 {
+                        written += n
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        throw Issue.access
+                    }
+                }
+            }
+            guard fchmod(fd, 0o600) == 0, fsync(fd) == 0, close(fd) == 0 else {
+                closed = true
+                throw Issue.access
+            }
+            closed = true
+            guard rename(tempURL.path, url.path) == 0 else { throw Issue.access }
+        } catch {
+            cleanup()
+            throw error
+        }
+    }
+
+    private static func legacyQuery(_ account: String) -> Fields {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: Brand.keychain,
          kSecAttrAccount as String: account,
          kSecAttrSynchronizable as String: false]
     }
-    static func get(_ account: String) throws -> Data? {
-        var request = query(account)
+
+    /// 仅查询旧钥匙串非机密元数据，确认是否存在历史遗留项（不请求密文，绝不触发系统钥匙串弹窗）。
+    private static func legacyKeychainExists(_ account: String) -> Bool {
+        var request = legacyQuery(account)
+        request[kSecReturnAttributes as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitOne
+        return SecItemCopyMatching(request as CFDictionary, nil) == errSecSuccess
+    }
+
+    private static func legacyKeychainGet(_ account: String) throws -> Data? {
+        var request = legacyQuery(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
@@ -42,34 +167,118 @@ enum Vault {
         guard result == errSecSuccess, let data = item as? Data else { throw Issue.access }
         return data
     }
-    static func save(_ data: Data, account: String) throws {
-        let q = query(account)
-        let attrs = [kSecValueData as String: data] as Fields
-        var details = q.merging(attrs) { _, new in new }
-        details[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        var status = SecItemAdd(details as CFDictionary, nil)
-        if status == errSecDuplicateItem {
-            status = SecItemUpdate(q as CFDictionary, attrs as CFDictionary)
+
+    private static func legacyKeychainDeleteIfExists(_ account: String) {
+        guard legacyKeychainExists(account) else { return }
+        _ = SecItemDelete(legacyQuery(account) as CFDictionary)
+    }
+
+    private static func deriveCredentialsKey(master: Data) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: master),
+            salt: credentialsSalt,
+            info: credentialsAAD,
+            outputByteCount: 32
+        )
+    }
+
+    private static func readCredentialsStoreLocked(master: Data) throws -> [String: String] {
+        guard let combined = try readPrivateFile(credentialsFileURL, maxBytes: maxCredentialsFileBytes) else {
+            return [:]
         }
-        guard status == errSecSuccess else { throw Issue.access }
+        guard let box = try? AES.GCM.SealedBox(combined: combined),
+              let plaintext = try? AES.GCM.open(box, using: deriveCredentialsKey(master: master), authenticating: credentialsAAD),
+              let map = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
+            throw Issue.access
+        }
+        return map
     }
-    static func remove(_ account: String) throws {
-        let result = SecItemDelete(query(account) as CFDictionary)
-        if result != errSecSuccess && result != errSecItemNotFound { throw Issue.access }
+
+    private static func writeCredentialsStoreLocked(_ map: [String: String], master: Data) throws {
+        if map.isEmpty {
+            if unlink(credentialsFileURL.path) != 0 && errno != ENOENT {
+                throw Issue.access
+            }
+            return
+        }
+        guard let plaintext = try? JSONEncoder().encode(map),
+              let sealed = try? AES.GCM.seal(plaintext, using: deriveCredentialsKey(master: master), authenticating: credentialsAAD),
+              let combined = sealed.combined else {
+            throw Issue.access
+        }
+        try writePrivateFile(combined, to: credentialsFileURL)
     }
-    static func master(create: Bool) throws -> String {
-        let name = "config-v1"
-        if let data = try get(name), data.count == 32 { return data.base64EncodedString() }
-        guard create else { throw Issue.access }
+
+    /// 优先从本机 0600 私有密钥文件读取 32 字节主密钥（零钥匙串弹窗）；
+    /// 仅当旧版加密配置已存在且尚未迁移时，一次性从旧钥匙串读取并落盘到 vault.key。
+    private static func masterKeyDataLocked(create: Bool) throws -> Data {
+        if let local = try readPrivateFile(keyFileURL, maxBytes: 64) {
+            guard local.count == 32 else { throw Issue.access }
+            return local
+        }
+        let hasExistingData = hasLegacyEncryptedFiles
+        if (!create || hasExistingData) && legacyKeychainExists(masterAccount) {
+            guard let migrated = try legacyKeychainGet(masterAccount), migrated.count == 32 else {
+                throw Issue.access
+            }
+            try writePrivateFile(migrated, to: keyFileURL)
+            return migrated
+        }
+        guard create && !hasExistingData else { throw Issue.access }
         let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        // Do not replace a concurrently created or previously unreadable key.
-        var request = query(name)
-        request[kSecValueData as String] = key
-        request[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        let result = SecItemAdd(request as CFDictionary, nil)
-        if result == errSecDuplicateItem { return try master(create: false) }
-        guard result == errSecSuccess else { throw Issue.access }
-        return key.base64EncodedString()
+        try writePrivateFile(key, to: keyFileURL)
+        return key
+    }
+
+    static func get(_ account: String) throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let localKey = try readPrivateFile(keyFileURL, maxBytes: 64) {
+            guard localKey.count == 32 else { throw Issue.access }
+            let map = try readCredentialsStoreLocked(master: localKey)
+            if let encoded = map[account] {
+                guard let decoded = Data(base64Encoded: encoded) else { throw Issue.access }
+                return decoded
+            }
+        }
+        // 仅当旧钥匙串确实存在该 VPN 凭据元数据时，才做一次性读取并平滑迁入本机加密凭据库。
+        guard legacyKeychainExists(account) else { return nil }
+        guard let legacy = try legacyKeychainGet(account) else { return nil }
+        let master = try masterKeyDataLocked(create: true)
+        var map = try readCredentialsStoreLocked(master: master)
+        map[account] = legacy.base64EncodedString()
+        try writeCredentialsStoreLocked(map, master: master)
+        legacyKeychainDeleteIfExists(account)
+        return legacy
+    }
+
+    static func save(_ data: Data, account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let master = try masterKeyDataLocked(create: true)
+        var map = try readCredentialsStoreLocked(master: master)
+        map[account] = data.base64EncodedString()
+        try writeCredentialsStoreLocked(map, master: master)
+        legacyKeychainDeleteIfExists(account)
+    }
+
+    static func remove(_ account: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if let localKey = try readPrivateFile(keyFileURL, maxBytes: 64) {
+            guard localKey.count == 32 else { throw Issue.access }
+            var map = try readCredentialsStoreLocked(master: localKey)
+            if map.removeValue(forKey: account) != nil {
+                try writeCredentialsStoreLocked(map, master: localKey)
+            }
+        }
+        legacyKeychainDeleteIfExists(account)
+    }
+
+    static func master(create: Bool) throws -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return try masterKeyDataLocked(create: create).base64EncodedString()
     }
     #endif
     static func account(_ profile: Fields, username: String) -> String {
@@ -174,13 +383,13 @@ enum Message {
         case "feed_limited": return "订阅请求过于频繁。请稍后重试。"
         case "feed_denied": return "服务商拒绝了请求。请检查订阅是否有效，或重新复制订阅链接。"
         case "fetch_failed": return "订阅获取失败，请检查 HTTPS 地址和网络。已保留原配置。"
-        case "vault_locked": return "无法解锁本地配置，请检查钥匙串和文件权限。原文件已保留。"
+        case "vault_locked": return "无法解锁本地加密配置，请检查应用数据目录权限与本机密钥文件。原文件已保留。"
         case "review_recovery": return "当前配置损坏，已读取上一版。请核对公司范围并保存，核对前暂停联网。"
         case "backup_password": return "请为加密备份使用至少 12 个字符的独立密码。"
         case "backup_invalid": return "备份无法解密。请核对密码、版本和文件完整性，原配置保持不变。"
         case "no_backup": return "还没有可以恢复的本地版本。"
         case "preview_expired": return "预览已失效，请重新读取所选文件。"
-        case "keychain": return "无法访问 Lanvia 钥匙串项目。请检查钥匙串是否已解锁。"
+        case "keychain": return "无法访问 Lanvia 本机加密存储（或旧版钥匙串迁移项）。请检查目录权限与钥匙串解锁状态。"
         case "core": return "内核不可用。请重新打开应用并检查签名和同版本组件。"
         case "read": return "无法读取所选文件，请检查大小、编码和权限。"
         case "save": return "保存失败，请检查可用空间和目标权限。"
@@ -266,8 +475,8 @@ final class Core: ObservableObject {
     @Published var alertStatus = "unknown"
     @Published var loginStatus = "unknown"
     @Published var serviceState = "unknown"
-    // One network-preference authorization per session, shared by fallback
-    // proxy guard when the SMAppService network daemon is not registered.
+    @Published var serviceNeedsMetadataRefresh = false
+    // 单次会话复用系统网络偏好授权，供未安装系统级后台网络服务时的系统代理兜底路径使用。
     var networkGrant: TunnelGrant?
     private var cachedMaster: String?
     private let wire = Wire()

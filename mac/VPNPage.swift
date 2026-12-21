@@ -54,7 +54,7 @@ struct VPNPage:View {
                     Button("编辑或删除…"){nav.edit(.profile,profile)}.disabled(core.isBusy)
                     Button("清除已存凭据…"){confirmed=true}.disabled(core.isBusy)
                 } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize().help("更多配置操作")
-                    .confirmationDialog("移除此配置在钥匙串中保存的密码或私钥？",isPresented:$confirmed,titleVisibility:.visible) {
+                    .confirmationDialog("移除此配置已保存的密码或私钥？",isPresented:$confirmed,titleVisibility:.visible) {
                         Button("清除凭据",role:.destructive){
                             do {try Vault.remove(Vault.account(profile,username:profile.string("username")));core.notice="凭据已清除。"}
                             catch {core.issue=Message.text("keychain")}
