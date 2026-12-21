@@ -34,9 +34,22 @@ enum Component: String {
 
         var code: SecStaticCode?
         var requirement: SecRequirement?
-        let text = "identifier \"\(identifier)\" and cdhash H\"\(digest)\""
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
-              let code, SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
+        var text = "identifier \"\(identifier)\" and cdhash H\"\(digest)\""
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        // 若子组件为证书签名，同时锚定 Info.plist 中声明的固定叶证书指纹。
+        var infoCF: CFDictionary?
+        if SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+           let info = infoCF as? [String: Any],
+           let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], !certs.isEmpty {
+            let fp = (Bundle.main.object(forInfoDictionaryKey: "LanviaCodeSigningFingerprint") as? String ?? "").lowercased()
+            guard fp.utf8.count == 40, fp.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
+                throw CocoaError(.executableNotLoadable)
+            }
+            text = "identifier \"\(identifier)\" and certificate leaf = H\"\(fp)\" and cdhash H\"\(digest)\""
+        }
+        guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
               let requirement, SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess else {
             throw CocoaError(.executableNotLoadable)
         }

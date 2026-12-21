@@ -42,7 +42,7 @@ static int exchange_ext(xpc_connection_t c,unsigned op,const void *ticket,uint64
     });
     xpc_release(request);
     int status=LV_LOST;
-    int timeout=(op==LV_RELEASE || op==LV_PROXY_RESTORE) ? 1 : (op==LV_REFRESH || op==LV_IDENTIFY ? 2 : 7);
+    int timeout=(op==LV_RELEASE || op==LV_PROXY_RESTORE) ? 3 : (op==LV_REFRESH || op==LV_IDENTIFY ? 2 : 7);
     if (!dispatch_semaphore_wait(p->signal,dispatch_time(DISPATCH_TIME_NOW,timeout*NSEC_PER_SEC))) {
         xpc_object_t r=p->answer;
         if (r==XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT) status=LV_IDENTITY;

@@ -28,7 +28,12 @@ struct ProxyChecks {
         }
         for p in [-1,80,65536] { require((try? ProxyLease.plan(service:service,port:p,current:nil))==nil,"invalid port") }
         let (nilLease,nilInstalled)=try ProxyLease.plan(service:service,port:1234,current:nil)
+        require(nilInstalled["ExceptionsList"] as? [String]==ProxyLease.defaultExceptions,"default local exceptions missing")
         require(try nilLease.restore(service:service,current:nilInstalled).value==nil,"nil state lost")
+        var editedExceptions=nilInstalled
+        editedExceptions["ExceptionsList"]=["custom.local"]
+        let keptExceptions=try nilLease.restore(service:service,current:editedExceptions)
+        require(keptExceptions.value?["ExceptionsList"] as? [String]==["custom.local"],"user edited exceptions lost")
         let dir=FileManager.default.temporaryDirectory.appendingPathComponent("lanvia-net-test-"+UUID().uuidString)
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:dir)}

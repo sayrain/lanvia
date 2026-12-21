@@ -26,11 +26,60 @@ struct LanviaApp {
             other.activate(options:[.activateAllWindows])
             return
         }
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        cleanupOrphanProcesses()
+        #endif
         let delegate = Delegate(images:images)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
         withExtendedLifetime(delegate) { app.run() }
     }
+
+    #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+    /// 仅清理当前用户遗留的孤儿辅助进程（ppid == 1 且路径严格属于 Lanvia.app 内核或代理守护），避免旧版强退后占位导致断网或端口冲突。
+    private static func cleanupOrphanProcesses() {
+        let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard count > 0 else { return }
+        let capacity = Int(count) / MemoryLayout<pid_t>.size + 32
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let bytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, &pids, Int32(capacity * MemoryLayout<pid_t>.size))
+        guard bytes > 0 else { return }
+        let me = getpid()
+        let uid = getuid()
+        let coreSuffix = "/Lanvia.app/Contents/MacOS/\(Brand.core)"
+        let proxySuffix = "/Lanvia.app/Contents/Helpers/\(Brand.value("LanviaGuard"))"
+        var coreOrphans: [pid_t] = []
+        var proxyOrphans: [pid_t] = []
+        let total = Int(bytes) / MemoryLayout<pid_t>.size
+        for i in 0..<total {
+            let pid = pids[i]
+            guard pid > 1, pid != me else { continue }
+            var info = proc_bsdinfo()
+            let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+            guard got == MemoryLayout<proc_bsdinfo>.size, info.pbi_uid == uid, info.pbi_ppid == 1 else { continue }
+            var pathBuf = [CChar](repeating: 0, count: 4096)
+            let plen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            guard plen > 0 else { continue }
+            let path = String(cString: pathBuf)
+            if path.hasSuffix(coreSuffix) {
+                coreOrphans.append(pid)
+            } else if path.hasSuffix(proxySuffix) {
+                proxyOrphans.append(pid)
+            }
+        }
+        let targets = proxyOrphans + coreOrphans
+        guard !targets.isEmpty else { return }
+        for pid in targets { _ = kill(pid, SIGTERM) }
+        for _ in 0..<30 {
+            if targets.allSatisfy({ kill($0, 0) != 0 && errno == ESRCH }) { break }
+            usleep(50_000)
+        }
+        // 仅对仍卡死的旧内核补发 SIGKILL；不对 proxyGuard 发 SIGKILL，防止打断其归还系统代理。
+        for pid in coreOrphans where kill(pid, 0) == 0 {
+            _ = kill(pid, SIGKILL)
+        }
+    }
+    #endif
 }
 
 @MainActor
@@ -96,8 +145,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         core.changedTraffic = { [weak self] in self?.statusText() }
         core.updates.safe = { [weak self] in self?.canInstallUpdate == true }
         core.updates.notice = { [weak self] text in self?.core.notice=text }
+        core.updates.didFinishUpdate = { [weak self] in self?.core.onApplicationUpdated() }
         core.firstState = { [weak self] in
             self?.core.inspectService()
+            self?.core.inspectCertificateTrust()
+            self?.core.detectStaleLocalProxy()
             self?.workspace.dns.refresh()
             self?.watch(force:true)
             self?.core.updates.launched()
@@ -217,7 +269,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationDidUnhide(_ notification:Notification) {watch()}
     func applicationDidBecomeActive(_ notification:Notification) {
         if window != nil {auth.didActivate()}
-        if window != nil && navigation.page == .settings { core.inspectService();core.inspectLogin() }
+        if window != nil && navigation.page == .settings {
+            core.inspectService()
+            core.inspectLogin()
+            core.inspectCertificateTrust()
+            core.detectStaleLocalProxy()
+        }
     }
     @objc func show() {
         guard !closing,window != nil else {return}

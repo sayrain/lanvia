@@ -19,7 +19,7 @@ import Foundation
             print("Checking the upgrade from",older.version,"build",older.build)
         } else {
             older=UpdateSource(bundleID:current.bundleID,version:"0.0.1",build:1,key:current.key,
-                               feed:current.feed,repository:current.repository)
+                               feed:current.feed,repository:current.repository,certLeaf:current.certLeaf)
         }
         let online=args[2]=="--online"
         let directory=URL(fileURLWithPath:args[2],isDirectory:true)
@@ -44,7 +44,7 @@ import Foundation
         print("Replacement verified. Comparing against original build…")
         guard try UpdateSource.load(stage.replacement)==current,try UpdateStage.fingerprint(app)==info.tree else {throw UpdateFailure.bundle}
         print("Local tree verified. Checking build signature…")
-        try UpdateStage.code(app,current.bundleID,hash:info.cdhash)
+        try UpdateStage.code(app,current.bundleID,hash:info.cdhash,certLeaf:current.certLeaf)
         print(online ? "GitHub latest":"Local package",info.asset,info.size,info.sha256,"matches build including CDHash, permissions and file tree")
     }
 }

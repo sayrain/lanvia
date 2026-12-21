@@ -17,12 +17,22 @@ def run(*args):
     subprocess.run([str(a) for a in args], check=True, cwd=ROOT)
 
 SIGN_IDENTITY = os.environ.get('LANVIA_SIGN_IDENTITY', '').strip() or '-'
+SIGN_KEYCHAIN = os.environ.get('LANVIA_SIGN_KEYCHAIN', '').strip()
 
 def sign(path,role=None):
     options = ['--identifier',BUNDLE+'.'+role] if role else []
+    if SIGN_KEYCHAIN:
+        options = ['--keychain', SIGN_KEYCHAIN, *options]
     run('/usr/bin/codesign','--force','--sign',SIGN_IDENTITY,'--timestamp=none','--options','runtime',*options,path)
     run('/usr/bin/codesign','--verify','--strict',path)
     report=subprocess.check_output(['/usr/bin/codesign','-d','-vvv',path],stderr=subprocess.STDOUT,text=True)
+    if SIGN_IDENTITY != '-':
+        fp = BRAND.get('codeSigningFingerprint', '')
+        if not fp:
+            raise SystemExit('证书签名构建必须在 brand.json 中配置 codeSigningFingerprint')
+        # 校验签出产物的叶证书与 brand.json 声明指纹严格一致
+        verify_id = (BUNDLE + '.' + role) if role else BUNDLE
+        run('/usr/bin/codesign','--verify','--strict',f'-R=identifier "{verify_id}" and certificate leaf = H"{fp}"',path)
     return re.search(r'^CDHash=([a-f0-9]{40})$',report,re.MULTILINE).group(1)
 
 def swift(module, sources, output):
@@ -48,11 +58,14 @@ def build(dest):
     generate(res)
     shutil.copytree(ROOT/'assets/Menu/LanviaMenu.xcassets', res/'Menu')
     shutil.copyfile(ROOT/'assets/Menu/states.csv', res/'states.csv')
+    cert_leaf = BRAND.get('codeSigningFingerprint', '') if SIGN_IDENTITY != '-' else ''
     for key in ['core','cli']:
         name = BRAND[key]
         output = (exe if key=='core' else contents/'Helpers')/name
         flags = '-s -w -X lanvia/internal/build.Version='+BRAND['version']+' -X lanvia/internal/build.API='+str(BRAND['api'])
         flags+=' -X lanvia/internal/build.BundleID='+BUNDLE
+        if cert_leaf:
+            flags+=' -X lanvia/internal/build.CertLeaf='+cert_leaf
         run('go','build','-trimpath','-buildvcs=false','-mod=readonly','-ldflags',flags,'-o',output,'./cmd/'+name)
         hashes[key]=sign(output,key)
     guard=contents/'Helpers'/BRAND['proxyGuard']
@@ -63,7 +76,10 @@ def build(dest):
     hashes['update']=sign(updater,'update')
     service=metadata['LanviaHelper']
     helper=contents/'Helpers'/BRAND['network']
-    allowed='identifier "'+BUNDLE+'.core" and cdhash H"'+hashes['core']+'"'
+    if cert_leaf:
+        allowed='identifier "'+BUNDLE+'.core" and certificate leaf = H"'+cert_leaf+'"'
+    else:
+        allowed='identifier "'+BUNDLE+'.core" and cdhash H"'+hashes['core']+'"'
     run('xcrun','clang','-arch','arm64','-std=gnu17','-Wall','-Wextra','-Werror','-O2','-fblocks',
         '-mmacosx-version-min='+BRAND['minimumOS'],'-DLV_SERVICE='+json.dumps(service),
         '-DLV_CLIENT_REQ='+json.dumps(allowed),'helper/Network.c','-framework','Security',

@@ -59,7 +59,7 @@ import Foundation
         guard source.bundleID==id else {throw UpdateFailure.bundle}
         let old=try Inode(app)
         let new=try Inode(stage.replacement)
-        try UpdateStage.code(app,id)
+        try UpdateStage.code(app,id,certLeaf:source.certLeaf)
         let oldHash=try UpdateStage.fingerprint(app)
         let package=try checkedPackage(stage,source)
         // Authorize the final swap only after the GUI has rechecked that
@@ -81,7 +81,7 @@ import Foundation
             try swap(stage,from:old,to:new)
             swapped=true
             guard try UpdateStage.fingerprint(app)==package.tree else {throw UpdateFailure.bundle}
-            try UpdateStage.code(app,id,hash:package.cdhash)
+            try UpdateStage.code(app,id,hash:package.cdhash,certLeaf:source.certLeaf)
             let next=try await launch(app,marker:nonce.uuidString)
             let deadline=clock.now.advanced(by:.seconds(60))
             while clock.now<deadline {
@@ -100,11 +100,11 @@ import Foundation
             guard !running(id) else {throw UpdateFailure.cancelled}
             if swapped {
                 guard try UpdateStage.fingerprint(stage.replacement)==oldHash else {throw UpdateFailure.bundle}
-                try UpdateStage.code(stage.replacement,id)
+                try UpdateStage.code(stage.replacement,id,certLeaf:source.certLeaf)
                 try swap(stage,from:new,to:old)
             }
             guard try Inode(app)==old,try UpdateStage.fingerprint(app)==oldHash else {throw UpdateFailure.bundle}
-            try UpdateStage.code(app,id)
+            try UpdateStage.code(app,id,certLeaf:source.certLeaf)
             _=try await launch(app,marker:"rollback-"+String(package.build))
             if (try? Inode(stage.replacement))==new {stage.discard()}
         }

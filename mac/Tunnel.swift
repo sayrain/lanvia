@@ -158,6 +158,24 @@ extension Core {
         #endif
     }
 
+    /// 自动更新重启站稳后调用：若后台网络服务已启用但签名与新版本不一致，自动触发一次重新关联刷新。
+    func onApplicationUpdated() {
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        inspectService()
+        guard ready, serviceState == "enabled", !tun, !tunChanging, !state.bool("sysProxy"), !proxyChanging, !networkServiceChanging else {
+            return
+        }
+        guard (try? Component.network.verifiedURL()) != nil else { return }
+        send("serviceCheck", ["digest": Component.network.digest]) { [weak self] reply in
+            guard let self else { return }
+            let code = reply.string("error")
+            if code == "tun_identity" {
+                self.manageNetworkService(register: true, repair: true)
+            }
+        }
+        #endif
+    }
+
     // Check system state at the moment of the action. Neither launch, wake
     // nor path refresh registers or unregisters a daemon.
     func manageNetworkService(register:Bool,repair:Bool=false) {

@@ -45,6 +45,7 @@ private final class UpdateHandshake:@unchecked Sendable {
     let supported:Bool
     var safe:()->Bool = {false}
     var notice:(String)->Void = {_ in}
+    var didFinishUpdate:(()->Void)?
     // AppKit spins a nested event loop for terminateLater. Enter it from
     // the run loop, outside an executing main-queue task, so the queue
     // remains available for core shutdown and replyToApplicationShouldTerminate.
@@ -108,6 +109,7 @@ private final class UpdateHandshake:@unchecked Sendable {
                     status="已更新至 \(current.version)。"
                     notice(status)
                     lastCheck=ContinuousClock().now
+                    didFinishUpdate?()
                     return
                 }
             } else if marker.hasPrefix("rollback-"),let build=Int(marker.dropFirst(9)) {

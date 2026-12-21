@@ -1,5 +1,17 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.2 发布验收记录
+
+2026-12-21 · 构建 15 · Apple Silicon / macOS / arm64
+
+在 0.10.1 全量实机验收基础上，完成全生命周期防断网加固、应用签名证书平滑迁移基础设施与出口 DNS 并发竞速改造：
+
+- **全生命周期与代理加固**：验证退出前排空等待后台服务归还代理与 TUN、`ProxyLease` 缺省本地绕过列表（`127.0.0.1` / `localhost` / `*.local` / `169.254/16`）自动补齐与可逆还原、`ProxyGuard` 同进程授权兜底、失败即时清日志及 `clean` 死代理清理，以及启动孤儿清理与死代理只读检测。
+- **签名证书基础设施与 UpdateKit 双模式校验**：实测 `SecStaticCodeCheckValidity` 与 `codesign --verify -R='identifier "..." and certificate leaf = H"..."'` 双重锚定固定叶证书指纹 + 精确 `CDHash`，保持 ad hoc 11 项自动更新演练（`update-test`）全通且兼容后续固定证书签名版本无缝自动升级。
+- **出口 DNS 并发竞速与全量回归**：新增 `TestRaceV4LookupsFastArmWinsAndCancelsSlowArm` 与 `TestRaceV4LookupsDefinitiveEmptyWinsOverBlackhole` 竞速单测（含 `-race`），确认 TCP 53 黑洞时 DoH 毫秒级胜出并立刻取消慢路径；`./toolchains/verify test`、`offline-routes-test`、`offline-auth-test`、`update-test`、`verify-update` 与 7 个公开 Release 附件完整性检查全部通过。
+
+---
+
 ## 0.10.1 发布验收记录
 
 2026-12-20 · 构建 14 · Apple Silicon / macOS / arm64

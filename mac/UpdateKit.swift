@@ -30,8 +30,14 @@ struct UpdateSource:Equatable, Sendable {
     let key:String
     let feed:URL
     let repository:String
+    let certLeaf:String
     static let base="https://github.com/sayrain/lanvia/releases/"
     static let manifest="Lanvia-update.json"
+
+    init(bundleID:String,version:String,build:Int,key:String,feed:URL,repository:String,certLeaf:String="") {
+        self.bundleID=bundleID;self.version=version;self.build=build;self.key=key
+        self.feed=feed;self.repository=repository;self.certLeaf=certLeaf
+    }
 
     // Read the on-disk plist afresh, also after an atomic replacement.
     static func load(_ app:URL) throws -> UpdateSource {
@@ -48,7 +54,11 @@ struct UpdateSource:Equatable, Sendable {
               let feed=URL(string:url),
               let repository=p["LanviaRepositoryID"] as? String,repository=="1501732920"
         else {throw UpdateFailure.source}
-        return UpdateSource(bundleID:id,version:version,build:build,key:key,feed:feed,repository:repository)
+        let leaf=(p["LanviaCodeSigningFingerprint"] as? String ?? "").lowercased()
+        if !leaf.isEmpty {
+            guard leaf.utf8.count==40, leaf.allSatisfy({$0.isHexDigit && !$0.isUppercase}) else {throw UpdateFailure.source}
+        }
+        return UpdateSource(bundleID:id,version:version,build:build,key:key,feed:feed,repository:repository,certLeaf:leaf)
     }
     static func components(_ value:String,counts:ClosedRange<Int>=3...3)->[Int]? {
         let groups=value.split(separator:".",omittingEmptySubsequences:false)
@@ -178,8 +188,50 @@ struct UpdateStage:Sendable {
         process.waitUntilExit()
         guard process.terminationReason == .exit,process.terminationStatus==0 else {throw UpdateFailure.bundle}
     }
-    static func code(_ app:URL,_ id:String,hash:String?=nil)throws{
-        let rule="identifier \"\(id)\""+(hash.map{" and cdhash H\"\($0)\""} ?? "")
+    static func inspectSignature(_ app:URL) throws -> (cdhash:String, isCertificate:Bool) {
+        let process=Process()
+        let pipe=Pipe()
+        process.executableURL=URL(fileURLWithPath:"/usr/bin/codesign")
+        process.environment=["PATH":"/usr/bin:/bin:/usr/sbin:/sbin","LANG":"en_US.UTF-8"]
+        process.arguments=["-d","-vvv",app.path]
+        process.standardOutput=pipe
+        process.standardError=pipe
+        process.standardInput=FileHandle.nullDevice
+        try process.run()
+        let raw=pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationReason == .exit,process.terminationStatus==0,
+              let report=String(data:raw,encoding:.utf8) else {throw UpdateFailure.bundle}
+        var foundHash=""
+        var hasAuthority=false
+        var isAdhoc=false
+        for line in report.split(whereSeparator:\.isNewline) {
+            if line.hasPrefix("CDHash=") {
+                foundHash=String(line.dropFirst(7)).trimmingCharacters(in:.whitespacesAndNewlines).lowercased()
+            } else if line.hasPrefix("Authority=") {
+                hasAuthority=true
+            } else if line=="Signature=adhoc" {
+                isAdhoc=true
+            }
+        }
+        guard foundHash.utf8.count==40, foundHash.allSatisfy({$0.isHexDigit && !$0.isUppercase}),
+              hasAuthority != isAdhoc else {throw UpdateFailure.bundle}
+        return (foundHash, hasAuthority)
+    }
+    /// 校验候选应用包或已安装应用的代码签名：同时支持 ad hoc 与固定自签名证书包，并始终严格核对精确 CDHash。
+    static func code(_ app:URL,_ id:String,hash:String?=nil,certLeaf:String="")throws{
+        let meta=try inspectSignature(app)
+        if let hash {
+            guard meta.cdhash == hash.lowercased() else {throw UpdateFailure.bundle}
+        }
+        let rule:String
+        if meta.isCertificate {
+            let leaf=certLeaf.lowercased()
+            guard leaf.utf8.count==40, leaf.allSatisfy({$0.isHexDigit && !$0.isUppercase}) else {throw UpdateFailure.bundle}
+            rule="identifier \"\(id)\" and certificate leaf = H\"\(leaf)\""
+        } else {
+            rule="identifier \"\(id)\""+(hash.map{" and cdhash H\"\($0)\""} ?? "")
+        }
         try run("/usr/bin/codesign",["--verify","--strict","--deep","-R="+rule,app.path])
     }
 
@@ -240,7 +292,7 @@ struct UpdateStage:Sendable {
         guard new.bundleID==source.bundleID,new.build==package.build,new.version==package.version,
               new.feed==source.feed,new.key==source.key,new.repository==source.repository
         else {throw UpdateFailure.bundle}
-        try Self.code(replacement,new.bundleID,hash:package.cdhash)
+        try Self.code(replacement,new.bundleID,hash:package.cdhash,certLeaf:source.certLeaf)
     }
 
     func discard() {

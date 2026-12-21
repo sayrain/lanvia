@@ -1,16 +1,14 @@
-// The proxy guard has no elevated process privileges or public endpoint.
-// Launch with a private input pipe only after a user requests a change.
+// 独立系统代理守护进程，不具备 root 特权或公开接口；仅由主应用在用户触发时通过私有管道拉起。
 import Foundation
 import Security
 import SystemConfiguration
+import Darwin
 
 #if !LANVIA_GUARD_MOCK
 final class NetworkSettings {
-    let authorization:AuthorizationRef
-    let prefs:SCPreferences
-    // The owner passes a session authorization it already obtained, so the guard
-    // never raises its own password dialog. The external form carries the granted
-    // network-preference right.
+    var authorization:AuthorizationRef
+    var prefs:SCPreferences
+    // 默认优先复用父进程传入的会话授权，避免重复弹窗；若跨进程令牌在 macOS 15 下过期或失效，则兜底在同进程重建一次交互授权。
     init(grant:Data) throws {
         var ref:AuthorizationRef?
         let status=grant.withUnsafeBytes { (raw:UnsafeRawBufferPointer)->OSStatus in
@@ -28,6 +26,25 @@ final class NetworkSettings {
         prefs=p
     }
     deinit {AuthorizationFree(authorization,[])}
+    private func reauthorizeLocally() throws {
+        var fresh:AuthorizationRef?
+        guard AuthorizationCreate(nil,nil,[],&fresh)==errAuthorizationSuccess, let auth=fresh else {throw ProxyIssue.permission}
+        let status = "system.preferences.network".withCString { name in
+            var right = AuthorizationItem(name:name,valueLength:0,value:nil,flags:0)
+            return withUnsafeMutablePointer(to:&right) { pointer in
+                var rights = AuthorizationRights(count:1,items:pointer)
+                return AuthorizationCopyRights(auth,&rights,nil,[.extendRights,.interactionAllowed],nil)
+            }
+        }
+        guard status==errAuthorizationSuccess,
+              let newPrefs=SCPreferencesCreateWithAuthorization(nil,"Lanvia" as CFString,nil,auth) else {
+            AuthorizationFree(auth,[])
+            throw ProxyIssue.permission
+        }
+        AuthorizationFree(authorization,[])
+        authorization=auth
+        prefs=newPrefs
+    }
     private func primary() throws ->String {
         // 优先取 IPv4 主服务，无 IPv4 时回退 IPv6 主服务，兼容 Wi-Fi 与有线扩展坞双网卡场景。
         for type in ["IPv4","IPv6"] {
@@ -51,7 +68,7 @@ final class NetworkSettings {
               SCPreferencesCommitChanges(prefs),SCPreferencesApplyChanges(prefs)
         else {throw ProxyIssue.permission}
     }
-    private func lock(interactive:Bool=false) throws {
+    private func lock(interactive:Bool=false,allowReauth:Bool=true) throws {
         let flags:AuthorizationFlags = interactive ? [.extendRights,.interactionAllowed] : [.extendRights]
         let status = "system.preferences.network".withCString { name in
             var right = AuthorizationItem(name:name,valueLength:0,value:nil,flags:0)
@@ -62,21 +79,30 @@ final class NetworkSettings {
         }
         if status != errAuthorizationSuccess {
             if !interactive && status == errAuthorizationInteractionNotAllowed {
-                // 授权超过系统默认有效期（约 5 分钟）时先尝试直接加锁，避免不必要弹窗；失败时才兜底请求交互授权以防代理残留断网。
                 SCPreferencesSynchronize(prefs)
-                if SCPreferencesLock(prefs,false) { return }
-                try lock(interactive:true)
+                if SCPreferencesLock(prefs,true) { return }
+                try lock(interactive:true,allowReauth:allowReauth)
+                return
+            }
+            if allowReauth {
+                try reauthorizeLocally()
+                try lock(interactive:true,allowReauth:false)
                 return
             }
             throw ProxyIssue.permission
         }
         SCPreferencesSynchronize(prefs)
-        guard SCPreferencesLock(prefs,false) else {throw ProxyIssue.permission}
+        if SCPreferencesLock(prefs,true) { return }
+        if allowReauth {
+            try reauthorizeLocally()
+            SCPreferencesSynchronize(prefs)
+            if SCPreferencesLock(prefs,true) { return }
+        }
+        throw ProxyIssue.permission
     }
     func enable(port:Int, journal:RecoveryJournal)throws ->ProxyLease{
         if journal.exists {throw ProxyIssue.recovery}
-        // Detect conflicts before a possible permission dialog. Re-evaluate
-        // under the preferences lock after authorization and before writing.
+        // 在触发权限检查前先做冲突校验，获得锁后再二次复核避免竞态。
         let candidate=try primary()
         let check=try configuration(candidate)
         _=try ProxyLease.plan(service:candidate,port:port,current:SCNetworkProtocolGetConfiguration(check) as? Values)
@@ -88,7 +114,13 @@ final class NetworkSettings {
         guard let svc=SCNetworkServiceCopy(prefs,id as CFString),SCNetworkServiceGetEnabled(svc) else {throw ProxyIssue.inactive}
         let (lease,next)=try ProxyLease.plan(service:id,port:port,current:SCNetworkProtocolGetConfiguration(proto) as? Values)
         try journal.write(lease)
-        try save(proto,next)
+        do {
+            try save(proto,next)
+        } catch {
+            // 若未能真正写入系统偏好设置，立刻清理刚写出的恢复日志，避免假残留锁死后续开启。
+            try? journal.remove()
+            throw error
+        }
         return lease
     }
     func restore(_ lease:ProxyLease,journal:RecoveryJournal)throws ->Bool{
@@ -99,6 +131,80 @@ final class NetworkSettings {
         if restored.count>0 {try save(proto,restored.value)}
         try journal.remove()
         return restored.changed
+    }
+    /// 确认 127.0.0.1:<port> 当前确实无人监听（返回 ECONNREFUSED），防止误清正在运行的其他代理工具。
+    private static func isDeadLocalPort(_ port:Int) -> Bool {
+        guard (1024...65535).contains(port) else { return false }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if res == 0 { return false }
+        if errno == ECONNREFUSED { return true }
+        if errno != EINPROGRESS { return false }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pr = poll(&pfd, 1, 250)
+        guard pr > 0 else { return false }
+        var soErr: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 else { return false }
+        return soErr == ECONNREFUSED
+    }
+    /// 仅清理所有已启用网卡上指向指定死端口（127.0.0.1:<port> 且无人监听、无账号密码、无 PAC）的系统代理字段。
+    func cleanStale(port:Int) throws {
+        guard (1024...65535).contains(port) else { throw ProxyIssue.invalid }
+        guard Self.isDeadLocalPort(port) else { throw ProxyIssue.conflict }
+        try lock()
+        defer { SCPreferencesUnlock(prefs) }
+        guard let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService] else { return }
+        var dirty = false
+        for svc in services where SCNetworkServiceGetEnabled(svc) {
+            guard let proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies),
+                  SCNetworkProtocolGetEnabled(proto),
+                  let current = SCNetworkProtocolGetConfiguration(proto) as? Values else { continue }
+            if (current["ProxyAutoConfigEnable"] as? NSNumber)?.intValue ?? 0 != 0 ||
+               (current["ProxyAutoDiscoveryEnable"] as? NSNumber)?.intValue ?? 0 != 0 {
+                continue
+            }
+            var next = current
+            var matched = 0
+            for mode in ProxyLease.modes {
+                let enabled = (next[mode+"Enable"] as? NSNumber)?.intValue == 1
+                let host = next[mode+"Proxy"] as? String == "127.0.0.1"
+                let p = (next[mode+"Port"] as? NSNumber)?.intValue == port
+                let noUser = (next[mode+"User"] as? String ?? "").isEmpty
+                if enabled && host && p && noUser {
+                    next[mode+"Enable"] = 0
+                    next.removeValue(forKey: mode+"Proxy")
+                    next.removeValue(forKey: mode+"Port")
+                    matched += 1
+                }
+            }
+            if matched > 0 {
+                if let list = next["ExceptionsList"] as? [String], list == ProxyLease.defaultExceptions {
+                    next.removeValue(forKey: "ExceptionsList")
+                }
+                if SCNetworkProtocolSetConfiguration(proto, next.isEmpty ? nil : next as CFDictionary) {
+                    dirty = true
+                }
+            }
+        }
+        if dirty {
+            guard SCPreferencesCommitChanges(prefs), SCPreferencesApplyChanges(prefs) else {
+                throw ProxyIssue.permission
+            }
+        }
     }
     func migrate(_ lease:ProxyLease,journal:RecoveryJournal)throws ->ProxyLease? {
         SCPreferencesSynchronize(prefs)
@@ -155,6 +261,12 @@ final class GuardSession {
     func recover()throws {
         if !journal.exists {return}
         if try settings.restore(journal.read(),journal:journal){throw ProxyIssue.changed}
+    }
+    func clean(_ port:Int)throws {
+        if journal.exists {
+            _ = try? settings.restore(journal.read(),journal:journal)
+        }
+        try settings.cleanStale(port:port)
     }
     func begin(_ port:Int)throws {
         // Capture changes to the active service or its proxy settings. Avoid
@@ -228,13 +340,14 @@ struct ProxyGuard {
         guard geteuid() != 0,CommandLine.arguments==[CommandLine.arguments[0],"--stdio"],fstat(STDIN_FILENO,&st)==0,
               st.st_mode & S_IFMT == S_IFIFO,let text=readLine(),text.utf8.count<1024,let data=text.data(using:.utf8),
               let request=try? JSONSerialization.jsonObject(with:data) as? Values,request["api"] as? String=="1",
-              let action=request["op"] as? String, ["enable","recover"].contains(action),
+              let action=request["op"] as? String, ["enable","recover","clean"].contains(action),
               let value=request["key"] as? String,let key=Data(base64Encoded:value),
               let authValue=request["authorization"] as? String,let grant=Data(base64Encoded:authValue),
               let port=request["port"] as? Int else {emit("invalid");exit(2)}
         do {
             let session=try GuardSession(key:key,grant:grant)
             if action=="recover" {try session.recover();emit("off");return}
+            if action=="clean" {try session.clean(port);emit("off");return}
             active=session
             try session.begin(port)
             emit("on")

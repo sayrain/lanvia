@@ -9,13 +9,16 @@
   "cli": "lanvia",
   "scheme": "lanvia",
   "bundleID": "local.lanvia.development",
-  "version": "0.10.1",
-  "build": 14,
+  "version": "0.10.2",
+  "build": 15,
   "api": 1,
   "minimumOS": "15.0",
   "updateURL": "https://github.com/sayrain/lanvia/releases/latest/download/Lanvia-update.json",
   "telemetry": false,
   "updater": "lanvia-update",
   "updatePublicKey": "wi3P2TStFSGRYOqRZVxSAiEQYSRe1ZvV2fAT05aVg/w=",
-  "repositoryID": "1501732920"
+  "repositoryID": "1501732920",
+  "codeSigningSubject": "Lanvia Code Signing",
+  "codeSigningFingerprint": "c87ab4f9bd32cae6427b4d7a11c3afa9ef119842",
+  "codeSigningCert": "MIIEGTCCAoGgAwIBAgIJANRU6RYDTwfqMA0GCSqGSIb3DQEBCwUAMC8xHDAaBgNVBAMME0xhbnZpYSBDb2RlIFNpZ25pbmcxDzANBgNVBAoMBkxhbnZpYTAeFw0yNjEyMjEwMTM0MjlaFw0zNjEyMTgwMTM0MjlaMC8xHDAaBgNVBAMME0xhbnZpYSBDb2RlIFNpZ25pbmcxDzANBgNVBAoMBkxhbnZpYTCCAaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBALEe8/YiaUnvTlpfa3sOA1SE6nuOxk5UJjUOPC9a+M0iYuH1UbdXLDBcCoCJFU4Na5ynZjFypPDY3X1irt/FkgB8SUS6Lqj9Sekn3u77gC/IePX7Td6kpLshmKmtprr6O/Smy2m1dyDJo6lMVNez3rwoHsyldcsQYcjC83a88nqjdOMeYSOMzDx/Flpw6FBbWniPpBnyC41b4TcFoCGUl7yLHFVR3Njr6JOgy6Up1vVYqWcBssHSafbBEdPQ/zhjv8+LOoZP/Y6SWhzlgeE/o+ArYH+WeHEwojIH1JAXsY6D2KjMmwIbHfjBaA8wXF7p7ugoG/Kt0NWILiWcvPIGJ1/Q1xd6dCUr9KshNahX63eZ3mVtf28bhWjOPrTC8JWW/h2sIaM7gvo4MmtXbspQ8TVcxfyhTlRlydqBZqWIBQltDgCjjWO5NII7FJwITJATnbNRJl+PxTUmVgC+cJJ32tYoIY3Dbeu3Jv1wKwfAA/94am1CAv8+x2zR9utGZQfBlwIDAQABozgwNjAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDAWBgNVHSUBAf8EDDAKBggrBgEFBQcDAzANBgkqhkiG9w0BAQsFAAOCAYEABQw3+W7bTKzbEqkZwL4D+AHPvl+5PFEXLCBt7C1ATCBIFf+UHYsEW9W+ctigAZIRZHsCxRdek97tVxiULjWhsrQacuk+as3nItjyWIHoc5Mf7Hp2USefNFq9SR1levw5UlEeE9Y5h/BwxITG+Mo0B+9J6LLq/azllDvKXhH/Yf0M6JlxInO/dtzgw03s5zNnbCyD+R0SGCRwlcx9kP99DRsBZlKebiLXCER7p/MUXTVAmzhBL8RkSfQ89bZ8hI7qZKfoN9hK1bW+xRoaJHreR/Kc9tNzAo/8u7hAqlWHwtDG8Rw4WTLzqahIpAQQRwkWmLEI6HCepVkP0O46S5F5EjMrrS0noeLDIaibhqOZMP8ns7PFlxo8U2cf5Q9nU5jzmL8FQGnGyC+Ykf6NGv74i6umthXaQXwmXJZI1SzuebtnUAPw7WzlircqJwz6C43+PltMXlNiB4ILdi8peyfpUFszcuuCN6e0Z+5CYndKDmCB7l5cZP1VbsqI3WYAS1wA"
 }

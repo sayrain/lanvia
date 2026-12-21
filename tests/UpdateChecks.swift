@@ -8,7 +8,9 @@ import CryptoKit
         let source=UpdateSource(bundleID:"local.lanvia.test",version:"0.9.2",build:11,
                                 key:key.publicKey.rawRepresentation.base64EncodedString(),
                                 feed:URL(string:UpdateSource.base+"latest/download/"+UpdateSource.manifest)!,
-                                repository:"1501732920")
+                                repository:"1501732920",
+                                certLeaf:"c87ab4f9bd32cae6427b4d7a11c3afa9ef119842")
+        precondition(source.certLeaf.count==40)
         let sha=UpdatePackage.digest(Data("zip".utf8))
         let base:[String:Any]=["schema":1,"repository":source.repository,"platform":"macos-arm64",
             "bundleID":source.bundleID,"version":"0.9.10","build":12,"minimumOS":"15.0",

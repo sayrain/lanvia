@@ -31,7 +31,13 @@ assert {x.name for x in folder.iterdir()}=={service+'.plist'}
 pl=plistlib.loads((folder/(service+'.plist')).read_bytes())
 assert pl==dict(Label=service,BundleProgram=str(network.relative_to(app)),AssociatedBundleIdentifiers=[bundle],
                 MachServices={service:True},KeepAlive=False,RunAtLoad=False)
-requirement='identifier "'+bundle+'.core" and cdhash H"'+meta['LanviaCodeHashes']['core']+'"'
+core_report = subprocess.check_output(['codesign','-dvvv',core],stderr=subprocess.STDOUT,text=True)
+if 'Authority=' in core_report:
+    cert_leaf = meta.get('LanviaCodeSigningFingerprint', '')
+    assert re.fullmatch(r'[0-9a-f]{40}', cert_leaf), '证书签名包缺少有效的 LanviaCodeSigningFingerprint'
+    requirement = 'identifier "'+bundle+'.core" and certificate leaf = H"'+cert_leaf+'"'
+else:
+    requirement = 'identifier "'+bundle+'.core" and cdhash H"'+meta['LanviaCodeHashes']['core']+'"'
 assert requirement.encode() in network.read_bytes()
 subprocess.run(['codesign','--verify','--strict','-R='+requirement,core],check=True)
 assert subprocess.run(['codesign','--verify','--strict','-R='+requirement,cli],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode!=0

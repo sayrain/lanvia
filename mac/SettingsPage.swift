@@ -25,7 +25,7 @@ private struct Setting<Content:View>:View {
 }
 
 private enum Confirmation:String,Identifiable {
-    case register,repair,unregister,previous,undo,history,learned,clear,trim,proxy
+    case register,repair,unregister,previous,undo,history,learned,clear,trim,proxy,cleanStale
     var id:String {rawValue}
     var description:String {
         switch self {
@@ -39,6 +39,7 @@ private enum Confirmation:String,Identifiable {
         case .learned:return "从当前配置移除曾由网关下发的范围？下次登录时重新获取，手动规则不变。"
         case .trim:return "缩小保留范围会移除超过限制的统计维度、早期数据或日志。继续更改？"
         case .proxy:return "仅恢复上次由 Lanvia 修改且保持不变的系统代理字段？"
+        case .cleanStale:return "清理网卡上指向无人监听本机端口的系统代理残留？仅清除该失效代理设置。"
         }
     }
     var action:String {
@@ -49,6 +50,7 @@ private enum Confirmation:String,Identifiable {
         case .history:return "停用并清除"
         case .clear,.learned:return "确认清除"
         case .previous,.proxy:return "恢复设置"
+        case .cleanStale:return "清理残留"
         case .undo:return "撤销修改"
         case .trim:return "应用更改"
         }
@@ -109,7 +111,7 @@ struct SettingsPage:View {
         .onChange(of:port){nav.unsavedPort=Int(port) != prefs.number("port")}
         .onDisappear{nav.unsavedPort=false}
         .confirmationDialog(prompt?.description ?? "确认修改？",isPresented:Binding(get:{prompt != nil},set:{if !$0 {prompt=nil}}),titleVisibility:.visible,presenting:prompt){value in
-            Button(value.action,role:value == .register || value == .repair || value == .proxy ? nil:.destructive){perform(value)}
+            Button(value.action,role:value == .register || value == .repair || value == .proxy || value == .cleanStale ? nil:.destructive){perform(value)}
             Button("取消",role:.cancel){}
         }
     }
@@ -121,6 +123,21 @@ struct SettingsPage:View {
     @ViewBuilder var general:some View {
         heading("通用")
         UpdateSettings(updates:core.updates)
+        if CertificateTrust.available {
+            Setting("应用签名证书",core.certificateTrusted
+                    ? "本机已信任 Lanvia 代码签名证书，后续版本升级钥匙串与后台网络服务免重复授权。"
+                    : "首次安装仅需管理员授权一次；安装后后续升级将保持固定应用身份，免重复输入密码。") {
+                HStack(spacing:12) {
+                    if core.certificateInstalling {
+                        ProgressView().controlSize(.small)
+                    } else if core.certificateTrusted {
+                        StatusMark("已信任",Ink.teal)
+                    } else {
+                        Button("安装签名证书…"){core.installCodeSigningCertificate()}.buttonStyle(PrimaryButtonStyle())
+                    }
+                }
+            }
+        }
         Setting("外观","切换主窗口和弹窗的主题。菜单栏遵循 macOS 外观。"){
             Picker("外观",selection:Binding(get:{prefs.string("appearance").isEmpty ? "system":prefs.string("appearance")},set:{core.setPreference("appearance",$0)})){
                 Text("跟随系统").tag("system")
@@ -213,8 +230,15 @@ struct SettingsPage:View {
                 }.disabled(Int(port)==prefs.number("port"))
             }
         }
-        Setting("恢复系统代理",core.hasRecovery && !core.systemProxy ? "发现上次未完成的恢复记录。":"退出时仅恢复 Lanvia 接管的字段。"){
-            Button("检查并恢复…"){prompt = .proxy}.disabled(core.systemProxy || !core.hasRecovery || core.proxyChanging)
+        Setting("恢复系统代理",
+                core.hasRecovery && !core.systemProxy ? "发现上次未完成的恢复记录。"
+                : core.staleProxyPort > 0 && !core.systemProxy ? "检测到失效的本机代理残留（127.0.0.1:\(core.staleProxyPort)，无人监听）。"
+                : "退出时自动释放并仅恢复 Lanvia 接管的字段。"){
+            if core.staleProxyPort > 0 && !core.hasRecovery && !core.systemProxy {
+                Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(core.proxyChanging || core.tunChanging)
+            } else {
+                Button("检查并恢复…"){prompt = .proxy}.disabled(core.systemProxy || !core.hasRecovery || core.proxyChanging)
+            }
         }
         Setting("公司网络范围","VPN 连接后优先，其余时间遵循规则。历史授权 \(core.state.number("learnedCount")) 条。"){
             HStack {
@@ -267,7 +291,7 @@ struct SettingsPage:View {
             }
         }
     }
-    func inspect(){core.inspectLogin();core.inspectService(probeHealth:true);Task{await core.inspectAlerts()}}
+    func inspect(){core.inspectLogin();core.inspectService(probeHealth:true);core.inspectCertificateTrust();core.detectStaleLocalProxy();Task{await core.inspectAlerts()}}
     func binding(_ key:String)->Binding<String>{
         Binding(get:{key=="scope" ? prefs.string(key):String(prefs.number(key))},set:{v in
             let ranks=["all":2,"exits":1,"summary":0]
@@ -299,6 +323,7 @@ struct SettingsPage:View {
         case .clear:core.send("clear",["on":true])
         case .learned:core.send("clearLearned")
         case .proxy:core.setSystemProxy(false,recover:true)
+        case .cleanStale:core.cleanStaleProxy()
         }
     }
 }

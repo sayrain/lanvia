@@ -7,14 +7,16 @@ enum ProxyIssue: String, Error {
 
 typealias Values = [String: Any]
 
-// Only these three protocol triplets may be changed. Exceptions, the PAC URL,
-// account information and other network configuration never enter the snapshot.
+// 仅允许修改三组代理字段；若原服务未设置绕过列表，则在接管期间补充标准本机/局域网绕过项，退出时原样还原。
+// PAC 地址、账号凭据与其他网络配置绝不进入恢复快照。
 struct ProxyLease: Codable {
     static let modes = ["HTTP","HTTPS","SOCKS"]
+    static let defaultExceptions = ["127.0.0.1","localhost","*.local","169.254/16"]
     let service: String
     let port: Int
     let previous: Data
     let emptyConfig: Bool
+    let addedExceptions: Bool?
     private static func active(_ before: Values, _ key:String) -> Bool {
         guard let value = before[key] else {return false}
         return (value as? NSNumber)?.intValue != 0
@@ -31,8 +33,13 @@ struct ProxyLease: Codable {
             next[mode+"Proxy"] = "127.0.0.1"
             next[mode+"Port"] = port
         }
+        let existingExceptions = next["ExceptionsList"] as? [String] ?? []
+        let shouldAddExceptions = existingExceptions.isEmpty
+        if shouldAddExceptions {
+            next["ExceptionsList"] = defaultExceptions
+        }
         let data = try PropertyListSerialization.data(fromPropertyList:original,format:.binary,options:0)
-        return (ProxyLease(service:service,port:port,previous:data,emptyConfig:current==nil),next)
+        return (ProxyLease(service:service,port:port,previous:data,emptyConfig:current==nil,addedExceptions:shouldAddExceptions),next)
     }
     func owns(_ now:Values,_ mode:String) -> Bool {
         (now[mode+"Enable"] as? NSNumber)?.intValue == 1 &&
@@ -57,6 +64,10 @@ struct ProxyLease: Codable {
         for mode in Self.modes where owns(next,mode) {
             for key in ["Enable","Proxy","Port"] {next[mode+key]=before[mode+key]}
             count+=1
+        }
+        if count > 0 && addedExceptions == true,
+           let list = next["ExceptionsList"] as? [String], list == Self.defaultExceptions {
+            next.removeValue(forKey:"ExceptionsList")
         }
         return Restoration(value:emptyConfig && next.isEmpty ? nil : next,count:count)
     }

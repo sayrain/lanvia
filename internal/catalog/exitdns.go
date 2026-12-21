@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sync"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
@@ -89,7 +90,8 @@ func (n Node) ResolveVia(ctx context.Context, netw Network, remote bool, host st
 }
 
 // ResolveV4Via 仅通过代理节点的加密隧道查询公网 IPv4（A）记录，用于锁定落地机固定 IPv4 出口。
-// 绝不访问本机物理 DNS；若远端 DNS 明确无 A 记录则返回 ExitNoV4，若域名不存在返回 ExitNoName。
+// 采用 TCP 53 与 DoH 443 并发竞速策略，首个拿到确定性结果（IPv4、ExitNoV4、ExitNoName）的路径立即胜出并取消其余请求，
+// 避免部分机场屏蔽 TCP 53 时串行等待触发上游 6 秒超时回退。绝不访问本机物理 DNS。
 func (n Node) ResolveV4Via(ctx context.Context, netw Network, remote bool, host string, preferDoH bool) ([]netip.Addr, time.Duration, bool, error) {
 	name, err := policy.Name(host)
 	if err != nil {
@@ -106,14 +108,14 @@ func (n Node) ResolveV4Via(ctx context.Context, netw Network, remote bool, host 
 	if err != nil {
 		return nil, 0, false, Unsafe
 	}
-	tryTCP53 := func() ([]netip.Addr, time.Duration, error) {
+	tryTCP53 := func(rctx context.Context) ([]netip.Addr, time.Duration, error) {
 		var sawEmpty bool
 		for _, resolver := range exitResolvers {
-			qctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+			qctx, cancel := context.WithTimeout(rctx, 1800*time.Millisecond)
 			ips, ttl, e := n.exitLookupTypes(qctx, netw, remote, resolver, qname, []dnsmessage.Type{dnsmessage.TypeA})
 			cancel()
-			if ctx.Err() != nil {
-				return nil, 0, ctx.Err()
+			if rctx.Err() != nil {
+				return nil, 0, rctx.Err()
 			}
 			if e == nil && len(ips) > 0 {
 				return ips, ttl, nil
@@ -131,14 +133,31 @@ func (n Node) ResolveV4Via(ctx context.Context, netw Network, remote bool, host 
 		}
 		return nil, 0, FetchFailed
 	}
-	tryDoH := func() ([]netip.Addr, time.Duration, error) {
+	trySingleDoH := func(rctx context.Context, idx int) ([]netip.Addr, time.Duration, error) {
+		doh := exitDoHResolvers[idx]
+		qctx, cancel := context.WithTimeout(rctx, 3*time.Second)
+		ips, ttl, e := n.exitLookupDoH(qctx, netw, remote, doh.endpoint, doh.serverName, doh.hostHeader, doh.path, qname)
+		cancel()
+		if rctx.Err() != nil {
+			return nil, 0, rctx.Err()
+		}
+		if e == nil && len(ips) > 0 {
+			return ips, ttl, nil
+		}
+		if errors.Is(e, ExitNoName) {
+			return nil, 60 * time.Second, ExitNoName
+		}
+		if errors.Is(e, ExitNoV4) {
+			return nil, 60 * time.Second, ExitNoV4
+		}
+		return nil, 0, FetchFailed
+	}
+	tryDoH := func(rctx context.Context) ([]netip.Addr, time.Duration, error) {
 		var sawEmpty bool
-		for _, doh := range exitDoHResolvers {
-			qctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			ips, ttl, e := n.exitLookupDoH(qctx, netw, remote, doh.endpoint, doh.serverName, doh.hostHeader, doh.path, qname)
-			cancel()
-			if ctx.Err() != nil {
-				return nil, 0, ctx.Err()
+		for idx := range exitDoHResolvers {
+			ips, ttl, e := trySingleDoH(rctx, idx)
+			if rctx.Err() != nil {
+				return nil, 0, rctx.Err()
 			}
 			if e == nil && len(ips) > 0 {
 				return ips, ttl, nil
@@ -156,20 +175,97 @@ func (n Node) ResolveV4Via(ctx context.Context, netw Network, remote bool, host 
 		}
 		return nil, 0, FetchFailed
 	}
-	if preferDoH {
-		ips, ttl, e := tryDoH()
+
+	if preferDoH && len(exitDoHResolvers) >= 2 {
+		// 已知节点屏蔽 TCP 53 时，采用 Happy Eyeballs 错峰并发双路 DoH：主 DoH 立即发起，150ms 无响应或提前失败即并行发起备 DoH。
+		ips, ttl, usedDoH, e := raceV4Lookups(ctx, []v4LookupArm{
+			{usedDoH: true, delay: 0, fn: func(c context.Context) ([]netip.Addr, time.Duration, error) { return trySingleDoH(c, 0) }},
+			{usedDoH: true, delay: 150 * time.Millisecond, fn: func(c context.Context) ([]netip.Addr, time.Duration, error) { return trySingleDoH(c, 1) }},
+		})
 		if e == nil || errors.Is(e, ExitNoV4) || errors.Is(e, ExitNoName) || ctx.Err() != nil {
-			return ips, ttl, true, e
+			return ips, ttl, usedDoH, e
 		}
-		ips, ttl, e = tryTCP53()
+		// 极端情况下双路 DoH 均失败，再兜底尝试一次 TCP 53。
+		ips, ttl, e = tryTCP53(ctx)
 		return ips, ttl, false, e
 	}
-	ips, ttl, e := tryTCP53()
-	if e == nil || errors.Is(e, ExitNoV4) || errors.Is(e, ExitNoName) || ctx.Err() != nil {
-		return ips, ttl, false, e
+
+	// 默认采用 Happy Eyeballs 错峰并发：先发 TCP 53；若 250ms 内未返回或提前失败，立刻并行拉起 DoH 443 竞速。
+	// TCP 53 正常时不产生多余 DoH 连接，TCP 53 被黑洞屏蔽时 250ms 即切入 DoH，彻底消除串行超时。
+	return raceV4Lookups(ctx, []v4LookupArm{
+		{usedDoH: false, delay: 0, fn: tryTCP53},
+		{usedDoH: true, delay: 250 * time.Millisecond, fn: tryDoH},
+	})
+}
+
+type v4LookupArm struct {
+	usedDoH bool
+	delay   time.Duration
+	fn      func(context.Context) ([]netip.Addr, time.Duration, error)
+}
+
+type v4LookupOutcome struct {
+	ips     []netip.Addr
+	ttl     time.Duration
+	usedDoH bool
+	err     error
+}
+
+func raceV4Lookups(ctx context.Context, arms []v4LookupArm) ([]netip.Addr, time.Duration, bool, error) {
+	if len(arms) == 0 {
+		return nil, 0, false, FetchFailed
 	}
-	ips, ttl, e = tryDoH()
-	return ips, ttl, e == nil || errors.Is(e, ExitNoV4) || errors.Is(e, ExitNoName), e
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wake := make(chan struct{})
+	var wakeOnce sync.Once
+	triggerFallback := func() { wakeOnce.Do(func() { close(wake) }) }
+	ch := make(chan v4LookupOutcome, len(arms))
+	for _, arm := range arms {
+		arm := arm
+		go func() {
+			if arm.delay > 0 {
+				timer := time.NewTimer(arm.delay)
+				select {
+				case <-raceCtx.Done():
+					timer.Stop()
+					ch <- v4LookupOutcome{usedDoH: arm.usedDoH, err: raceCtx.Err()}
+					return
+				case <-wake:
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+			ips, ttl, err := arm.fn(raceCtx)
+			if err != nil && !errors.Is(err, ExitNoV4) && !errors.Is(err, ExitNoName) {
+				triggerFallback()
+			}
+			ch <- v4LookupOutcome{ips: ips, ttl: ttl, usedDoH: arm.usedDoH, err: err}
+		}()
+	}
+	var lastErr error = FetchFailed
+	for range arms {
+		select {
+		case <-ctx.Done():
+			return nil, 0, false, ctx.Err()
+		case res := <-ch:
+			if res.err == nil && len(res.ips) > 0 {
+				cancel()
+				return res.ips, res.ttl, res.usedDoH, nil
+			}
+			if errors.Is(res.err, ExitNoV4) || errors.Is(res.err, ExitNoName) {
+				cancel()
+				return res.ips, res.ttl, res.usedDoH, res.err
+			}
+			if res.err != nil {
+				lastErr = res.err
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, 0, false, ctx.Err()
+	}
+	return nil, 0, false, lastErr
 }
 
 func (n Node) exitLookup(ctx context.Context, netw Network, remote bool, resolver string, qname dnsmessage.Name) ([]netip.Addr, error) {

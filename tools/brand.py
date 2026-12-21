@@ -22,6 +22,12 @@ if (BRAND['updateURL'] != 'https://github.com/sayrain/lanvia/releases/latest/dow
     or BRAND['updater']!='lanvia-update'):
     raise SystemExit('更新源、公钥或组件标识不匹配')
 
+if BRAND.get('codeSigningFingerprint') or BRAND.get('codeSigningCert'):
+    _fp = BRAND.get('codeSigningFingerprint', '')
+    _der = base64.b64decode(BRAND.get('codeSigningCert', ''), validate=True)
+    if not re.fullmatch(r'[0-9a-f]{40}', _fp) or hashlib.sha1(_der).hexdigest() != _fp:
+        raise SystemExit('代码签名公钥证书与指纹不匹配')
+
 def info():
     b = BRAND
     return dict(CFBundleName=b['product'], CFBundleDisplayName=b['product'],
@@ -36,7 +42,9 @@ def info():
                 LanviaUpdater=b['updater'], LanviaUpdateURL=b['updateURL'], LanviaRepositoryID=b['repositoryID'],
                 LanviaUpdateKey=b['updatePublicKey'], LanviaUpdatesEnabled=BUNDLE==b['bundleID'],
                 LanviaGuard=b['proxyGuard'], LanviaNetwork=b['network'],
-                LanviaHelper=BUNDLE+'.network', LanviaKeychain=BUNDLE+'.vault', LanviaScheme=b['scheme'])
+                LanviaHelper=BUNDLE+'.network', LanviaKeychain=BUNDLE+'.vault', LanviaScheme=b['scheme'],
+                LanviaCodeSigningFingerprint=b.get('codeSigningFingerprint', ''),
+                LanviaCodeSigningCert=b.get('codeSigningCert', ''))
 
 def size(path):
     buf = path.read_bytes()

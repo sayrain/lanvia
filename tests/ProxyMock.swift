@@ -30,4 +30,5 @@ final class NetworkSettings {
         return result.changed
     }
     func stillActive(_ lease:ProxyLease) -> Bool {lease.intact((try? read()) ?? [:])}
+    func cleanStale(port:Int) throws {}
 }

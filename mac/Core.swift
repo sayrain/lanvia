@@ -250,7 +250,12 @@ final class Core: ObservableObject {
     @Published var ready = false
     @Published var systemProxy = false
     @Published var proxyChanging = false
+    @Published var staleProxyPort = 0
+    @Published var certificateTrusted = true
+    @Published var certificateInstalling = false
+    var certificatePromptShown = false
     var proxyViaService = false
+    var proxyGuardSawListener = false
     var proxyGuard: ProxyControl?
     var proxyReleased: (() -> Void)?
     @Published var requestingTunnel = false
@@ -272,6 +277,7 @@ final class Core: ObservableObject {
     var qaDenyStorage=false
     #endif
     private var completions: [String: (Fields) -> Void] = [:]
+    private var draining = false
     private var stopping = false
     private var completion: (() -> Void)?
     var updated: (() -> Void)?
@@ -295,7 +301,7 @@ final class Core: ObservableObject {
     var isBusy: Bool { [.connected,.connecting,.otp].contains(phase) }
     var selected: String { policy.string("selected") }
     var readyToRestart:Bool {
-        ready && !stopping && completions.isEmpty && !recovery && !hasRecovery &&
+        ready && !stopping && !draining && !certificateInstalling && completions.isEmpty && !recovery && !hasRecovery &&
         !isBusy && busyJobs.isEmpty && !tun && !tunChanging && !systemProxy &&
         !proxyChanging && !state.bool("sysProxy") && !state.bool("sysProxyChanging") &&
         proxyGuard==nil && proxy.isEmpty && traffic.number("active")==0
@@ -357,8 +363,35 @@ final class Core: ObservableObject {
             releaseProxy { [weak self] in self?.stop(done) }
             return
         }
+        guard process.isRunning else { cachedMaster = nil; done(); return }
+        // 退出前强保证先通过 XPC 显式释放由后台服务托管的系统代理与 TUN，等待归还完成（最多 3.5 秒）后再关闭内核。
+        if !draining && !stopping && (state.bool("sysProxy") || tun) {
+            draining = true
+            let needProxy = state.bool("sysProxy")
+            let needTun = tun
+            var pending = (needProxy ? 1 : 0) + (needTun ? 1 : 0)
+            var finished = false
+            let proceed = { [weak self] in
+                guard !finished else { return }
+                finished = true
+                self?.finishStop(done)
+            }
+            let tick: (Fields) -> Void = { _ in
+                pending -= 1
+                if pending <= 0 { proceed() }
+            }
+            if needProxy { send("sysProxy", ["on": false], then: tick) }
+            if needTun { send("tun", ["on": false], then: tick) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { proceed() }
+            return
+        }
+        finishStop(done)
+    }
+    private func finishStop(_ done: @escaping () -> Void) {
+        draining = false
         cachedMaster = nil
         guard process.isRunning else { done(); return }
+        if stopping { return }
         stopping = true
         completion = done
         send("quit")
@@ -467,7 +500,8 @@ final class Core: ObservableObject {
                 inspectService(probeHealth: true)
                 firstState?()
             }
-            if proxy.isEmpty && proxyGuard != nil && !proxyChanging { releaseProxy() }
+            if !proxy.isEmpty { proxyGuardSawListener = true }
+            if proxy.isEmpty && proxyGuard != nil && !proxyChanging && proxyGuardSawListener { releaseProxy() }
             // 当用户启用「连上 VPN 自动开启网络接管」时，优先使用已就绪且健康的免密 TUN，否则开启系统代理。
             if !first && previousPhase != .connected && phase == .connected &&
                 preferences.bool("autoTakeover") && !networkActive && canToggleNetwork {

@@ -196,6 +196,14 @@ var splitPrefixes = func() []string {
 	return prefixes
 }()
 
+// networkRequirement 构造 XPC 对端代码签名要求：证书签名构建时锚定证书叶指纹，ad hoc 构建时锚定精确 CDHash。
+func networkRequirement(label, hash string) string {
+	if len(build.CertLeaf) == 40 {
+		return `identifier "` + label + `" and certificate leaf = H"` + build.CertLeaf + `"`
+	}
+	return `identifier "` + label + `" and cdhash H"` + hash + `"`
+}
+
 // Request 在后台服务已通过 SMAppService 一次性批准后直接经强签名 XPC 申请虚拟网卡。
 // ticket 可为空（免密模式）或为兼容旧调用传入 32 字节授权票据。
 func Request(hash string, ticket []byte) (Device, error) {
@@ -209,7 +217,7 @@ func Request(hash string, ticket []byte) (Device, error) {
 	}
 	label := build.BundleID + ".network"
 	service := C.CString(label)
-	req := C.CString(`identifier "` + label + `" and cdhash H"` + hash + `"`)
+	req := C.CString(networkRequirement(label, hash))
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
 	var connection C.lv_link
@@ -273,7 +281,7 @@ func RequestSystemProxy(hash string, port uint16) (SystemProxyLease, error) {
 	}
 	label := build.BundleID + ".network"
 	service := C.CString(label)
-	req := C.CString(`identifier "` + label + `" and cdhash H"` + hash + `"`)
+	req := C.CString(networkRequirement(label, hash))
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
 	var link C.lv_proxy_link
@@ -314,7 +322,7 @@ func IdentifyService(hash string) error {
 	}
 	label := build.BundleID + ".network"
 	service := C.CString(label)
-	req := C.CString(`identifier "` + label + `" and cdhash H"` + hash + `"`)
+	req := C.CString(networkRequirement(label, hash))
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
 	result := C.lv_identify(service, req)

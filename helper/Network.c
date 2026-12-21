@@ -56,6 +56,7 @@ typedef struct {
     CFStringRef service;
     CFDictionaryRef original;
     bool emptyConfig;
+    bool addedExceptions;
 } lv_proxy_record;
 
 static struct {
@@ -369,6 +370,11 @@ static unsigned collect_primary_services(SCDynamicStoreRef store, CFStringRef ou
     return n;
 }
 
+static CFArrayRef proxy_default_exceptions(void) {
+    const void *items[] = { CFSTR("127.0.0.1"), CFSTR("localhost"), CFSTR("*.local"), CFSTR("169.254/16") };
+    return CFArrayCreate(NULL, items, 4, &kCFTypeArrayCallBacks);
+}
+
 static bool proxy_restore_record(SCPreferencesRef prefs, const lv_proxy_record *rec, uint16_t port, bool *foreignChanged) {
     SCNetworkServiceRef svc = SCNetworkServiceCopy(prefs, rec->service);
     if (!svc) return false;
@@ -389,6 +395,14 @@ static bool proxy_restore_record(SCPreferencesRef prefs, const lv_proxy_record *
             if (prev) CFDictionarySetValue(next, ks[k], prev);
             else CFDictionaryRemoveValue(next, ks[k]);
         }
+    }
+    if (owned > 0 && rec->addedExceptions) {
+        CFTypeRef ex = CFDictionaryGetValue(next, CFSTR("ExceptionsList"));
+        CFArrayRef defaults = proxy_default_exceptions();
+        if (ex && defaults && CFEqual(ex, defaults)) {
+            CFDictionaryRemoveValue(next, CFSTR("ExceptionsList"));
+        }
+        if (defaults) CFRelease(defaults);
     }
     if (owned != 3 && foreignChanged) *foreignChanged = true;
     bool updated = false;
@@ -442,6 +456,16 @@ static enum lv_status proxy_apply_service(SCPreferencesRef prefs, CFStringRef se
     }
     CFRelease(cfOne);
     CFRelease(cfPort);
+    bool addedEx = false;
+    CFTypeRef curEx = cur ? CFDictionaryGetValue(cur, CFSTR("ExceptionsList")) : NULL;
+    if (!curEx || CFGetTypeID(curEx) != CFArrayGetTypeID() || CFArrayGetCount((CFArrayRef)curEx) == 0) {
+        CFArrayRef defaults = proxy_default_exceptions();
+        if (defaults) {
+            CFDictionarySetValue(next, CFSTR("ExceptionsList"), defaults);
+            CFRelease(defaults);
+            addedEx = true;
+        }
+    }
     bool ok = SCNetworkProtocolSetConfiguration(proto, next);
     CFRelease(next);
     CFRelease(proto);
@@ -452,6 +476,7 @@ static enum lv_status proxy_apply_service(SCPreferencesRef prefs, CFStringRef se
     outRec->service = (CFStringRef)CFRetain(serviceID);
     outRec->original = saved;
     outRec->emptyConfig = (cur == NULL);
+    outRec->addedExceptions = addedEx;
     return LV_OK;
 }
 

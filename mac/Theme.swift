@@ -385,17 +385,20 @@ struct IssueStrip:View {
     @EnvironmentObject var nav:Navigation
     @ViewState private var confirmRepair = false
     @ViewState private var confirmRecover = false
+    @ViewState private var confirmCleanStale = false
     var body:some View {
         let value = core.issue.isEmpty ? core.notice:core.issue
         let error = !core.issue.isEmpty || value==core.lastProbeWarning
         let needsRepair = core.canRepairService && (value == core.tunnelIssue || value.contains("修复服务"))
         let needsProxyRecover = core.hasRecovery && !core.systemProxy && (value == Message.text("proxy_recovery") || value == Message.text("proxy_journal"))
+        let needsCleanStale = core.staleProxyPort > 0 && !core.systemProxy && value == core.staleProxyMessage
+        let needsCertTrust = !core.certificateTrusted && CertificateTrust.available && value == core.certificatePromptMessage
         let inlineTunnel=nav.page == .settings && value==core.tunnelIssue &&
             (nav.settingsSearch.clean.isEmpty || nav.settingsSearch.clean.uppercased()=="TUN" || nav.settingsSearch.clean.contains("服务") || nav.settingsSearch.clean.contains("系统代理"))
         if !value.isEmpty && !inlineTunnel {
             let color = (error || needsRepair) ? Ink.amber : Ink.teal
             HStack(spacing:8) {
-                Image(systemName:(error || needsRepair) ? "exclamationmark.triangle":"checkmark.circle")
+                Image(systemName:(error || needsRepair) ? "exclamationmark.triangle":(needsCertTrust ? "checkmark.shield" : "checkmark.circle"))
                 Text(value).font(TypeScale.note.font).lineSpacing(2).fixedSize(horizontal:false,vertical:true)
                 Spacer(minLength:4)
                 if core.recovery {
@@ -408,6 +411,14 @@ struct IssueStrip:View {
                     Button("恢复系统代理…"){confirmRecover = true}
                         .buttonStyle(PrimaryButtonStyle(compact:true))
                         .disabled(core.proxyChanging)
+                } else if needsCleanStale {
+                    Button("清理代理残留…"){confirmCleanStale = true}
+                        .buttonStyle(PrimaryButtonStyle(compact:true))
+                        .disabled(core.proxyChanging || core.tunChanging)
+                } else if needsCertTrust {
+                    Button("安装签名证书…"){core.installCodeSigningCertificate()}
+                        .buttonStyle(PrimaryButtonStyle(compact:true))
+                        .disabled(core.certificateInstalling)
                 } else if error && (value==core.tunnelIssue || value==Message.text("proxy_conflict") || value==Message.text("proxy_failed")) && nav.page != .settings {
                     LinkButton("查看诊断"){nav.test(online:true)}
                 }
@@ -424,6 +435,10 @@ struct IssueStrip:View {
                 }
                 .confirmationDialog("仅恢复上次由 Lanvia 修改且保持不变的系统代理字段？",isPresented:$confirmRecover,titleVisibility:.visible) {
                     Button("恢复设置"){core.setSystemProxy(false,recover:true)}
+                    Button("取消",role:.cancel){}
+                }
+                .confirmationDialog("清理网卡上指向无人监听端口（127.0.0.1:\(core.staleProxyPort)）的系统代理残留？仅移除该失效端口的代理设置。",isPresented:$confirmCleanStale,titleVisibility:.visible) {
+                    Button("清理残留"){core.cleanStaleProxy()}
                     Button("取消",role:.cancel){}
                 }
         }
