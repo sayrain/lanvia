@@ -1,5 +1,12 @@
 # Lanvia（岚渡）更新记录
 
+## 0.10.5 · 2026-12-21 · 构建 18
+
+- **彻底根治后台网络服务注册/修复「错误 1」（切换为标准系统级 LaunchDaemon）**：
+  - 将后台网络服务从易受 macOS `SMAppService` BTM 历史 ad hoc `cdhash` 缓存死锁影响的注册方式，升级为标准系统级 `/Library/LaunchDaemons` + `/Library/PrivilegedHelperTools`（`root:wheel 0755`）并由 `launchctl bootstrap system` 引导加载。
+  - 安装或移除服务时自动清理可能残留的旧版 `SMAppService` 后台进程，绝不影响任何用户配置、订阅、分流规则、流量统计或钥匙串凭据。
+  - 配合 10 年期专属固定代码签名证书（`Lanvia Code Signing`）与固定 `certificate leaf` XPC 双向强校验：首次安装一次后，日常开关 TUN 与系统代理均免密秒切，后续同证书版本自动升级也无需重复修复或重装后台服务。
+
 ## 0.10.4 · 2026-12-21 · 构建 17
 
 - **修复应用签名证书安装「错误 1」**：移除经 `NSAppleScript` 子进程调用 `/usr/bin/security add-trusted-cert -d` 的实现，改为直接调用 Apple 原生 `Security.framework` 的 `SecTrustSettingsSetTrustSettings(.admin)`（限定 `kSecPolicyAppleCodeSigning` 策略），直接弹出 macOS 原生 Touch ID / 管理员密码框完成信任写入，彻底解决 macOS 15+ 子进程无交互授权会话被拒绝的问题。

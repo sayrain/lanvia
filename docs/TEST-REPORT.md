@@ -1,5 +1,16 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.5 发布验收记录
+
+2026-12-21 · 构建 18 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+
+在 0.10.4 基础上，彻底根治由 macOS `SMAppService` BTM 历史 ad hoc `cdhash` 缓存导致的「错误 1 / `-67050`」问题：
+
+- **标准系统级 LaunchDaemon 托管**：新增 `SystemDaemon` 管理 `/Library/PrivilegedHelperTools/local.lanvia.development.network`（`root:wheel 0755`）与 `/Library/LaunchDaemons/local.lanvia.development.network.plist`（`root:wheel 0644`），安装与卸载均先优雅清理旧版 `SMAppService` 后台进程且绝不触碰任何用户数据或钥匙串凭据；配合固定 `certificate leaf` XPC 双向强校验，彻底摆脱 BTM 缓存死锁，实现一次安装、后续升级永久免修免密。
+- **全量回归与线上验签**：双模式 `swiftc -typecheck`、`./toolchains/verify test`、11 项 `update-test`、`components-test`、`uninstall-test`、`release-check`、本机 `0.10.4 → 0.10.5` 自动升级验签及线上 `--online` 验签全部通过。
+
+---
+
 ## 0.10.4 发布验收记录
 
 2026-12-21 · 构建 17 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版

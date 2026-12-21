@@ -429,7 +429,7 @@ struct IssueStrip:View {
                 }
             }.foregroundStyle(color).padding(.horizontal,12).padding(.vertical,6)
                 .background(color.opacity(0.07),in:RoundedRectangle(cornerRadius:7))
-                .confirmationDialog("重新关联当前版本的后台网络服务？将注销旧服务并登记本版本，完成后 TUN 与系统代理均可恢复免密切换（macOS 可能要求确认一次）。",isPresented:$confirmRepair,titleVisibility:.visible) {
+                .confirmationDialog("重新安装并加载当前版本的后台网络服务？将更新系统守护进程（不会影响你的订阅、规则与 VPN 凭据），完成后 TUN 与系统代理均可免密切换。",isPresented:$confirmRepair,titleVisibility:.visible) {
                     Button("修复服务"){core.manageNetworkService(register:true,repair:true)}
                     Button("取消",role:.cancel){}
                 }

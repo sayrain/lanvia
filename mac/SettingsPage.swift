@@ -29,9 +29,9 @@ private enum Confirmation:String,Identifiable {
     var id:String {rawValue}
     var description:String {
         switch self {
-        case .register:return "允许 Lanvia 使用后台网络服务？服务仅在你开启 TUN 或系统代理时管理虚拟网卡、路由、DNS 与代理设置，设置完成后不会自动开启接管。"
-        case .repair:return "重新关联当前版本的后台网络服务？将注销旧服务并登记本版本，完成后 TUN 与系统代理均可恢复免密切换（macOS 可能要求确认一次）。"
-        case .unregister:return "移除 Lanvia 的后台网络服务？下次使用 TUN 或系统代理免密切换需重新授权。"
+        case .register:return "安装 Lanvia 系统级后台网络服务？首次安装需要管理员授权一次；安装后日常开关 TUN 与系统代理均免密秒切，后续同证书升级也无需重复授权，且不会自动开启接管。"
+        case .repair:return "重新安装并加载当前版本的后台网络服务？将更新系统守护进程（不会影响你的订阅、规则与 VPN 凭据），完成后 TUN 与系统代理均可免密切换。"
+        case .unregister:return "移除 Lanvia 的后台网络服务？将停用并删除系统守护进程（不会删除你的配置、订阅或 VPN 凭据）。下次使用 TUN 需重新安装。"
         case .previous:return "回到上一次保存的本机配置？当前配置将成为上一版。"
         case .undo:return "撤销上一次配置修改？流量记录、登录项和已清理的凭据无法撤销。"
         case .history:return "停用统计存储并清除已保存与当前的流量记录？以后仅在本次运行中统计。"

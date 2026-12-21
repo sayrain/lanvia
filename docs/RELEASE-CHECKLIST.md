@@ -1,8 +1,8 @@
 # Lanvia（岚渡）发布前检查
 
-0.10.4（构建 17）是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 正式证书签名版本。已升级至 0.10.2 / 0.10.3 的设备可直接自动更新至本版（0.10.1 及更早版本请先手动下载 DMG 安装）。应用与内嵌组件已统一由专属固定代码签名证书（`Lanvia Code Signing`）签名，尚未完成 Apple Developer ID 公证。请将下载完整性、更新链验证与发布者身份分开核对。
+0.10.5（构建 18）是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 正式证书签名版本。已升级至 0.10.2–0.10.4 的设备可直接自动更新至本版（0.10.1 及更早版本请先手动下载 DMG 安装）。应用与内嵌组件已统一由专属固定代码签名证书（`Lanvia Code Signing`）签名，后台网络服务升级为标准系统级 `/Library/LaunchDaemons` + `/Library/PrivilegedHelperTools`，尚未完成 Apple Developer ID 公证。请将下载完整性、更新链验证与发布者身份分开核对。
 
-## v0.10.4 已核对的本地项目
+## v0.10.5 已核对的本地项目
 
 - [x] 核对版本、构建号、API、前端包、App、CLI、内核、辅助进程、服务标识、用户目录和 `lanvia://`。保留可配置的开发标识。只读扫描没有发现原产品的更新、服务迁移、卸载、遥测或远端构建入口。
 - [x] 使用指定的 B 原版与 20 组菜单栏模板。核对原图散列、尺寸、模板标志、映射、字体许可、安装卷与应用资源。未收录其他图稿。

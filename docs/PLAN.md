@@ -1,6 +1,6 @@
 # Lanvia（岚渡）六阶段记录
 
-2026-12-21 · 0.10.4（构建 17）· 交付 Apple Silicon 专属固定代码签名证书正式版及对应源码，采用 Apple 原生 Security.framework 信任安装并修复 SMAppService EPERM 引导与自动更新后非破坏性只读探测。使用本版时请以[当前规则](USAGE.md)为准。
+2026-12-21 · 0.10.5（构建 18）· 交付 Apple Silicon 专属固定代码签名证书正式版及对应源码，将后台网络服务升级为标准系统级 LaunchDaemon（/Library/LaunchDaemons + /Library/PrivilegedHelperTools），彻底摆脱 macOS SMAppService BTM 历史 ad hoc 缓存死锁。使用本版时请以[当前规则](USAGE.md)为准。
 
 |阶段|已完成和验证|边界与剩余事项|
 |---|---|---|

@@ -50,13 +50,16 @@ if busy {stop("请先从 Lanvia 菜单栏退出。")}
 guard !manager.fileExists(atPath:journal.path) else {stop("有尚未恢复的系统代理记录。请在 Lanvia 设置中恢复后重试。")}
 guard app.path==app.resolvingSymlinksInPath().path,folder.path==folder.resolvingSymlinksInPath().path else {stop("拒绝处理符号链接。")}
 var fingerprint=stat()
+let certLeaf = (brand["codeSigningFingerprint"] as? String ?? "").lowercased()
+let validCode: Bool = check("/usr/bin/codesign",["--verify","--strict","--deep","-R=identifier \""+identity+"\"",app.path])==0
+    || (certLeaf.utf8.count == 40 && check("/usr/bin/codesign",["--verify","--strict","--deep","-R=identifier \""+identity+"\" and certificate leaf = H\""+certLeaf+"\"",app.path])==0)
 guard lstat(app.path,&fingerprint)==0, fingerprint.st_mode&S_IFMT==S_IFDIR,
       let bundle=Bundle(url:app),bundle.bundleIdentifier==identity,
       bundle.object(forInfoDictionaryKey:"CFBundleExecutable") as? String=="Lanvia",
       bundle.object(forInfoDictionaryKey:"LanviaHelper") as? String==identity+".network",
       bundle.object(forInfoDictionaryKey:"LanviaCore") as? String=="lanvia-core",
       bundle.object(forInfoDictionaryKey:"LanviaKeychain") as? String==identity+".vault",
-      check("/usr/bin/codesign",["--verify","--strict","--deep","-R=identifier \""+identity+"\"",app.path])==0
+      validCode
 else {stop("没有找到签名及标识匹配的 Lanvia.app，未做修改。")}
 #if !LANVIA_UNINSTALL_QA
 if check("/bin/launchctl",["print","system/"+identity+".network"])==0 {
