@@ -1,5 +1,10 @@
 # Lanvia（岚渡）更新记录
 
+## 0.10.4 · 2026-12-21 · 构建 17
+
+- **修复应用签名证书安装「错误 1」**：移除经 `NSAppleScript` 子进程调用 `/usr/bin/security add-trusted-cert -d` 的实现，改为直接调用 Apple 原生 `Security.framework` 的 `SecTrustSettingsSetTrustSettings(.admin)`（限定 `kSecPolicyAppleCodeSigning` 策略），直接弹出 macOS 原生 Touch ID / 管理员密码框完成信任写入，彻底解决 macOS 15+ 子进程无交互授权会话被拒绝的问题。
+- **修复后台网络服务注册/修复「错误 1」**：正确识别 `SMAppService` 返回的 `NSPOSIXErrorDomain` `EPERM`（`Operation not permitted`）并自动引导至「系统设置 → 通用 → 登录项与扩展」；自动更新站稳后仅做只读健康探测，不再在后台擅自卸载已有服务；手动修复注销后增加 350ms 状态同步缓冲。
+
 ## 0.10.3 · 2026-12-21 · 构建 16
 
 - **正式启用固定代码签名证书（升级永久免重复授权）**：

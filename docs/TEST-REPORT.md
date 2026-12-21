@@ -1,5 +1,17 @@
 # Lanvia（岚渡）验收记录
 
+## 0.10.4 发布验收记录
+
+2026-12-21 · 构建 17 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+
+在 0.10.3 固定证书签名版基础上，针对实机反馈完成两项关键修复并全量回归：
+
+- **证书信任原生安装修复**：`CertificateTrust.install()` 切换为 `SecItemAdd` + `SecTrustSettingsSetTrustSettings(.admin)`（限定 `kSecPolicyAppleCodeSigning`），彻底消除 macOS 15+ 经 `NSAppleScript` 调 `security` 子进程缺少 GUI 授权会话返回错误 1 的问题。
+- **后台网络服务 EPERM 识别与非破坏性探测**：`onApplicationUpdated()` 改为只读探测不擅自卸载；`manageNetworkService()` 识别 `NSPOSIXErrorDomain` `EPERM (1)` 自动引导至「登录项与扩展」，注销后等待 350ms 缓冲再登记。
+- **全量回归与线上验签**：双模式 `swiftc -typecheck`、`./toolchains/verify test`、11 项 `update-test`、`components-test`、`release-check`、本机 `0.10.2 → 0.10.4` 实机升级验签及线上 `--online` 验签全部通过。
+
+---
+
 ## 0.10.3 发布验收记录
 
 2026-12-21 · 构建 16 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版

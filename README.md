@@ -1,16 +1,16 @@
-# Lanvia（岚渡）0.10.3
+# Lanvia（岚渡）0.10.4
 
 ![叠岚原版图标](assets/App/Lanvia.iconset/icon_32x32@2x.png)
 
 Apple Silicon 版 macOS 原生网络客户端。日常按本地规则与订阅智能分流国内外网站与局域网，外出需要访问公司内网时手动连接企业 VPN，连接后自动让公司网络范围与网关授权范围走企业隧道。首页直观呈现「系统代理」与「TUN」双接管开关与四路网络协同状态。
 
-**[下载 macOS ARM64 安装包](https://github.com/sayrain/lanvia/releases/download/v0.10.3/Lanvia-0.10.3-arm64.dmg)**　·　[版本说明、源码和校验值](https://github.com/sayrain/lanvia/releases/tag/v0.10.3)
+**[下载 macOS ARM64 安装包](https://github.com/sayrain/lanvia/releases/download/v0.10.4/Lanvia-0.10.4-arm64.dmg)**　·　[版本说明、源码和校验值](https://github.com/sayrain/lanvia/releases/tag/v0.10.4)
 
-适用于 macOS 15 及以上的 Apple Silicon Mac。自 0.10.3 起使用专属固定代码签名证书（`Lanvia Code Signing`，尚未接入 Apple Developer ID 公证）；首次在应用内「设置 → 通用 → 应用签名证书」完成一次管理员授权信任后，后续每次升级钥匙串与后台网络服务均免重复授权。
+适用于 macOS 15 及以上的 Apple Silicon Mac。自 0.10.3 起使用专属固定代码签名证书（`Lanvia Code Signing`，尚未接入 Apple Developer ID 公证）；首次在应用内「设置 → 通用 → 应用签名证书」通过系统原生授权框完成一次信任后，后续每次升级钥匙串与后台网络服务均免重复授权。
 
-**0.9.2 起支持[启动自动更新](docs/UPDATES.md)。** 已安装 0.10.2 的用户可直接检查并自动升级到 0.10.3（若本机为 0.10.1 或更早版本，请先手动升级一次）。启动后默认检查本仓库正式版本，验签通过后在空闲时自动安装并重启，可在设置中关闭，不收集遥测。
+**0.9.2 起支持[启动自动更新](docs/UPDATES.md)。** 已安装 0.10.2 / 0.10.3 的用户可直接检查并自动升级到 0.10.4（若本机为 0.10.1 或更早版本，请先手动升级一次）。启动后默认检查本仓库正式版本，验签通过后在空闲时自动安装并重启，可在设置中关闭，不收集遥测。
 
-**0.10.3 · 构建 16**　首个采用专属固定代码签名证书签发的正式版本，XPC 后台网络服务与钥匙串访问全面绑定固定证书身份，彻底消除升级后反复授权与服务失配；完整继承 0.10.2 全生命周期防断网自愈、独立 `ProxyGuard` 加固与出口 IPv4 DNS 并发竞速能力。
+**0.10.4 · 构建 17**　专属固定代码签名证书正式版：改用 Apple 原生 `SecTrustSettingsSetTrustSettings` 修复证书安装「错误 1」，修复 `SMAppService` 注册/修复遇到 `EPERM (1)` 时的自动引导并取消自动更新后台擅自卸载服务。
 
 ## 国外网站走哪个节点
 

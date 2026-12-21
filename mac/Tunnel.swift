@@ -158,21 +158,11 @@ extension Core {
         #endif
     }
 
-    /// 自动更新重启站稳后调用：若后台网络服务已启用但签名与新版本不一致，自动触发一次重新关联刷新。
+    /// 自动更新重启站稳后仅执行只读健康探测，绝不擅自卸载已登记的后台服务。
+    /// 若确实检测到旧版签名失配，将通过顶部横幅与设置页引导用户按需一键修复；固定证书版升级后可无缝免修通过。
     func onApplicationUpdated() {
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
-        inspectService()
-        guard ready, serviceState == "enabled", !tun, !tunChanging, !state.bool("sysProxy"), !proxyChanging, !networkServiceChanging else {
-            return
-        }
-        guard (try? Component.network.verifiedURL()) != nil else { return }
-        send("serviceCheck", ["digest": Component.network.digest]) { [weak self] reply in
-            guard let self else { return }
-            let code = reply.string("error")
-            if code == "tun_identity" {
-                self.manageNetworkService(register: true, repair: true)
-            }
-        }
+        inspectService(probeHealth: true)
         #endif
     }
 
@@ -207,8 +197,13 @@ extension Core {
         Task { @MainActor in
             defer {networkServiceChanging=false}
             do {
-                // Wait for launchd to finish unregistering before a confirmed repair.
-                if repair || !register {try await daemon.unregister()}
+                // 等待 launchd / backgroundtaskmanagementd 完成注销与状态同步，再重新登记。
+                if repair || !register {
+                    try await daemon.unregister()
+                    if register {
+                        try? await Task.sleep(for: .milliseconds(350))
+                    }
+                }
                 if register {try daemon.register()}
                 inspectService()
                 if register && serviceState=="approval" {openLoginItems()}
@@ -222,8 +217,11 @@ extension Core {
             } catch {
                 inspectService()
                 let error=error as NSError
-                if register && serviceState=="approval" {
-                    notice=serviceSummary
+                let needsApproval = (error.domain == SMAppServiceErrorDomain && error.code == Int(kSMErrorLaunchDeniedByUser))
+                    || (error.domain == NSPOSIXErrorDomain && error.code == Int(EPERM))
+                if register && (serviceState=="approval" || needsApproval) {
+                    if serviceState == "absent" { serviceState = "approval" }
+                    notice=NetworkSetup.summary("approval")
                     openLoginItems()
                 } else if register && serviceState=="enabled" && error.domain==SMAppServiceErrorDomain && error.code==Int(kSMErrorAlreadyRegistered) {
                     clearTunnelFailure()
@@ -312,6 +310,15 @@ enum NetworkSetup {
     static func repairable(_ code:String)->Bool {["tun_identity","tun_service_down"].contains(code)}
     static func error(_ e:NSError,register:Bool)->String {
         let action=register ? "设置":"移除"
+        if e.domain == NSPOSIXErrorDomain {
+            switch e.code {
+            case Int(EPERM):
+                return register ? summary("approval") : "系统暂不允许移除后台网络服务，请到「系统设置 → 通用 → 登录项与扩展」关闭 Lanvia 后重试。"
+            case Int(ENOENT):
+                return register ? summary("missing") : "后台网络服务已移除。"
+            default: break
+            }
+        }
         if e.domain==SMAppServiceErrorDomain {
             switch e.code {
             case Int(kSMErrorLaunchDeniedByUser):return summary("approval")
