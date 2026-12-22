@@ -1,5 +1,17 @@
 # Lanvia（岚渡）验收记录
 
+## 0.12.0 发布验收记录
+
+2026-12-22 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版
+
+在 0.10.9 基础上，完成系统代理事务化恢复与防断网闭环、企业 VPN 认证与凭据保护加固、WireGuard 导入严格校验及跨语言回归验证：
+
+- **系统代理与防断网自愈验证**：C 层 `proxy_txn.c` 全分支故障注入（含持久化与运行态 `__SCOPED__` 一致性核查）、真实匿名 XPC 跨语言测试 `TestSysProxy*`（20 轮 `-race` 零竞态）、Swift 原生 `--offline-routes` 手动清理 A–H 场景与设置页入口/重复帧/重新激活回归全部通过，并完成全套隔离错误注入反向验证。
+- **企业 VPN 认证与凭据存储验证**：连续多轮 `--offline-auth`（60ms / 0ms 无验证码、动态口令、短信验证码、重新认证回执到状态帧确定性窗口非短路双验证、原子凭据替换与旧钥匙串清理分离）全部通过。
+- **全量构建、签名与更新链验收**：`./toolchains/verify test`、`./toolchains/verify build`、`components-test`、`uninstall-test`、`update-test`、`deliver.py`、`package_update.py`、`release_files.py`（严格 7 个公开附件）与 `verify-update` 校验全部通过。
+
+---
+
 ## 0.10.9 发布验收记录
 
 2026-12-21 · 构建 22 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书签名版

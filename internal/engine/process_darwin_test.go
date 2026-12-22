@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -85,9 +86,14 @@ func TestSocketIdentity(t *testing.T) {
 					t.Fatal(err)
 				}
 				dst := netip.MustParseAddrPort(endpoint)
-				found := processName(src, dst, network)
+				found, foundPath := processIdentity(src, dst, network)
 				if !strings.HasPrefix(found, "engine.test") {
 					t.Fatalf("child process lookup failed %q", found)
+				}
+				wantPath, _ := filepath.EvalSymlinks(exe)
+				gotPath, _ := filepath.EvalSymlinks(foundPath)
+				if foundPath == "" || !strings.HasPrefix(foundPath, "/") || (wantPath != "" && gotPath != wantPath) {
+					t.Fatalf("child process path mismatch: got %q want %q", foundPath, exe)
 				}
 				before := time.Now()
 				for range 50 {

@@ -257,3 +257,125 @@ func TestDeliveredCodeManualResendAndCooldown(t *testing.T) {
 		})
 	}
 }
+
+func TestSubmitBlockedWhileResendingAndResetIdle(t *testing.T) {
+	s := startPortal(t, "sms-resend")
+	m := manager(t)
+	begin(t, m, s, false)
+	ch := await(t, m, "otp")
+
+	// 模拟网关重发请求在途：并发调用 Submit 必须被 Busy 互斥拦截，避免与重发竞争会话状态。
+	gate := make(chan struct{})
+	release := make(chan struct{})
+	m.mu.Lock()
+	m.run.resend = func(context.Context) error {
+		close(gate)
+		<-release
+		return nil
+	}
+	m.mu.Unlock()
+
+	resendDone := make(chan error, 1)
+	go func() { resendDone <- m.Resend(t.Context(), ch.Challenge) }()
+	<-gate
+	if err := m.Submit(ch.Challenge, correctCode); err != Busy {
+		t.Fatalf("重发期间提交验证码应返回 Busy，实际 %v", err)
+	}
+	close(release)
+	if err := <-resendDone; err != nil {
+		t.Fatalf("重发应正常完成，实际 %v", err)
+	}
+	if err := m.Submit(ch.Challenge, correctCode); err != nil {
+		t.Fatalf("重发结束后提交应放行，实际 %v", err)
+	}
+	await(t, m, "connected")
+	if got := m.ActiveUsername(); got != user {
+		t.Fatalf("ActiveUsername = %q, want %q", got, user)
+	}
+	// 连接中调用 ResetIdle 不得影响活跃连接。
+	m.ResetIdle()
+	if st, link := m.Snapshot(); st.Phase != "connected" || link == nil {
+		t.Fatalf("ResetIdle 不得影响已连接会话: %+v", st)
+	}
+	m.Disconnect()
+
+	// 使用独立模拟网关与管理器验证：测试登录通过后处于空闲态且残留 Verified/Profile；调用 ResetIdle 必须清空残留。
+	s2 := startPortal(t, "sms")
+	m2 := manager(t)
+	begin(t, m2, s2, true)
+	ch2 := await(t, m2, "otp")
+	if err := m2.Submit(ch2.Challenge, correctCode); err != nil {
+		t.Fatal(err)
+	}
+	verified := await(t, m2, "off")
+	if !verified.Verified || verified.Profile == "" {
+		t.Fatalf("预期测试登录通过，实际 %+v", verified)
+	}
+	m2.ResetIdle()
+	cleaned, _ := m2.Snapshot()
+	if cleaned.Phase != "off" || cleaned.Profile != "" || cleaned.Verified || cleaned.Failure != "" || cleaned.AuthIssue != nil {
+		t.Fatalf("ResetIdle 未清空空闲残留状态: %+v", cleaned)
+	}
+}
+
+// 回归验证 P2-05：取消登录 / Disconnect 时，正在执行中的短信重发请求必须随登录会话立即取消，
+// 绝不在后台继续挂起到超时，且不会影响后续新建会话。
+func TestCancelLoginCancelsInflightSMSResend(t *testing.T) {
+	s := startPortal(t, "sms-resend")
+	m := manager(t)
+	begin(t, m, s, false)
+	ch := await(t, m, "otp")
+
+	entered := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	m.mu.Lock()
+	m.run.resend = func(rctx context.Context) error {
+		close(entered)
+		select {
+		case <-rctx.Done():
+			close(ctxCanceled)
+			return rctx.Err()
+		case <-time.After(5 * time.Second):
+			return nil
+		}
+	}
+	m.mu.Unlock()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- m.Resend(t.Context(), ch.Challenge) }()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("重发请求未启动")
+	}
+
+	start := time.Now()
+	m.Disconnect()
+
+	select {
+	case <-ctxCanceled:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("取消登录后在途短信重发请求未被同步取消")
+	}
+	select {
+	case err := <-errCh:
+		if err != Stale {
+			t.Fatalf("取消登录后重发应返回 Stale，实际 %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("取消登录后 Resend goroutine 未及时退出")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("取消传播耗时过长: %v", elapsed)
+	}
+
+	// 启动新会话：确认旧取消的重发绝不污染新会话状态与冷却时间。
+	sNew := startPortal(t, "sms-resend")
+	begin(t, m, sNew, false)
+	chNew := await(t, m, "otp")
+	if err := m.Resend(t.Context(), chNew.Challenge); err != nil {
+		t.Fatalf("新会话重发不应受旧会话影响: %v", err)
+	}
+	m.Disconnect()
+}

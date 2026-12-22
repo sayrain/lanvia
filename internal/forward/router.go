@@ -92,7 +92,7 @@ func (r *Router) Install(p *Plan) {
 		if old != nil && old.BlockProxyIPv6 != p.BlockProxyIPv6 && e.Exit == "PROXY" {
 			return true
 		}
-		d := policy.Destination{Host: e.Host, Port: e.Port, Network: e.Network, Process: e.Process}
+		d := policy.Destination{Host: e.Host, Port: e.Port, Network: e.Network, Process: e.Process, ProcessPath: e.ProcessPath}
 		ip, _ := netip.ParseAddr(e.IP)
 		if d.Host == "" {
 			d.IP = ip
@@ -308,21 +308,42 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 		if len(choices) == 0 {
 			return "", nil, Unavailable
 		}
-		// A direct first member must not send the name to a later proxy.
-		node, ok := plan.Index.Nodes[choices[0]]
-		if !ok {
-			return "", nil, Unavailable
-		}
+		// 仅尝试位于任意非代理成员（如 DIRECT）之前的代理节点；第一候选为 DIRECT 时绝不发往后续代理。
 		safe := plan.Network
 		safe.Self = r.self
-		ips, err := node.ResolveVia(ctx, safe, plan.Remote[node.Feed], lookup)
-		return node.ID, ips, err
+		var lastErr error = Unavailable
+		var tried bool
+		for _, id := range choices {
+			node, ok := plan.Index.Nodes[id]
+			if !ok {
+				break
+			}
+			tried = true
+			ips, err := node.ResolveVia(ctx, safe, plan.Remote[node.Feed], lookup)
+			if err == nil && len(ips) > 0 {
+				return node.ID, ips, nil
+			}
+			if errors.Is(err, catalog.ExitNoName) || errors.Is(err, catalog.ExitNoV4) {
+				return node.ID, nil, err
+			}
+			lastErr = err
+			if ctx.Err() != nil {
+				return "", nil, ctx.Err()
+			}
+		}
+		if !tried {
+			return "", nil, Unavailable
+		}
+		return "", nil, lastErr
 	}
 	if trace != nil {
 		trace.Decision = result
 	}
 	var exitResolvedNode string
 	var exitResolvedIPs []netip.Addr
+	var exitResolvedNoName bool
+	var exitResolvedNoV4 bool
+	var exitResolveFailed bool
 	if result.NeedsIP {
 		// Only a reached IP rule without no-resolve may ask for DNS. A
 		// hostname already claimed by the VPN never enters this branch.
@@ -331,12 +352,18 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 		if len(servers) == 0 && result.Target != policy.Direct && result.Target != policy.Block && result.Target != policy.Enterprise {
 			exitResolvedNode, ips, err = resolveExit(result.Target)
 			exitResolvedIPs = ips
-			// 仅当目标非公网域名、当前完全未配置代理节点或远端公网 DNS 明确返回 NXDOMAIN（可能为内网域）时，
-			// 才回退本机物理 DNS；若代理节点存在但屏蔽 53/443、超时或不支持 UDP，绝不把公网域名泄漏给本机 ISP DNS。
+			exitResolvedNoName = errors.Is(err, catalog.ExitNoName)
+			exitResolvedNoV4 = errors.Is(err, catalog.ExitNoV4)
+			exitResolveFailed = err != nil || len(ips) == 0
+			// 仅当目标非公网域名或当前完全未配置代理节点时才回退本机物理 DNS；
+			// 公网域名在出口 DNS 返回 NXDOMAIN、无 A 记录、超时或解析失败时一律不回退物理 DNS，防止 DNS 泄漏。
 			noProxyConfigured := len(plan.Index.Nodes) == 0 && errors.Is(err, Unavailable)
-			if (err != nil || len(ips) == 0) && (!catalog.PublicName(d.Host) || errors.Is(err, catalog.ExitNoName) || noProxyConfigured) {
+			if (err != nil || len(ips) == 0) && (!catalog.PublicName(d.Host) || noProxyConfigured) {
 				exitResolvedNode = ""
 				exitResolvedIPs = nil
+				exitResolvedNoName = false
+				exitResolvedNoV4 = false
+				exitResolveFailed = false
 				ips, err = resolve()
 			}
 		} else {
@@ -365,10 +392,68 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 	if result.Target == policy.Block {
 		return nil, Blocked
 	}
+	logicalChoices := plan.Index.CandidatesFor(result.Target, "tcp")
 	choices := plan.Index.CandidatesFor(result.Target, d.Network)
 	if len(choices) == 0 {
 		return nil, Unavailable
 	}
+	// 判断用户/策略的首要意图是否为直连（显式 DIRECT 规则、手选 DIRECT 或策略组首位即 DIRECT）。
+	// 当逻辑首位为代理节点时，严禁因出口 DNS 失败、严格 IPv4 策略或前方代理不支持 UDP 而静默滑落至组内后置 DIRECT 导致本机 DNS 与真实 IP 泄漏。
+	explicitDirect := result.Target == policy.Direct || (len(logicalChoices) > 0 && logicalChoices[0] == policy.Direct)
+	hasAnyProxyCandidate := false
+	hasOnlyRemoteOrPublicProxy := false
+	for _, id := range choices {
+		if n, ok := plan.Index.Nodes[id]; ok {
+			hasAnyProxyCandidate = true
+			if plan.Remote[n.Feed] || catalog.PublicName(n.Server) {
+				hasOnlyRemoteOrPublicProxy = true
+			} else {
+				hasOnlyRemoteOrPublicProxy = false
+				break
+			}
+		}
+	}
+	if !explicitDirect && result.Target != policy.Enterprise {
+		if exitResolvedNoName && d.Host != "" && catalog.PublicName(d.Host) {
+			if !hasAnyProxyCandidate || (plan.BlockProxyIPv6 && hasOnlyRemoteOrPublicProxy) {
+				return nil, Blocked
+			}
+		}
+		if plan.BlockProxyIPv6 && exitResolvedNoV4 && d.Host != "" && catalog.PublicName(d.Host) {
+			if !hasAnyProxyCandidate || hasOnlyRemoteOrPublicProxy {
+				return nil, Blocked
+			}
+		}
+		if plan.BlockProxyIPv6 && len(exitResolvedIPs) > 0 {
+			hasV4 := false
+			for _, candidate := range exitResolvedIPs {
+				if candidate.Unmap().Is4() {
+					hasV4 = true
+					break
+				}
+			}
+			if !hasV4 && (!hasAnyProxyCandidate || hasOnlyRemoteOrPublicProxy) {
+				return nil, Blocked
+			}
+		}
+	}
+	// 检查是否存在排在 DIRECT 之前、且在 UDP 过滤中被剔除的代理节点，或此前公网出口预解析已失败。
+	udpProxyFilteredBeforeDirect := false
+	if d.Network == "udp" && !explicitDirect {
+		for _, id := range logicalChoices {
+			if id == policy.Direct {
+				break
+			}
+			if n, ok := plan.Index.Nodes[id]; ok && !n.UDP {
+				udpProxyFilteredBeforeDirect = true
+				break
+			}
+		}
+	}
+	// 当关闭代理 IPv6 且前方代理节点因严格 IPv4 出口解析不可用被跳过、或 UDP 因前方代理不支持 UDP 被过滤、
+	// 或公网代理出口预解析失败时，允许尝试组内其他可用代理节点，但绝不允许滑落至后续 DIRECT 候选。
+	strictV4Skipped := (!explicitDirect && udpProxyFilteredBeforeDirect) ||
+		(!explicitDirect && exitResolveFailed && d.Host != "" && catalog.PublicName(d.Host))
 	for _, target := range choices {
 		if ctx.Err() != nil {
 			return nil, Unavailable
@@ -425,6 +510,9 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 				return nil, Unavailable
 			}
 		case policy.Direct:
+			if strictV4Skipped {
+				continue
+			}
 			if trace != nil {
 				trace.Method = "system"
 				if len(servers) > 0 {
@@ -489,11 +577,18 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 				} else {
 					var v4 netip.Addr
 					if exitResolvedNode == n.ID {
+						if exitResolvedNoName {
+							return nil, Blocked
+						}
 						for _, candidate := range exitResolvedIPs {
 							if candidate = candidate.Unmap(); candidate.Is4() {
 								v4 = candidate
 								break
 							}
+						}
+						if !v4.IsValid() && len(exitResolvedIPs) > 0 {
+							// 出口 DNS 预解析已确认仅有非 IPv4 记录（无 A 记录），直接阻断且不再重复查询。
+							return nil, Blocked
 						}
 					}
 					if !v4.IsValid() {
@@ -502,8 +597,16 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 						if errors.Is(rerr, catalog.ExitNoV4) || errors.Is(rerr, catalog.ExitNoName) {
 							return nil, Blocked
 						}
-						if rerr != nil && ctx.Err() != nil {
-							return nil, Unavailable
+						if rerr != nil {
+							if ctx.Err() != nil {
+								return nil, Unavailable
+							}
+							// 对远程订阅或公网节点，关闭代理 IPv6 时严格锁定 IPv4 出口：解析失败绝不透传域名，
+							// 改为尝试下一代理节点，且禁止滑落至后续 DIRECT 候选；本机/内网私有代理允许由其自行解析。
+							if plan.Remote[feed] || catalog.PublicName(n.Server) {
+								strictV4Skipped = true
+								continue
+							}
 						}
 					}
 					if v4.IsValid() {
@@ -612,8 +715,8 @@ func (r *Router) resolveExitV4(ctx context.Context, plan *Plan, n catalog.Node, 
 			case errors.Is(err, catalog.ExitNoV4), errors.Is(err, catalog.ExitNoName):
 				cacheFor = 60
 			default:
-				// 节点屏蔽 1.1.1.1 / 8.8.8.8 时短冷却 30s，避免每次建连重复等待解析超时。
-				cacheFor = 30
+				// 临时解析失败仅短冷却 3s，避免网络抖动长时间阻断 IPv4 出口。
+				cacheFor = 3
 			}
 			if r.v4Cache == nil {
 				r.v4Cache = make(map[string]exitV4Entry, 64)

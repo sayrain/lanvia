@@ -15,7 +15,7 @@ import (
 
 const MTU = 1400
 
-type LookupProcess func(source, destination netip.AddrPort, network string) string
+type LookupProcess func(source, destination netip.AddrPort, network string) (string, string)
 
 type Stack struct {
 	link      *mipstack.Stack
@@ -93,7 +93,7 @@ func (s *Stack) destination(flow mipstack.ForwarderFlow, network string) (policy
 		d.Host = name
 	}
 	if s.process != nil {
-		d.Process = s.process(flow.Source, flow.Destination, network)
+		d.Process, d.ProcessPath = s.process(flow.Source, flow.Destination, network)
 	}
 	return d, nil
 }

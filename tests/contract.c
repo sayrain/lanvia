@@ -27,13 +27,14 @@ int main(void) {
         count++;
     }
     const uint64_t ports[]={0,80,1023,1024,7890,65535,65536};
-    for (unsigned v=0; v<3; v++) for(unsigned op=5; op<9; op++)
+    for (unsigned v=0; v<3; v++) for(unsigned op=5; op<10; op++)
     for (unsigned active=0; active<2; active++) for(unsigned mask=0; mask<4; mask++)
     for (size_t pi=0; pi<sizeof(ports)/sizeof(ports[0]); pi++) {
         bool owner=mask&1, console=mask&2;
         uint64_t port=ports[pi];
         bool want = v==1 && ((op==LV_PROXY_ENABLE && !active && console && port>=1024 && port<=65535)
-            || (op==LV_PROXY_RESTORE && active && owner));
+            || (op==LV_PROXY_RESTORE && active && owner)
+            || (op==LV_PROXY_RECOVER && !active && console));
         assert((lv_proxy_allowed(v,op,active,owner,console,port)==LV_OK)==want);
         count++;
     }

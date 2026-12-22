@@ -39,6 +39,7 @@ struct ProbeReport {
         case "probe_certificate":return ("证书异常","证书验证失败。请核对系统时间，并请服务商检查证书有效期、域名和信任链。")
         case "probe_tls":return ("TLS 失败","未完成 TLS 握手。请核对节点端口及 TLS 设置。")
         case "probe_websocket":return ("WS 失败","WebSocket 握手失败，请核对路径和主机名。")
+        case "probe_status":return ("响应异常","目标未返回预期 HTTP 204（可能被跳转、劫持或要求认证），请检查节点或切换其他节点。")
         case "invalid_node":return ("节点已变更","请刷新节点列表后重试。")
         default:return ("不可达","请检查网络或更换节点后重试。")
         }
@@ -316,16 +317,53 @@ struct Quota {
         }
     }
     func clearMessages() {issue=""; notice=""}
-    /// 一键复制终端代理环境变量（参考 Clash 经典 export 命令）。
-    func copyShellProxy() {
-        let endpoint = proxy.isEmpty ? "127.0.0.1:\(preferences.number("port") > 0 ? preferences.number("port") : 7890)" : proxy
-        let command = "export https_proxy=http://\(endpoint) http_proxy=http://\(endpoint) all_proxy=socks5://\(endpoint)"
+}
+
+/// 可替换剪贴板写入接口，将终端代理命令生成、写入行为与系统全局剪贴板解耦，便于离线测试且不触碰用户剪贴板。
+protocol ClipboardWriter {
+    @discardableResult
+    func write(_ text: String) -> Bool
+}
+
+struct SystemClipboard: ClipboardWriter {
+    @discardableResult
+    func write(_ text: String) -> Bool {
         let board = NSPasteboard.general
         board.clearContents()
-        board.setString(command, forType: .string)
-        notice = proxy.isEmpty
-            ? "已复制终端代理命令（默认 \(endpoint)，请先开启系统代理）。"
+        return board.setString(text, forType: .string)
+    }
+}
+
+@MainActor extension Core {
+    /// 计算当前应复制的终端代理命令；仅在监听活跃或配置了固定端口时返回非空命令。
+    func shellProxyCommand() -> (command: String?, notice: String) {
+        let configuredPort = preferences.number("port")
+        let endpoint: String
+        if !proxy.isEmpty {
+            endpoint = proxy
+        } else if configuredPort > 0 {
+            endpoint = "127.0.0.1:\(configuredPort)"
+        } else {
+            return (nil, "当前使用自动分配端口且系统代理未开启。请先开启系统代理，或在设置中指定固定端口后再复制。")
+        }
+        let command = "export https_proxy=http://\(endpoint) http_proxy=http://\(endpoint) all_proxy=socks5://\(endpoint)"
+        let tip = proxy.isEmpty
+            ? "已复制固定端口代理命令（\(endpoint)，请先开启系统代理使监听生效）。"
             : "已复制终端代理命令（\(endpoint)）。"
+        return (command, tip)
+    }
+    /// 一键复制终端代理环境变量：仅在监听已启动或用户显式配置了固定端口时写入剪贴板，避免自动端口未启动时复制失效地址。
+    func copyShellProxy(using writer: ClipboardWriter = SystemClipboard()) {
+        let result = shellProxyCommand()
+        guard let command = result.command else {
+            notice = result.notice
+            return
+        }
+        if writer.write(command) {
+            notice = result.notice
+        } else {
+            issue = "写入剪贴板失败，请重试。"
+        }
     }
     /// 一键关闭全部活跃连接（切换节点或修改规则后立即生效）。
     func closeAllConnections() {

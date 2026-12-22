@@ -42,7 +42,9 @@ func echo(t *testing.T) net.Listener {
 }
 func start(t *testing.T, p *Plan, m *vpn.Manager) *Server {
 	r := New(p, m, observe.New(observe.Archive{}))
-	s, e := Listen(r, 0, func(netip.AddrPort, netip.AddrPort, string) string { return "demo-app" })
+	s, e := Listen(r, 0, func(netip.AddrPort, netip.AddrPort, string) (string, string) {
+		return "demo-app", "/Applications/Demo.app/Contents/MacOS/demo-app"
+	})
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -64,8 +64,12 @@ func (e *Engine) beginFetch(c command) error {
 	tag := command{Op: c.Op, Ticket: c.Ticket, batch: c.batch}
 	generation := e.generation
 	existing := c.ID != ""
+	timeout := e.fetchTimeout
+	if timeout <= 0 {
+		timeout = 25 * time.Second
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(e.ctx, 25*time.Second)
+		ctx, cancel := context.WithTimeout(e.ctx, timeout)
 		defer cancel()
 		text, usage, proxied, err := transport.Fetch(ctx, f.URL, proxy)
 		if !update {
@@ -90,10 +94,24 @@ func (e *Engine) beginFetch(c command) error {
 						err = catalog.Removed
 					}
 					if err == nil {
+						// 合并下载结果时保留本地最新的启用开关、名称、刷新周期与证书策略，
+						// 避免在刷新期间被互斥停用或编辑的订阅被旧快照覆盖复活。
+						cur := next.Feeds[i]
+						f.Enabled = cur.Enabled
+						f.Name = cur.Name
+						f.Interval = cur.Interval
+						f.StrictTLS = cur.StrictTLS
+						f.History = cur.History
 						f.Record("ok", time.Now())
+						if !f.Enabled {
+							f.Next = 0
+						}
 						next.Feeds[i] = f
 					} else {
 						next.Feeds[i].Record(safeError(err), time.Now())
+						if !next.Feeds[i].Enabled {
+							next.Feeds[i].Next = 0
+						}
 					}
 					if applyErr := e.apply(next, false, err == nil); applyErr != nil {
 						e.retryAfter = time.Now().Add(5 * time.Minute)

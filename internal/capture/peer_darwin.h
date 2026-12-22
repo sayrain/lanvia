@@ -21,5 +21,8 @@ int lv_refresh(void *client,lv_link *link);
 void lv_close(void *client);
 
 int lv_proxy_open(lv_proxy_link *link,const char *service,const char *requirement,unsigned port);
-void lv_proxy_close(void *client);
+int lv_proxy_restore(void *client,unsigned *outcomeOut);
+int lv_proxy_recover(const char *service,const char *requirement,unsigned expectedPort,unsigned *outcomeOut,unsigned *residualPortOut);
+void lv_proxy_drop(void *client);
+int lv_proxy_close(void *client);
 int lv_identify(const char *service,const char *requirement);

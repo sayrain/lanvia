@@ -54,7 +54,7 @@ func (n Node) ResolveVia(ctx context.Context, netw Network, remote bool, host st
 	if err != nil {
 		return nil, Unsafe
 	}
-	var nxdomain bool
+	var nxdomain, noV4 bool
 	for _, resolver := range exitResolvers {
 		ips, e := n.exitLookup(ctx, netw, remote, resolver, qname)
 		if ctx.Err() != nil {
@@ -67,8 +67,12 @@ func (n Node) ResolveVia(ctx context.Context, netw Network, remote bool, host st
 			nxdomain = true
 			break
 		}
+		if errors.Is(e, ExitNoV4) {
+			noV4 = true
+			break
+		}
 	}
-	if !nxdomain {
+	if !nxdomain && !noV4 {
 		for _, doh := range exitDoHResolvers {
 			ips, _, e := n.exitLookupDoH(ctx, netw, remote, doh.endpoint, doh.serverName, doh.hostHeader, doh.path, qname)
 			if ctx.Err() != nil {
@@ -81,10 +85,17 @@ func (n Node) ResolveVia(ctx context.Context, netw Network, remote bool, host st
 				nxdomain = true
 				break
 			}
+			if errors.Is(e, ExitNoV4) {
+				noV4 = true
+				break
+			}
 		}
 	}
 	if nxdomain {
 		return nil, ExitNoName
+	}
+	if noV4 {
+		return nil, ExitNoV4
 	}
 	return nil, FetchFailed
 }
@@ -270,9 +281,6 @@ func raceV4Lookups(ctx context.Context, arms []v4LookupArm) ([]netip.Addr, time.
 
 func (n Node) exitLookup(ctx context.Context, netw Network, remote bool, resolver string, qname dnsmessage.Name) ([]netip.Addr, error) {
 	ips, _, err := n.exitLookupTypes(ctx, netw, remote, resolver, qname, []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA})
-	if errors.Is(err, ExitNoV4) {
-		return nil, FetchFailed
-	}
 	return ips, err
 }
 
@@ -329,6 +337,9 @@ func (n Node) exitLookupTypes(ctx context.Context, netw Network, remote bool, re
 			continue
 		}
 		if status != answerOK {
+			if len(out) > 0 {
+				break
+			}
 			return nil, 0, FetchFailed
 		}
 		if minTTL == 0 || (ttl > 0 && ttl < minTTL) {
@@ -361,7 +372,7 @@ func (n Node) exitLookupDoH(ctx context.Context, netw Network, remote bool, endp
 		until = limit
 	}
 	_ = c.SetDeadline(until)
-	tc := tls.Client(c, &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12})
+	tc := tls.Client(c, &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12, RootCAs: netw.RootCAs})
 	if err := tc.HandshakeContext(ctx); err != nil {
 		return nil, 0, FetchFailed
 	}

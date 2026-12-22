@@ -43,7 +43,7 @@ func Open(dial Dialer) Connector {
 			return nil, err
 		}
 		if err = gw.login(ctx, p.Username, cred.Password, ask); err != nil {
-			if gw.session != "" {
+			if gw.sessionID() != "" {
 				gw.logout()
 			}
 			return nil, err
@@ -275,14 +275,15 @@ func (l *tunnel) maintain() {
 		case <-l.wake:
 		}
 		for attempt := 0; attempt < 2; attempt++ {
+			sid := l.gateway.sessionID()
 			ctx, cancel := context.WithTimeout(l.ctx, 12*time.Second)
-			raw, err := l.gateway.request(ctx, "update_session.csp?apiversion=1&twfid="+url.QueryEscape(l.gateway.session), nil)
+			raw, err := l.gateway.request(ctx, "update_session.csp?apiversion=1&twfid="+url.QueryEscape(sid), nil)
 			cancel()
 			if err == noRefresh || l.ctx.Err() != nil {
 				return
 			}
 			if err == nil {
-				err = renewal(raw, l.gateway.session)
+				err = renewal(raw, sid)
 			}
 			if err == nil {
 				break

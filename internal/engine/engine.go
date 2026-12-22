@@ -50,6 +50,7 @@ type command struct {
 	Link          string             `json:"link"`
 	Name          string             `json:"name"`
 	Interval      int                `json:"interval"`
+	Port          int                `json:"port,omitempty"`
 	On            bool               `json:"on"`
 	Exclusive     bool               `json:"exclusive"`
 	Scene         string             `json:"scene"`
@@ -84,6 +85,9 @@ type Engine struct {
 	localDNS             policy.LocalDNS
 	undo                 *store.Document
 	undoKind             string
+	undoFeedID           string
+	undoAffected         map[string]bool
+	undoModePort         bool
 	vpn                  *vpn.Manager
 	router               *forward.Router
 	proxy                *forward.Server
@@ -100,6 +104,7 @@ type Engine struct {
 	running              map[string]bool
 	refreshing           *feedBatch
 	fetching             int
+	fetchTimeout         time.Duration
 	retryAfter           time.Time
 	nextFlush            time.Time
 	live                 bool
@@ -113,20 +118,27 @@ type Engine struct {
 	tunChanging          bool
 	tunRefreshing        bool
 	tunFailure           string
-	sysProxy             capture.SystemProxyLease
-	sysProxyChanging     bool
-	sysProxyFailure      string
-	names                *capture.Names
-	requestDevice        func(string, []byte) (capture.Device, error)
-	requestSysProxy      func(string, uint16) (capture.SystemProxyLease, error)
-	identifyService      func(string) error
+	sysProxy               capture.SystemProxyLease
+	sysProxyChanging       bool
+	sysProxyRecovery       bool
+	sysProxyPendingRecover bool
+	sysProxyEpoch          uint64
+	sysProxyFailure        string
+	sysProxyDigest         string
+	sysProxyPort           uint16
+	staleSysProxies        []capture.SystemProxyLease
+	names                  *capture.Names
+	requestDevice          func(string, []byte) (capture.Device, error)
+	requestSysProxy        func(string, uint16) (capture.SystemProxyLease, error)
+	recoverSysProxy        func(string, uint16) (capture.ProxyRecoverResult, error)
+	identifyService        func(string) error
 	lastSaved            uint64
 	historySize          int
 }
 
 func newEngine(root string, emit func(event)) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, identifyService: capture.IdentifyService, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
+	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, recoverSysProxy: capture.RecoverSystemProxy, identifyService: capture.IdentifyService, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
 }
 func (e *Engine) compile(doc store.Document) (*forward.Plan, error) {
 	table, index, remote, err := doc.Compile(e.health)
@@ -392,11 +404,15 @@ func (e *Engine) status() {
 	view.Policy.Exceptions = nil
 	view.Policy.Learned = nil
 	fallback := e.inspectDecision(p.Table.Fallback(link != nil), policy.Destination{Network: "tcp"})
+	residualPort := 0
+	if e.sysProxyFailure == "proxy_residual" {
+		residualPort = int(e.sysProxyPort)
+	}
 	e.emit(event{
 		"event": "state", "generation": e.generation, "vpn": state, "config": view, "proxy": addr,
 		"localCount": len(e.doc.Policy.Local), "exceptionCount": len(e.doc.Policy.Exceptions), "learnedCount": len(e.doc.Policy.Learned), "activeGrants": grants,
 		"tun": e.tunName(), "tunChanging": e.tunChanging, "tunRefreshing": e.tunRefreshing, "tunFailure": e.tunFailure,
-		"sysProxy": e.sysProxy != nil, "sysProxyChanging": e.sysProxyChanging, "sysProxyFailure": e.sysProxyFailure,
+		"sysProxy": e.sysProxy != nil, "sysProxyChanging": e.sysProxyChanging, "sysProxyRecovery": e.hasPendingSysProxyRecovery(), "sysProxyFailure": e.sysProxyFailure, "sysProxyResidualPort": residualPort,
 		"nodes": nodes, "groups": groups, "groupPaths": p.Index.GroupPaths(), "health": e.health, "running": e.running,
 		"fallback": fallback, "candidates": fallback["candidates"], "usesSelection": p.Table.UsesSelection(),
 		"lanDefaults": policy.DefaultLAN(), "projections": e.projections(),
@@ -501,12 +517,24 @@ func (e *Engine) flush() {
 }
 func (e *Engine) close() {
 	e.cancel()
+	e.sysProxyEpoch++
 	if e.sysProxy != nil {
-		e.sysProxy.Close()
+		_ = e.sysProxy.Close()
 		e.sysProxy = nil
 	}
+	for _, stale := range e.staleSysProxies {
+		_ = stale.Close()
+	}
+	e.staleSysProxies = nil
+	if e.sysProxyPendingRecover && e.sysProxyDigest != "" && e.recoverSysProxy != nil {
+		_, _ = e.recoverSysProxy(e.sysProxyDigest, e.sysProxyPort)
+	}
+	e.sysProxyPendingRecover = false
+	e.sysProxyRecovery = false
+	e.sysProxyPort = 0
 	if e.proxy != nil {
 		e.proxy.Close()
+		e.proxy = nil
 	}
 	if e.vpn != nil {
 		e.vpn.Disconnect()
@@ -689,7 +717,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, root string) {
 		} else {
 			work.Stop()
 		}
-		var networkLost, uplinkLost, pathChanged, sysProxyLost <-chan struct{}
+		var networkLost, uplinkLost, pathChanged, sysProxyLost, sysProxyRecoveryCh <-chan struct{}
 		if e.session != nil && !e.tunChanging {
 			networkLost = e.session.Done()
 			uplinkLost = e.session.UplinkLost()
@@ -697,6 +725,9 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, root string) {
 		}
 		if e.sysProxy != nil && !e.sysProxyChanging {
 			sysProxyLost = e.sysProxy.Done()
+			if !e.sysProxyRecovery {
+				sysProxyRecoveryCh = e.sysProxy.Recovery()
+			}
 		}
 		if e.vpn != nil {
 			notify = e.vpn.Changes()
@@ -733,17 +764,11 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, root string) {
 		case <-uplinkLost:
 			e.uplinkLost()
 			e.status()
+		case <-sysProxyRecoveryCh:
+			e.onSysProxyRecovery()
+			e.status()
 		case <-sysProxyLost:
-			reason := "proxy_failed"
-			if e.sysProxy != nil && e.sysProxy.Changed() {
-				reason = "proxy_changed"
-			}
-			e.stopSysProxy(reason)
-			if e.proxy != nil {
-				e.proxy.Close()
-				e.proxy = nil
-				e.book.Log("core", "info", "stopped")
-			}
+			e.onSysProxyDone()
 			e.status()
 		case <-notify:
 			e.vpnEvent()

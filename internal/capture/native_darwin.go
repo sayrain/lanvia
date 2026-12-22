@@ -78,6 +78,8 @@ func status(s C.int) error {
 		return dnsPublish
 	case C.LV_BUSY:
 		return leaseBusy
+	case C.LV_RECOVERY:
+		return ProxyRecovery
 	case C.LV_LOST:
 		return Lost
 	default:
@@ -249,29 +251,182 @@ func Request(hash string, ticket []byte) (Device, error) {
 // SystemProxyLease 表示由特权网络服务托管的免密系统代理租约。
 type SystemProxyLease interface {
 	Done() <-chan struct{}
+	Recovery() <-chan struct{}
 	Changed() bool
+	RecoveryFailed() bool
+	Restored() bool
+	Outcome() ProxyRecoverOutcome
 	Close() error
 }
 
-type nativeProxyLease struct {
-	mu      sync.Mutex
-	peer    unsafe.Pointer
-	notify  *os.File
-	done    chan struct{}
-	changed atomic.Bool
+// DecodeRecoverOutcome 将 C 层 lv_recover_outcome 常量映射为 Go 侧明确恢复语义。
+func DecodeRecoverOutcome(code uint32) ProxyRecoverOutcome {
+	switch code {
+	case C.LV_RECOVER_RESTORED:
+		return ProxyRecoverRestored
+	case C.LV_RECOVER_NO_RECORD_CLEAN:
+		return ProxyRecoverNoRecordClean
+	case C.LV_RECOVER_NO_RECORD_RESIDUAL:
+		return ProxyRecoverResidual
+	case C.LV_RECOVER_EXTERNAL_CHANGED:
+		return ProxyRecoverExternalChanged
+	default:
+		return ProxyRecoverUnconfirmed
+	}
 }
 
-func (l *nativeProxyLease) Done() <-chan struct{} { return l.done }
-func (l *nativeProxyLease) Changed() bool         { return l.changed.Load() }
+type nativeProxyLease struct {
+	mu             sync.Mutex
+	active         bool
+	restoreFn      func() (C.int, C.uint)
+	dropFn         func()
+	notify         *os.File
+	done           chan struct{}
+	recoveryCh     chan struct{}
+	changed        atomic.Bool
+	recoveryFailed atomic.Bool
+	restored       atomic.Bool
+	outcome        atomic.Uint32
+}
+
+func newNativeProxyLease(notify *os.File, restoreFn func() (C.int, C.uint), dropFn func()) *nativeProxyLease {
+	l := &nativeProxyLease{
+		active:     true,
+		restoreFn:  restoreFn,
+		dropFn:     dropFn,
+		notify:     notify,
+		done:       make(chan struct{}),
+		recoveryCh: make(chan struct{}, 1),
+	}
+	go l.watchEvents()
+	return l
+}
+
+// NewPipeProxyLease 使用与生产 RequestSystemProxy 相同的事件管道读取与 Close 状态机，
+// 供跨语言 XPC 集成测试在不提升权限的前提下直接驱动真实 nativeProxyLease 逻辑。
+func NewPipeProxyLease(notify *os.File, restore func() (int, uint32), drop func()) SystemProxyLease {
+	return newNativeProxyLease(notify, func() (C.int, C.uint) {
+		if restore == nil {
+			return C.LV_OK, C.LV_RECOVER_RESTORED
+		}
+		st, out := restore()
+		return C.int(st), C.uint(out)
+	}, drop)
+}
+
+func (l *nativeProxyLease) watchEvents() {
+	defer close(l.done)
+	var b [1]byte
+	for {
+		n, err := l.notify.Read(b[:])
+		if n == 1 {
+			switch b[0] {
+			case 2:
+				l.changed.Store(true)
+			case 3:
+				l.recoveryFailed.Store(true)
+				select {
+				case l.recoveryCh <- struct{}{}:
+				default:
+				}
+				// 不提前退出循环：继续等待后台自动恢复成功后推送的字节 4（proxyRestored）。
+			case 4:
+				l.outcome.Store(C.LV_RECOVER_RESTORED)
+				l.restored.Store(true)
+				l.recoveryFailed.Store(false)
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (l *nativeProxyLease) dropLocked() {
+	if !l.active {
+		return
+	}
+	l.active = false
+	if l.notify != nil {
+		_ = l.notify.Close()
+	}
+	if l.dropFn != nil {
+		l.dropFn()
+	}
+}
+
+func (l *nativeProxyLease) Done() <-chan struct{}     { return l.done }
+func (l *nativeProxyLease) Recovery() <-chan struct{} { return l.recoveryCh }
+func (l *nativeProxyLease) Changed() bool             { return l.changed.Load() }
+func (l *nativeProxyLease) RecoveryFailed() bool      { return l.recoveryFailed.Load() }
+func (l *nativeProxyLease) Restored() bool            { return l.restored.Load() }
+func (l *nativeProxyLease) Outcome() ProxyRecoverOutcome {
+	return DecodeRecoverOutcome(l.outcome.Load())
+}
 func (l *nativeProxyLease) Close() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.peer != nil {
-		l.notify.Close()
-		C.lv_proxy_close(l.peer)
-		l.peer = nil
+	if l.restored.Load() {
+		l.outcome.Store(C.LV_RECOVER_RESTORED)
+		l.dropLocked()
+		l.recoveryFailed.Store(false)
+		return nil
 	}
-	return nil
+	if !l.active {
+		if l.recoveryFailed.Load() {
+			return ProxyRecovery
+		}
+		return nil
+	}
+	// 先显式请求恢复；仅当返回 LV_RECOVERY 时保留 XPC 通道供后续安全重试及接收后台自动恢复完成的通知。
+	st, outcome := l.restoreFn()
+	if st == C.LV_RECOVERY {
+		l.recoveryFailed.Store(true)
+		return ProxyRecovery
+	}
+	if st == C.LV_OK {
+		// LV_OK 仅代表请求送达，绝不把缺少 outcome（旧版服务）或 clean/external/residual/unconfirmed 一律误判为 restored。
+		l.outcome.Store(uint32(outcome))
+		switch outcome {
+		case C.LV_RECOVER_RESTORED:
+			l.recoveryFailed.Store(false)
+			l.restored.Store(true)
+		case C.LV_RECOVER_EXTERNAL_CHANGED:
+			l.changed.Store(true)
+			l.recoveryFailed.Store(false)
+			l.restored.Store(false)
+		case C.LV_RECOVER_NO_RECORD_CLEAN:
+			l.recoveryFailed.Store(false)
+			l.restored.Store(false)
+		default:
+			l.restored.Store(false)
+		}
+		l.dropLocked()
+		return nil
+	}
+	// 若返回 LV_LOST / LV_PERMISSION，先短暂等待事件管道排空（最多 150ms），
+	// 仅当服务端明确送达 proxyRestored 通知（或第三方变更后的正常断链）才确认为恢复完成，绝不盲目把错误当成功。
+	if st == C.LV_LOST || st == C.LV_PERMISSION {
+		select {
+		case <-l.done:
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	l.dropLocked()
+	if l.restored.Load() {
+		l.outcome.Store(C.LV_RECOVER_RESTORED)
+		l.recoveryFailed.Store(false)
+		return nil
+	}
+	if l.changed.Load() && st == C.LV_LOST {
+		l.outcome.Store(C.LV_RECOVER_EXTERNAL_CHANGED)
+		return nil
+	}
+	if l.recoveryFailed.Load() {
+		return ProxyRecovery
+	}
+	return status(st)
 }
 
 func RequestSystemProxy(hash string, port uint16) (SystemProxyLease, error) {
@@ -292,25 +447,46 @@ func RequestSystemProxy(hash string, port uint16) (SystemProxyLease, error) {
 		}
 		return nil, err
 	}
-	l := &nativeProxyLease{
-		peer:   link.client,
-		notify: os.NewFile(uintptr(link.wake), "proxy-lease"),
-		done:   make(chan struct{}),
+	peer := link.client
+	return newNativeProxyLease(
+		os.NewFile(uintptr(link.wake), "proxy-lease"),
+		func() (C.int, C.uint) {
+			var outcome C.uint
+			st := C.lv_proxy_restore(peer, &outcome)
+			return st, outcome
+		},
+		func() {
+			C.lv_proxy_drop(peer)
+		},
+	), nil
+}
+
+// RecoverSystemProxy 向已签名校验的后台网络服务权威查询或触发待恢复系统代理记录的清理。
+// 严格返回后台真实核查结果：区分恢复成功、无记录且已清理、无记录但存在残留、外部已修改与无法确认。
+func RecoverSystemProxy(hash string, expectedPort uint16) (ProxyRecoverResult, error) {
+	decoded, e := hex.DecodeString(hash)
+	if e != nil || len(decoded) != 20 || build.BundleID == "" {
+		return ProxyRecoverResult{Outcome: ProxyRecoverUnconfirmed}, Permission
 	}
-	go func() {
-		defer close(l.done)
-		var b [1]byte
-		for {
-			n, err := l.notify.Read(b[:])
-			if n == 1 && b[0] == 2 {
-				l.changed.Store(true)
-			}
-			if err != nil {
-				return
-			}
-		}
-	}()
-	return l, nil
+	label := build.BundleID + ".network"
+	service := C.CString(label)
+	req := C.CString(networkRequirement(label, hash))
+	defer C.free(unsafe.Pointer(service))
+	defer C.free(unsafe.Pointer(req))
+	var outcome C.uint
+	var residualPort C.uint
+	result := C.lv_proxy_recover(service, req, C.uint(expectedPort), &outcome, &residualPort)
+	err := status(result)
+	if err == Lost {
+		return ProxyRecoverResult{Outcome: ProxyRecoverUnconfirmed}, serviceDown
+	}
+	if err != nil {
+		return ProxyRecoverResult{Outcome: ProxyRecoverUnconfirmed}, err
+	}
+	return ProxyRecoverResult{
+		Outcome:      DecodeRecoverOutcome(uint32(outcome)),
+		ResidualPort: uint16(residualPort),
+	}, nil
 }
 
 // IdentifyService 只读验证已登记的后台网络服务是否存活且代码签名哈希与当前应用版本一致。

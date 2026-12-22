@@ -156,7 +156,7 @@ func (r reply) deliveryNote() string {
 }
 
 func (g *portal) resendSMS(ctx context.Context) error {
-	if g.session == "" {
+	if g.sessionID() == "" {
 		return Expired
 	}
 	// 深信服网关优先使用 post_sms.csp 触发短信重发；若不支持再回退查询 login_sms.csp。
@@ -180,7 +180,7 @@ func (g *portal) resendSMS(ctx context.Context) error {
 }
 
 func (g *portal) verifyCode(ctx context.Context, kind CodeKind, prompt Prompt) error {
-	if prompt == nil || g.session == "" {
+	if prompt == nil || g.sessionID() == "" {
 		return Challenge
 	}
 	var path, field string

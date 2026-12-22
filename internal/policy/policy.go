@@ -46,13 +46,14 @@ type Config struct {
 	Learned    []vpn.Resource `json:"learned,omitempty"`
 }
 type Destination struct {
-	Resolved bool       `json:"-"`
-	Ingress  string     `json:"-"`
-	Host     string     `json:"host"`
-	IP       netip.Addr `json:"ip,omitempty"`
-	Port     uint16     `json:"port,omitempty"`
-	Process  string     `json:"process,omitempty"`
-	Network  string     `json:"network,omitempty"`
+	Resolved    bool       `json:"-"`
+	Ingress     string     `json:"-"`
+	Host        string     `json:"host"`
+	IP          netip.Addr `json:"ip,omitempty"`
+	Port        uint16     `json:"port,omitempty"`
+	Process     string     `json:"process,omitempty"`
+	ProcessPath string     `json:"processPath,omitempty"`
+	Network     string     `json:"network,omitempty"`
 }
 type Decision struct {
 	NeedsIP   bool   `json:"needsIP,omitempty"`
@@ -130,7 +131,25 @@ func normalize(d Destination) (Destination, error) {
 		return d, BadRule
 	}
 	d.IP = d.IP.Unmap()
-	d.Process = strings.ToLower(d.Process)
+	d.Process = strings.ToLower(strings.TrimSpace(d.Process))
+	d.ProcessPath = strings.ToLower(strings.TrimSpace(d.ProcessPath))
+	if len(d.ProcessPath) > 1 {
+		d.ProcessPath = strings.TrimRight(d.ProcessPath, "/")
+	}
+	if d.ProcessPath == "" && strings.HasPrefix(d.Process, "/") {
+		if len(d.Process) > 1 {
+			d.Process = strings.TrimRight(d.Process, "/")
+		}
+		d.ProcessPath = d.Process
+		if idx := strings.LastIndex(d.Process, "/"); idx >= 0 && idx+1 < len(d.Process) {
+			d.Process = d.Process[idx+1:]
+		}
+	}
+	if d.Process == "" && d.ProcessPath != "" {
+		if idx := strings.LastIndex(d.ProcessPath, "/"); idx >= 0 && idx+1 < len(d.ProcessPath) {
+			d.Process = d.ProcessPath[idx+1:]
+		}
+	}
 	if d.Network == "" {
 		d.Network = "tcp"
 	}
@@ -329,7 +348,7 @@ func (e entry) matches(d Destination) bool {
 	case "PROCESS-NAME":
 		return d.Process == e.rule.Value
 	case "PROCESS-PATH":
-		return d.Process != "" && (d.Process == e.rule.Value || strings.HasSuffix(e.rule.Value, "/"+d.Process))
+		return d.ProcessPath != "" && d.ProcessPath == e.rule.Value
 	case "NETWORK":
 		return strings.EqualFold(d.Network, e.rule.Value)
 	case "DST-PORT":

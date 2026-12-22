@@ -101,6 +101,7 @@ type State struct {
 	Since        int64      `json:"since,omitempty"`
 	Test         bool       `json:"test,omitempty"`
 	Verified     bool       `json:"verified,omitempty"`
+	VerifiedUser string     `json:"verifiedUser,omitempty"`
 	Info
 }
 type Link interface {
@@ -119,6 +120,8 @@ type smsHookKey struct{}
 
 type attempt struct {
 	scope        string
+	username     string
+	ctx          context.Context
 	cancel       context.CancelFunc
 	done         chan struct{}
 	code         chan string
@@ -132,6 +135,7 @@ type Manager struct {
 	BeforeConnect func(context.Context, Info) error
 	mu            sync.Mutex
 	state         State
+	verifiedUser  string
 	run           *attempt
 	link          Link
 	open          Connector
@@ -169,8 +173,9 @@ func (m *Manager) Start(profile Profile, creds Credentials, test bool) error {
 	if _, endpoint, e := ParseEndpoint(profile.Gateway); e == nil {
 		scope = endpoint + "\x00" + strings.ToLower(strings.TrimSpace(profile.Username))
 	}
-	a := &attempt{scope: scope, cancel: cancel, done: make(chan struct{})}
+	a := &attempt{scope: scope, username: strings.TrimSpace(profile.Username), ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	m.run = a
+	m.verifiedUser = ""
 	m.state = State{Phase: "connecting", Profile: profile.ID, Test: test}
 	m.notify()
 	go m.execute(ctx, a, profile, creds)
@@ -256,6 +261,7 @@ func (m *Manager) execute(ctx context.Context, a *attempt, p Profile, c Credenti
 	}
 	m.mu.Lock()
 	m.state = State{Phase: "off"}
+	m.verifiedUser = ""
 	if ctx.Err() == nil {
 		if err != nil {
 			m.state = State{Phase: "error", Profile: p.ID, Test: test, Failure: failure(err)}
@@ -264,7 +270,8 @@ func (m *Manager) execute(ctx context.Context, a *attempt, p Profile, c Credenti
 				m.state.AuthIssue = issue
 			}
 		} else if test {
-			m.state = State{Phase: "off", Profile: p.ID, Test: true, Verified: true}
+			m.state = State{Phase: "off", Profile: p.ID, Test: true, Verified: true, VerifiedUser: a.username}
+			m.verifiedUser = a.username
 		}
 	}
 	a.cancel()
@@ -341,11 +348,48 @@ func (m *Manager) consume(profile, code string) bool {
 	m.used[key] = now.Add(2 * time.Minute)
 	return true
 }
+// ActiveUsername 返回当前活跃会话（连接中/已连接）使用的登录用户名，供保存记住账号时校验一致性。
+func (m *Manager) ActiveUsername() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.run == nil {
+		return ""
+	}
+	return m.run.username
+}
+
+// VerifiedUsername 返回最近一次测试登录通过（空闲 Verified 态）的认证用户名。
+func (m *Manager) VerifiedUsername() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.state.Verified {
+		return ""
+	}
+	return m.verifiedUser
+}
+
+// ResetIdle 在空闲态（未连接且无进行中的认证）清空残留的错误、测试通过标记与旧配置标识，避免切换/编辑配置后串显旧状态。
+func (m *Manager) ResetIdle() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.run != nil || m.link != nil {
+		return
+	}
+	m.verifiedUser = ""
+	if m.state.Phase != "off" || m.state.Profile != "" || m.state.Failure != "" || m.state.Verified || m.state.AuthIssue != nil {
+		m.state = State{Phase: "off"}
+		m.notify()
+	}
+}
+
 func (m *Manager) Submit(serial uint64, code string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.run == nil || m.run.code == nil || m.state.Phase != "otp" || m.state.Challenge != serial {
 		return Stale
+	}
+	if m.run.resending {
+		return Busy
 	}
 	if time.Now().UnixMilli() >= m.state.Deadline {
 		return TimedOut
@@ -384,11 +428,25 @@ func (m *Manager) Resend(ctx context.Context, serial uint64) error {
 	}
 	a := m.run
 	fn := a.resend
+	attemptCtx := a.ctx
+	if attemptCtx != nil && attemptCtx.Err() != nil {
+		m.mu.Unlock()
+		return Stale
+	}
 	a.resending = true
 	m.mu.Unlock()
 
+	// 将重发请求生命周期同时绑定到调用方 ctx 与当前登录会话 attempt.ctx：
+	// 一旦用户取消登录、Disconnect、关窗、超时或引擎退出，立即中止在途 HTTP 重发请求。
 	callCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	var stopCancel func() bool
+	if attemptCtx != nil {
+		stopCancel = context.AfterFunc(attemptCtx, cancel)
+	}
 	err := fn(callCtx)
+	if stopCancel != nil {
+		stopCancel()
+	}
 	cancel()
 
 	m.mu.Lock()
@@ -425,6 +483,7 @@ func (m *Manager) Disconnect() {
 		m.link = nil
 		a.code = nil
 	}
+	m.verifiedUser = ""
 	m.state = State{Phase: "off"}
 	m.notify()
 	m.mu.Unlock()

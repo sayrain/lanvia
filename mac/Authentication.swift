@@ -3,21 +3,32 @@ import SwiftUI
 
 @MainActor
 final class Authentication: NSObject, NSWindowDelegate {
+    private enum LoginStage: Equatable {
+        case idle
+        case submitting
+        case active(afterRevision: Int)
+    }
+    private enum CredentialAction {
+        case save(account: String, password: Data, profile: Fields, newUsername: String?)
+        case forget(profileID: String)
+    }
     private let core: Core
     private var panel: NSPanel?
     private var form:AuthenticationForm?
     private var challenge = 0
     private var ending = false
-    private var loginPending = false
-    var isPresenting:Bool {panel != nil || loginPending || challenge != 0}
+    private var loginStage: LoginStage = .idle
+    private var attemptID = 0
+    var isPresenting:Bool {panel != nil || loginStage != .idle || challenge != 0}
     private var cancelledChallenge = 0
     private var lastFrame:NSRect?
     private var naturalSize=NSSize.zero
     private var tick: Timer?
-    private var saved: (account: String, password: Data, profile: Fields, newUsername: String?)?
+    private var credentialAction: CredentialAction?
     private(set) var promptCount = 0
     #if LANVIA_QA
     var qaPanel: NSPanel? {panel}
+    var qaForm: AuthenticationForm? {form}
     var qaField:NSSecureTextField? {form?.secret}
     var qaEditor: Bool {qaField?.currentEditor() != nil}
     var qaFrame: NSRect {qaField?.frame ?? .zero}
@@ -37,10 +48,46 @@ final class Authentication: NSObject, NSWindowDelegate {
     #endif
     init(core: Core) {self.core=core}
 
+    private static func isRetryableCredentialFailure(_ code: String) -> Bool {
+        code == "password" || code == "invalid"
+    }
+
+    private func clearAttempt() {
+        loginStage = .idle
+        credentialAction = nil
+    }
+
+    private func applyCredentialAction(_ action: CredentialAction?) {
+        guard let action else { return }
+        switch action {
+        case .save(let account, let password, let profile, let newUsername):
+            if let newUser = newUsername, !newUser.isEmpty {
+                // 先持久化新用户名，确认配置保存成功后再原子替换本机凭据库，杜绝先删后写失败丢凭据或用户名与密码分裂。
+                core.persist(onFailure: { [weak core] _ in
+                    core?.issue = Message.text("save")
+                }) { [weak core] in
+                    core?.send("saveProfile", ["profile": profile]) { [weak core] res in
+                        guard res["error"] == nil else {
+                            core?.issue = Message.text(res.string("error"))
+                            return
+                        }
+                        core?.saveCredential(profileID: profile.id, account: account, data: password, context: .switchedAccountPassword)
+                    }
+                }
+            } else {
+                let context: Vault.CredentialSaveContext = profile.string("type") == "wireguard" ? .wireGuardPrivateKey : .sameAccountPassword
+                core.saveCredential(profileID: profile.id, account: account, data: password, context: context)
+            }
+        case .forget(let profileID):
+            do { try Vault.removeAll(profileID: profileID) }
+            catch { core.issue = Message.text("keychain") }
+        }
+    }
+
     func start(_ profile:Fields,action:String="connect") {
         guard !profile.isEmpty,core.ready else {return}
         if panel != nil {raise();return}
-        guard !loginPending,core.phase != .connecting,core.phase != .otp else {return}
+        guard loginStage == .idle,core.phase != .connecting,core.phase != .otp else {return}
         do {
             let username=profile.string("username")
             let account=Vault.account(profile,username:username)
@@ -48,14 +95,22 @@ final class Authentication: NSObject, NSWindowDelegate {
             let isWireGuard = profile.string("type") == "wireguard"
             let forceDialog = action == "manual"
             let rpcAction = forceDialog ? "connect" : action
-            let lastCredentialFailure = core.phase == .error && ["password", "invalid", "unsupported"].contains(core.vpn.string("failure"))
+            let lastCredentialFailure = core.phase == .error && core.vpn.string("profile") == profile.id && ["password", "invalid", "unsupported"].contains(core.vpn.string("failure"))
             // 已保存凭据且上次非凭据错误时直接静默一键直连，免去重复弹窗；
             // 若上次账号密码失败或用户主动选择「输入凭据连接」，则弹出凭证窗供修改。
             if !forceDialog && rpcAction == "connect" && !lastCredentialFailure && !profile.bool("automatic") && !password.isEmpty && (isWireGuard || !username.isEmpty) {
-                loginPending = true
+                attemptID &+= 1
+                let currentAttempt = attemptID
+                loginStage = .submitting
+                credentialAction = nil
                 core.issue = ""
                 core.send(rpcAction,["id":profile.id,"profile":profile,"name":username,"password":password,"seed":""]) { [weak self] result in
-                    if result["error"] != nil { self?.loginPending = false }
+                    guard let self, self.attemptID == currentAttempt else { return }
+                    if result["error"] != nil {
+                        self.clearAttempt()
+                    } else if self.loginStage == .submitting {
+                        self.loginStage = .active(afterRevision: self.core.revision)
+                    }
                 }
                 return
             }
@@ -65,7 +120,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         } catch {core.issue=Message.text("keychain")}
     }
     private func submitCredentials() {
-        guard let form,!form.isToken,!loginPending else {return}
+        guard let form,!form.isToken,loginStage == .idle else {return}
         let profile=form.profile
         guard core.profiles.contains(where:{($0 as NSDictionary).isEqual(to:profile)}) else {
             closePanel()
@@ -73,56 +128,82 @@ final class Authentication: NSObject, NSWindowDelegate {
             return
         }
         let username=form.user.stringValue.clean
-        let changedUser = form.accountLogin && username != profile.string("username")
+        let changedUser = form.accountLogin && username != profile.string("username").clean
         var updatedProfile = profile
         if changedUser { updatedProfile["username"] = username }
         let token=Vault.account(updatedProfile,username:username)
         let remember=form.remember && form.canRemember
-        if !remember && username==profile.string("username") {
-            do {try Vault.remove(token)}
-            catch {form.message=Message.text("keychain");return}
-        }
         let password=form.secret.stringValue
         let seed=form.seed.stringValue
-        saved=remember ? (token,Data(password.utf8),updatedProfile,changedUser ? username : nil):nil
+        // 取消勾选「记住密码」且未更换账号时，仅在本次认证成功后再清除已保存凭据，
+        // 避免输错密码、取消登录或验证码失败时误删原有合法凭据；
+        // 取消勾选「记住密码」并更换账号视为临时登录，不改动或误删原账号配置与凭据。
+        if remember {
+            credentialAction = .save(account: token, password: Data(password.utf8), profile: updatedProfile, newUsername: changedUser ? username : nil)
+        } else if !changedUser {
+            credentialAction = .forget(profileID: profile.id)
+        } else {
+            credentialAction = nil
+        }
+        attemptID &+= 1
+        let currentAttempt = attemptID
         lastFrame=panel?.frame
         form.pending()
-        loginPending=true
+        loginStage = .submitting
         core.issue=""
         core.send(form.action,["id":profile.id,"profile":profile,"name":username,"password":password,"seed":seed]) { [weak self] result in
-            if result["error"] != nil {self?.saved=nil;self?.loginPending=false;self?.closePanel()}
+            guard let self, self.attemptID == currentAttempt else { return }
+            if result["error"] != nil {
+                self.clearAttempt()
+                self.closePanel()
+            } else if self.loginStage == .submitting {
+                self.loginStage = .active(afterRevision: self.core.revision)
+            }
         }
     }
     func suspend() {
         if challenge != 0 {cancelledChallenge=challenge}
-        saved=nil
-        loginPending=false
+        attemptID &+= 1
+        clearAttempt()
         closePanel()
     }
     func update() {
         if !core.ready {suspend();return}
-        let submitting=loginPending
-        if loginPending && (core.phase == .connected || core.vpn.bool("verified")) {
-            if let saved {
-                do {
-                    try Vault.save(saved.password,account:saved.account)
-                    if let newUser = saved.newUsername, !newUser.isEmpty, !core.isBusy {
-                        core.send("saveProfile", ["profile": saved.profile])
-                    }
-                }
-                catch {core.issue=Message.text("keychain")}
-            }
-            saved=nil
-            loginPending=false
+        if loginStage == .submitting {
+            // 等待当前登录请求经内核 FIFO 受理回执后再观察状态帧，
+            // 防止重新认证或提交瞬间队列中的旧 .connected / 旧空闲状态帧误触发凭据保存、删除或关窗。
+            return
         }
-        if core.phase == .off || core.phase == .error {
-            saved=nil
-            loginPending=false
+        if case .active(let afterRevision) = loginStage {
+            // 受理回执到达后、内核紧跟发出的首条新 state 帧到达前，系统代理/TUN 等回调可能触发 update()，
+            // 此时 core.revision 未递增且 core.state 仍为旧会话状态，必须跳过等待新 state 帧。
+            if core.revision == afterRevision { return }
+            if core.phase == .connected || core.vpnAnyVerified {
+                let action = credentialAction
+                clearAttempt()
+                applyCredentialAction(action)
+                closePanel()
+                return
+            }
+            if core.phase == .error || core.phase == .off {
+                clearAttempt()
+                if core.phase == .error, challenge == 0, let form, !form.isToken,
+                   Self.isRetryableCredentialFailure(core.vpn.string("failure")) {
+                    // 账号或密码错误时留在当前登录窗就近提示，恢复全部输入框可编辑并聚焦密码框直接重试。
+                    form.retry(core.lastError)
+                    raise()
+                } else {
+                    closePanel()
+                }
+                return
+            }
+        } else if loginStage == .idle && (core.phase == .off || core.phase == .error) {
+            credentialAction = nil
         }
         guard core.phase == .otp else {
             // Keep the independent challenge panel during verification. A
             // retry from this same session reuses its frame and field editor.
-            if (challenge != 0 || submitting) && core.phase != .connecting {closePanel()}
+            if challenge != 0 && core.phase != .connecting {closePanel()}
             return
         }
         let id=core.vpn.number("challenge")
@@ -233,7 +314,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         ending=false
     }
     private func submitCode() {
-        guard let form,form.isToken,!form.waiting,challenge != 0 else {return}
+        guard let form,form.isToken,!form.waiting,!form.resending,challenge != 0 else {return}
         let id=challenge
         let input=form.secret.stringValue
         let delivered=form.delivered
@@ -267,9 +348,9 @@ final class Authentication: NSObject, NSWindowDelegate {
         }
     }
     @objc func cancelAuth() {
-        if challenge != 0 || loginPending {cancelledChallenge=challenge;core.send("disconnect")}
-        saved=nil
-        loginPending=false
+        if challenge != 0 || loginStage != .idle {cancelledChallenge=challenge;core.send("disconnect")}
+        attemptID &+= 1
+        clearAttempt()
         closePanel()
     }
     func windowShouldClose(_ sender:NSWindow)->Bool {

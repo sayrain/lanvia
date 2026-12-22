@@ -1,5 +1,5 @@
 const catalog = {
-  "version": "0.10.9",
+  "version": "0.12.0",
   "items": [
     {
       "section": "认证与快捷操作",

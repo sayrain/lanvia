@@ -19,7 +19,8 @@ struct MatchEditor:View {
         self.original=original
         self.diagnostics=diagnostics
         _host=ViewState(initialValue:original.string("host").isEmpty ? original.string("ip"):original.string("host"))
-        _process=ViewState(initialValue:original.string("process"))
+        let initialProcess = original.string("processPath").isEmpty ? original.string("process") : original.string("processPath")
+        _process=ViewState(initialValue:initialProcess)
         _port=ViewState(initialValue:String(original.known("port") ?? 443))
         _network=ViewState(initialValue:original.string("network")=="udp" ? "udp":"tcp")
     }
@@ -38,7 +39,7 @@ struct MatchEditor:View {
                     .pickerStyle(.segmented).labelsHidden().frame(width:112)
             }.disabled(busy)
             HStack {
-                TextField("应用进程名（可选）",text:$process).disabled(busy)
+                TextField("应用进程名或完整路径（可选）",text:$process).disabled(busy)
                 Button("离线预判"){evaluate(false)}.buttonStyle(PrimaryButtonStyle()).disabled(!valid || busy).keyboardShortcut(.defaultAction)
             }
             if !answer.isEmpty {
@@ -75,7 +76,7 @@ struct MatchEditor:View {
                     checkup = core.state.rows("projections").map { RoutePreview($0, core: core) }
                 }
             }
-            KeyValue("系统代理",core.systemProxy ? "已接管 · "+core.proxy:core.hasRecovery ? "上次接管待恢复":"Lanvia 未接管")
+            KeyValue("系统代理",core.hasServiceProxyRecovery ? (core.proxy.isEmpty ? "待恢复（监听已停）" : "待恢复 · "+core.proxy) : core.systemProxy ? "已接管 · "+core.proxy : core.hasRecovery ? "上次接管待恢复" : "Lanvia 未接管")
             KeyValue("TUN",core.tun ? core.state.string("tun")+(core.preferences.bool("proxyIPv6") ? " · IPv4 / IPv6 · Fake-IP":" · 代理固定 IPv4 · Fake-IP"):"未开启 · "+core.serviceSummary)
             KeyValue("企业 VPN",core.phaseLabel+(core.phase == .connected ? " · DNS "+core.vpn.strings("dns").joined(separator:"、"):""))
             if !checkup.isEmpty {
@@ -128,7 +129,24 @@ struct MatchEditor:View {
     }
     func evaluate(_ online:Bool){
         guard valid else {return}
-        let d:Fields=["host":host.clean,"port":Int(port) ?? 0,"network":network,"process":process.clean]
+        let cleanedProcess = process.clean
+        var d:Fields=["host":host.clean,"port":Int(port) ?? 0,"network":network]
+        if cleanedProcess.hasPrefix("/") {
+            let trimmed = cleanedProcess.count > 1 ? cleanedProcess.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : ""
+            let normalizedPath = trimmed.isEmpty ? cleanedProcess : "/" + trimmed
+            d["processPath"] = normalizedPath
+            // 同步提取进程名（若原始连接已携带且未改动则沿用原名），确保 PROCESS-NAME 与 PROCESS-PATH 优先级和真实转发完全一致。
+            if normalizedPath == original.string("processPath") && !original.string("process").isEmpty {
+                d["process"] = original.string("process")
+            } else {
+                let base = URL(fileURLWithPath: normalizedPath).lastPathComponent
+                if !base.isEmpty && base != "/" {
+                    d["process"] = base
+                }
+            }
+        } else if !cleanedProcess.isEmpty {
+            d["process"] = cleanedProcess
+        }
         core.issue="";trace=[:];busy=online
         sequence+=1
         let id=sequence

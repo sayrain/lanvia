@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 // QA-only startup, no application delegate, status item, preferences, network
 // service, system proxy or external traffic. The signed child uses a fresh HOME.
@@ -19,6 +20,7 @@ extension NativeChecks {
                 else {
                     try await checkRouting(c)
                     try await checkReviews(c)
+                    try await checkStaleProxyCleanAndSettingsEntry(c)
                 }
                 try check(!c.tun && c.proxy.isEmpty && !c.systemProxy && !c.state.bool("persistent"),"fixture left isolation")
                 status=0
@@ -132,10 +134,661 @@ extension NativeChecks {
         let before=try await inspect("1.1.1.1")
         try check(before.strings("path")==[final,"DIRECT"],"literal IP default")
         let ipRule:Fields=["kind":"IP-CIDR","value":"1.1.1.1/32","target":pick,"noResolve":true]
-        _=try await reply(c,"editRule",["name":"save","generation":c.state.number("generation"),"position":1,"rules":[ipRule]])
+        let ipGen = c.state.number("generation")
+        _=try await reply(c,"editRule",["name":"save","generation":ipGen,"position":1,"rules":[ipRule]])
+        try await wait("ipRule generation advanced"){c.state.number("generation") != ipGen}
         let after=try await inspect("1.1.1.1"), other=try await inspect("1.1.1.2"), unrelated=try await inspect("other.test")
         try check(after.strings("path")==[pick,second] && other.strings("path")==[final,"DIRECT"] &&
                   unrelated.strings("path")==[final,"DIRECT"] && !unrelated.bool("needsIP") && c.choice=="DIRECT",
                   "numeric exception must be local and leave MATCH alone")
+
+        // 回归验证 1：PROCESS-PATH 严格匹配完整路径，不同目录同名进程不得误匹配；
+        // 且仅传 processPath 时能派生 process 命中高优先级 PROCESS-NAME（P2-02 回归验证）。
+        let nameRule:Fields=["kind":"PROCESS-NAME","value":"curl-tool","target":"REJECT"]
+        let pathRule:Fields=["kind":"PROCESS-PATH","value":"/Applications/Xcode.app/Contents/MacOS/xcodebuild","target":pick]
+        let curlPathRule:Fields=["kind":"PROCESS-PATH","value":"/usr/local/bin/curl-tool","target":pick]
+        for rule in [curlPathRule, pathRule, nameRule] {
+            let gen = c.state.number("generation")
+            _=try await reply(c,"editRule",["name":"save","generation":gen,"position":1,"rules":[rule]])
+            try await wait("rule generation advanced"){c.state.number("generation") != gen}
+        }
+        let sameNameOnly=try await reply(c,"match",["destination":["host":"other.test","port":443,"network":"tcp","process":"xcodebuild"]]).object("data")
+        let otherDir=try await reply(c,"match",["destination":["host":"other.test","port":443,"network":"tcp","process":"xcodebuild","processPath":"/tmp/xcodebuild"]]).object("data")
+        let exactPath=try await reply(c,"match",["destination":["host":"other.test","port":443,"network":"tcp","process":"xcodebuild","processPath":"/Applications/Xcode.app/Contents/MacOS/xcodebuild"]]).object("data")
+        let onlyPathHitsName=try await reply(c,"match",["destination":["host":"other.test","port":443,"network":"tcp","processPath":"/usr/local/bin/curl-tool"]]).object("data")
+        try check(sameNameOnly.strings("path") != [pick,second] && otherDir.strings("path") != [pick,second] && exactPath.strings("path")==[pick,second],
+                  "PROCESS-PATH must match exact executable path only")
+        try check(onlyPathHitsName.string("target")=="REJECT","processPath-only match must honor higher-priority PROCESS-NAME")
+        try check(Format.example(pathRule).string("processPath")=="/Applications/Xcode.app/Contents/MacOS/xcodebuild","Format.example missed processPath")
+
+        // 回归验证 2：Vault.removeAll 彻底清除同配置下所有历史账号凭据。
+        let profileA:Fields=["id":"p-audit","type":"easyconnect","gateway":"https://a.example.test:443","username":"alice"]
+        let accAlice=Vault.account(profileA,username:"alice")
+        let accBob=Vault.account(profileA,username:"bob")
+        try Vault.save(Data("p1".utf8),account:accAlice)
+        try Vault.save(Data("p2".utf8),account:accBob)
+        try Vault.removeAll(profileID:"p-audit")
+        try check((try Vault.get(accAlice)) == nil && (try Vault.get(accBob)) == nil,"Vault.removeAll left stale credentials")
+
+        // 回归验证 3（TEST-03）：使用纯内存 ClipboardWriter 测试 copyShellProxy 全路径，绝不触碰 NSPasteboard.general。
+        final class MemoryClipboard: ClipboardWriter {
+            var writes: [String] = []
+            var allowWrite = true
+            func write(_ text: String) -> Bool {
+                guard allowWrite else { return false }
+                writes.append(text)
+                return true
+            }
+        }
+        let board = MemoryClipboard()
+        // (a) 自动端口且未开启监听：禁止写入剪贴板，不编造 7890。
+        c.copyShellProxy(using: board)
+        try check(board.writes.isEmpty && c.notice.contains("自动分配端口"),
+                  "auto inactive port must not touch clipboard or fabricate 7890")
+        // (b) 固定端口未开启监听：写入对应固定端口。
+        _=try await reply(c,"preference",["name":"port","value":8899])
+        try await wait("fixed port preference"){c.preferences.number("port")==8899}
+        c.copyShellProxy(using: board)
+        try check(board.writes.count == 1 && board.writes.last?.contains("127.0.0.1:8899") == true,
+                  "fixed port copy must write configured port")
+        // (c) 开启本地回环监听：复制的命令与实际监听端口 c.proxy 严格一致。
+        _=try await reply(c,"preference",["name":"port","value":0])
+        try await wait("restore auto port before listen"){c.preferences.number("port")==0}
+        _=try await reply(c,"proxy",["on":true])
+        try await wait("live proxy listener"){!c.proxy.isEmpty}
+        let liveEndpoint = c.proxy
+        c.copyShellProxy(using: board)
+        try check(board.writes.count == 2 && board.writes.last == "export https_proxy=http://\(liveEndpoint) http_proxy=http://\(liveEndpoint) all_proxy=socks5://\(liveEndpoint)",
+                  "active listener copy must match actual proxy endpoint \(liveEndpoint)")
+        // (d) 剪贴板写入失败错误状态：不误报成功，写入明确 issue 提示。
+        board.allowWrite = false
+        c.issue = ""
+        c.copyShellProxy(using: board)
+        try check(board.writes.count == 2 && c.issue.contains("剪贴板"),
+                  "clipboard write failure must surface error")
+        board.allowWrite = true
+        // (e) 切换监听端口变化后再次复制：命令同步更新为新端口，最后关闭监听恢复隔离环境。
+        _=try await reply(c,"proxy",["on":false])
+        try await wait("stop listener 1"){c.proxy.isEmpty}
+        _=try await reply(c,"preference",["name":"port","value":18899])
+        try await wait("new fixed port"){c.preferences.number("port")==18899}
+        _=try await reply(c,"proxy",["on":true])
+        try await wait("live proxy listener 2"){c.proxy == "127.0.0.1:18899"}
+        c.copyShellProxy(using: board)
+        try check(board.writes.last?.contains("127.0.0.1:18899") == true,
+                  "changed listener port must be reflected in copied command")
+        _=try await reply(c,"proxy",["on":false])
+        try await wait("stop listener 2"){c.proxy.isEmpty}
+        _=try await reply(c,"preference",["name":"port","value":0])
+        try await wait("restore auto port final"){c.preferences.number("port")==0}
+
+        // 回归验证 4（P3-01 / P3-02）：总览快捷出口大列表（120+ 节点、双订阅同名消歧、搜索、真实切换生效与订阅停用）。
+        let sixty = (1...60).map { "node-\($0)" }
+        let fullSlice = QuickExitOptions.menuSlice(all: sixty, selected: "node-55")
+        try check(!fullSlice.truncated && fullSlice.items.count == 60 && fullSlice.items.contains("node-55"),
+                  "60-item exit list must not be truncated")
+        let hundred = (1...120).map { "node-\($0)" }
+        let largeSlice = QuickExitOptions.menuSlice(all: hundred, selected: "node-115")
+        try check(largeSlice.truncated && largeSlice.items.contains("node-115"),
+                  "current selected exit beyond menuLimit must remain visible in quick menu")
+
+        // 构造含 120 节点的双订阅真实配置（含同名节点 SharedEdge 与嵌套策略组），检验全链路原生状态与内核 match 一致性。
+        var bulkProxies = ["  - {name: SharedEdge, type: http, server: 127.0.0.1, port: 4200}"]
+        var bulkNames = ["SharedEdge"]
+        for i in 1...119 {
+            let name = String(format: "JP-Edge-%03d-LongNameForTruncationCheck", i)
+            bulkProxies.append("  - {name: \(name), type: http, server: 127.0.0.1, port: \(4200 + i)}")
+            bulkNames.append(name)
+        }
+        let bulkYAML = """
+        proxies:
+        \(bulkProxies.joined(separator: "\n"))
+        proxy-groups:
+          - {name: 嵌套出口, type: select, proxies: [主节点池, DIRECT]}
+          - {name: 主节点池, type: select, proxies: [\(bulkNames.joined(separator: ", "))]}
+        rules:
+          - DOMAIN,bulk.example.test,嵌套出口
+          - MATCH,主节点池
+        """
+        let bulkPreview = try await reply(c, "previewFile", ["name": "大列表订阅A", "text": bulkYAML]).object("data")
+        _ = try await reply(c, "applyPreview", ["id": bulkPreview.string("token"), "exclusive": true])
+        let dupYAML = """
+        proxies:
+          - {name: SharedEdge, type: http, server: 127.0.0.1, port: 4501}
+        proxy-groups:
+          - {name: 备用组, type: select, proxies: [SharedEdge]}
+        """
+        let dupPreview = try await reply(c, "previewFile", ["name": "同名订阅B", "text": dupYAML]).object("data")
+        _ = try await reply(c, "applyPreview", ["id": dupPreview.string("token"), "exclusive": false])
+        try await wait("bulk 120+ nodes loaded") { c.nodes.count >= 121 && c.feeds.count >= 3 }
+        guard let poolGroup = c.groups.first(where: { $0.string("name") == "主节点池" }),
+              let nestedGroup = c.groups.first(where: { $0.string("name") == "嵌套出口" }),
+              let node115 = c.nodes.first(where: { $0.string("name") == "JP-Edge-115-LongNameForTruncationCheck" }) else {
+            throw Failure.check("missing bulk pool group or 115th node")
+        }
+        let poolMembers = poolGroup.strings("members")
+        try check(poolMembers.count == 120, "expected 120 members in poolGroup, got \(poolMembers.count)")
+        // (a) 真实同名节点消歧：来自不同订阅的两个 SharedEdge 经 QuickExitOptions.buildItems 后必须带不同订阅名标签。
+        let sharedIDs = c.nodes.filter { $0.string("name") == "SharedEdge" }.map(\.id)
+        try check(sharedIDs.count == 2, "expected two SharedEdge nodes across feeds")
+        let disambiguated = QuickExitOptions.buildItems(ids: sharedIDs, core: c)
+        try check(disambiguated.count == 2 && disambiguated[0].label != disambiguated[1].label &&
+                  disambiguated.contains(where: { $0.label.contains("大列表订阅A") }) &&
+                  disambiguated.contains(where: { $0.label.contains("同名订阅B") }),
+                  "duplicate node names across feeds must be disambiguated with feed label")
+        // (b) 120 项搜索过滤（按名称、按订阅名、无结果与清空搜索）。
+        let poolItems = QuickExitOptions.buildItems(ids: poolMembers, core: c)
+        let hit115 = QuickExitOptions.filter(items: poolItems, query: "JP-Edge-115")
+        try check(hit115.count == 1 && hit115[0].id == node115.id, "search must locate 115th node")
+        try check(QuickExitOptions.filter(items: poolItems, query: "definitely-not-exist-xyz").isEmpty, "empty search result expected")
+        try check(QuickExitOptions.filter(items: poolItems, query: "   ").count == 120, "clearing search must restore full 120 items")
+        // (c) 真实通过 Core.choose 切换到第 115 项（超出 80 菜单阈值），验证内核 match 路径切换生效且 menuSlice 始终保留当前选中项。
+        c.choose(node115.id, in: poolGroup.id)
+        try await wait("115th node selected in poolGroup") { c.groupValue(poolGroup) == node115.id }
+        let nestedMatch = try await inspect("bulk.example.test")
+        try check(nestedMatch.strings("path") == [nestedGroup.id, poolGroup.id, node115.id],
+                  "nested group match must route through selected 115th node")
+        let postSlice = QuickExitOptions.menuSlice(all: poolMembers, selected: c.groupValue(poolGroup))
+        try check(postSlice.truncated && postSlice.items.first == node115.id,
+                  "selected 115th node must be pinned visible inside truncated quick menu")
+        // (d) 全局模式选择第 115 项与直连模式保护（绝不误改策略组选择）。
+        _ = try await reply(c, "mode", ["mode": "global"])
+        _ = try await reply(c, "choose", ["selected": node115.id])
+        try await wait("global mode 115th node") { c.mode == "global" && c.choice == node115.id }
+        let globalItems = QuickExitOptions.buildItems(ids: c.groups.map(\.id) + c.nodes.map(\.id), core: c)
+        let globalSlice = QuickExitOptions.menuSlice(all: globalItems.map(\.id), selected: c.selected)
+        try check(globalSlice.items.contains(node115.id), "global quick menu must keep selected 115th node")
+        _ = try await reply(c, "mode", ["mode": "direct"])
+        try await wait("direct mode") { c.mode == "direct" }
+        try check(c.groupValue(poolGroup) == node115.id, "switching to direct mode must not mutate poolGroup")
+        _ = try await reply(c, "mode", ["mode": "rule"])
+        try await wait("back to rule mode") { c.mode == "rule" }
+        // (e) 停用大列表订阅后，该节点安全消失，不导致异常或卡死。
+        if let bulkFeed = c.feeds.first(where: { $0.string("name") == "大列表订阅A" }) {
+            _ = try await reply(c, "enableFeed", ["id": bulkFeed.id, "enabled": false])
+            try await wait("bulk feed disabled") { !c.nodes.contains(where: { $0.id == node115.id }) }
+        }
+        if let dupFeed = c.feeds.first(where: { $0.string("name") == "同名订阅B" }) {
+            _ = try await reply(c, "enableFeed", ["id": dupFeed.id, "enabled": false])
+            try await wait("dup feed disabled") { !c.nodes.contains(where: { $0.string("name") == "SharedEdge" }) }
+        }
+
+        // 回归验证 FIX-02 & DESIGN-03：
+        // 1. 业务提示清除与识别通过 IssueKind，不再依赖脆弱的中文前缀（如 hasPrefix("发现") 绝不误清普通提示）；
+        // 2. applyServiceProxyRestoreResult 严格区分恢复成功、无记录已清理、无记录但存在残留、外部已修改与无法确认。
+        c.issue = "发现配置文件包含额外注释"
+        try check(c.issueKind == .none, "ordinary issue must keep issueKind == .none")
+        c.clearIssue(of: .proxyRecovery)
+        try check(c.issue == "发现配置文件包含额外注释",
+                  "DESIGN-03 regression: clearing proxyRecovery must not drop unrelated message starting with 发现")
+        // 自定义恢复文案也能按语义类别准确清除（证明不再硬编码耦合中文文案）。
+        c.setIssue("自定义测试代理恢复提醒", kind: .proxyRecovery)
+        try check(c.issueKind == .proxyRecovery, "setIssue must record .proxyRecovery kind")
+        c.clearIssue(of: .proxyRecovery)
+        try check(c.issue.isEmpty && c.issueKind == .none, "clearIssue(.proxyRecovery) must clear regardless of Chinese wording")
+
+        // 恢复结果 1：真实恢复成功 -> 必须自动清除原有的系统代理恢复错误警告，并如实反馈已恢复。
+        c.clearMessages()
+        c.setIssue(Core.proxyRecoveryText(serviceRecovery: true, hasJournal: false, liveProxy: "127.0.0.1:7890"), kind: .proxyRecovery)
+        try check(!c.issue.isEmpty && c.issueKind == .proxyRecovery, "expected active proxyRecovery issue before restore")
+        c.applyServiceProxyRestoreResult(["outcome": "restored"], wasRecovering: true)
+        try check(c.issue.isEmpty && c.issueKind == .none && c.notice.contains("已恢复 Lanvia 接管前的系统代理设置"),
+                  "M05 regression: restored outcome must clear stale proxyRecovery warning and confirm restoration: issue=\(c.issue) notice=\(c.notice)")
+
+        // 恢复结果 2：无记录且确认已清理（待恢复态 -> 清除旧警告并给中性提示，绝不说“已恢复接管前”；幂等重复 -> 静默无报错）。
+        c.clearMessages()
+        c.setIssue(Core.proxyRecoveryText(serviceRecovery: true, hasJournal: false, liveProxy: ""), kind: .proxyRecovery)
+        c.applyServiceProxyRestoreResult(["outcome": "clean"], wasRecovering: true)
+        try check(c.issue.isEmpty && c.issueKind == .none && c.notice.contains("无待恢复记录") && !c.notice.contains("已恢复 Lanvia 接管前"),
+                  "clean without record must clear stale warning and use neutral wording: issue=\(c.issue) notice=\(c.notice)")
+        c.clearMessages()
+        c.applyServiceProxyRestoreResult(["outcome": "clean"], wasRecovering: false)
+        try check(c.issue.isEmpty && c.notice.isEmpty,
+                  "idempotent repeat restore with no pending recovery must stay quiet")
+
+        // 恢复结果 3：无记录但模拟系统代理仍指向本机端口 -> 绝不提示恢复成功，设置 staleProxyPort 与清理入口！
+        c.clearMessages()
+        c.staleProxyPort = 0
+        c.applyServiceProxyRestoreResult(["outcome": "residual", "port": 17890], wasRecovering: true)
+        try check(c.staleProxyPort == 17890 && c.issueKind == .staleProxy &&
+                  c.issue.contains("127.0.0.1:17890") && c.issue.contains("清理代理残留") &&
+                  !c.notice.contains("已恢复"),
+                  "FIX-02 regression: residual proxy must not report success and must expose cleanup entry: issue=\(c.issue) notice=\(c.notice)")
+        // 清理完成后再收到 clean -> 自动清空 staleProxyPort 与 .staleProxy 告警。
+        c.applyServiceProxyRestoreResult(["outcome": "clean"], wasRecovering: true)
+        try check(c.staleProxyPort == 0 && c.issue.isEmpty && c.issueKind == .none,
+                  "FIX-02 regression: clean after residual must clear staleProxyPort and warning: port=\(c.staleProxyPort) issue=\(c.issue)")
+
+        // 恢复结果 4：用户或第三方修改了代理设置 -> 如实告知未覆盖。
+        c.clearMessages()
+        c.applyServiceProxyRestoreResult(["outcome": "external"], wasRecovering: true)
+        try check(c.issue.isEmpty && c.notice.contains("未覆盖") && !c.notice.contains("已恢复 Lanvia 接管前"),
+                  "external change must report untouched proxy: \(c.notice)")
+
+        // 恢复结果 5：无法确认（含旧版服务缺少 outcome 字段）-> 展示 .proxyRecovery 告警并绝不误报恢复成功！
+        c.clearMessages()
+        c.applyServiceProxyRestoreResult(["outcome": "unconfirmed"], wasRecovering: true)
+        try check(c.issueKind == .proxyRecovery && c.issue.contains("暂无法确认") && !c.notice.contains("已恢复"),
+                  "FIX-02 regression: unconfirmed outcome must surface recovery issue and not report success: issue=\(c.issue) notice=\(c.notice)")
+        c.clearMessages()
+        c.applyServiceProxyRestoreResult([:], wasRecovering: true)
+        try check(c.issueKind == .proxyRecovery && c.issue.contains("暂无法确认") && !c.notice.contains("已恢复"),
+                  "B06 regression: missing outcome field must map to unconfirmed issue and never report restored: issue=\(c.issue) notice=\(c.notice)")
+        c.clearMessages()
+
+        // 校验本地监听运行与停止时的恢复文案区分（含 residual 与 unconfirmed）。
+        let msgLive = Core.proxyRecoveryText(serviceRecovery: true, hasJournal: false, liveProxy: "127.0.0.1:7890")
+        let msgDead = Core.proxyRecoveryText(serviceRecovery: true, hasJournal: false, liveProxy: "")
+        let msgResidualLive = Core.proxyRecoveryText(serviceRecovery: true, hasJournal: false, liveProxy: "127.0.0.1:7890", failureCode: "proxy_residual", residualPort: 7890)
+        let msgUnconfirmedLive = Core.proxyRecoveryText(serviceRecovery: true, hasJournal: false, liveProxy: "127.0.0.1:7890", failureCode: "proxy_unconfirmed")
+        try check(msgLive.contains("127.0.0.1:7890") && msgDead.contains("已停止") &&
+                  msgResidualLive.contains("127.0.0.1:7890") && msgResidualLive.contains("防止断网") &&
+                  msgUnconfirmedLive.contains("暂无法确认") && msgUnconfirmedLive.contains("防止断网"),
+                  "proxyRecoveryText must distinguish live vs stopped listener and residual/unconfirmed outcomes")
+
+        // 回归验证 5：非 204 测速错误码 probe_status 具备明确提示。
+        let probeStatus=ProbeReport.reason("probe_status")
+        try check(probeStatus.label=="响应异常" && probeStatus.advice.contains("204"),"probe_status guidance missing")
+    }
+
+    // MARK: - 回归验证 T01 & T02（P1 清理失败防断网 + P2 进入设置页保留清理入口）
+    private static func allocateFreeLocalPort() throws -> Int {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Failure.check("socket failed") }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0 else { throw Failure.check("bind(0) failed") }
+        var assigned = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let got = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(fd, $0, &len)
+            }
+        }
+        guard got == 0 else { throw Failure.check("getsockname failed") }
+        return Int(UInt16(bigEndian: assigned.sin_port))
+    }
+
+    private static func isLocalPortListening(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let res = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return res == 0
+    }
+
+    private static func bindOccupyingSocket(port: Int) throws -> Int32 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw Failure.check("occupy socket failed") }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 4) == 0 else {
+            close(fd)
+            throw Failure.check("occupy bind/listen failed on \(port)")
+        }
+        return fd
+    }
+
+    /// 通过真实签名内核 + 真实本地 TCP 监听 + 真实 Core.cleanStaleProxy / detectStaleLocalProxy / receive 验证 P1 与 P2。
+    private static func checkStaleProxyCleanAndSettingsEntry(_ c: Core) async throws {
+        defer {
+            c.qaAuthorizeClean = nil
+            c.qaRunCleaner = nil
+            c.qaServiceRestoreOverride = nil
+            c.qaOverlayState = nil
+            c.clearMessages()
+            c.staleProxyPort = 0
+        }
+
+        func makeStateFrame(proxy: String, recovery: Bool, failure: String, residualPort: Int) -> Fields {
+            var frame = c.state
+            frame["event"] = "state"
+            frame["proxy"] = proxy
+            frame["sysProxy"] = false
+            frame["sysProxyChanging"] = false
+            frame["sysProxyRecovery"] = recovery
+            frame["sysProxyFailure"] = failure
+            frame["sysProxyResidualPort"] = residualPort
+            return frame
+        }
+
+        // ── T02：进入设置页面、接收重复状态帧与重新激活应用后，保留正确的后台确认残留端口与清理入口 ──
+        let t02Port = try allocateFreeLocalPort()
+        _ = try await reply(c, "proxy", ["on": true, "port": t02Port])
+        try await wait("T02 keepalive listener started") { c.proxyPort == t02Port && isLocalPortListening(t02Port) }
+
+        let residualFrame = makeStateFrame(proxy: "127.0.0.1:\(t02Port)", recovery: true, failure: "proxy_residual", residualPort: t02Port)
+        c.qaReceive(residualFrame)
+        try check(c.staleProxyPort == t02Port && c.serviceResidualPort == t02Port && c.canCleanStaleProxy &&
+                  c.issueKind == .staleProxy && c.hasLiveResidualListener,
+                  "T02 initial residual entry invalid: port=\(c.staleProxyPort) canClean=\(c.canCleanStaleProxy) kind=\(c.issueKind)")
+        let liveConfirm = c.cleanStaleProxyConfirmationText
+        try check(liveConfirm.contains("127.0.0.1:\(t02Port)") && liveConfirm.contains("保活") && !liveConfirm.contains("无人监听"),
+                  "T02 live listener confirmation must not say 无人监听: \(liveConfirm)")
+
+        // 模拟进入设置页面触发 inspect() -> detectStaleLocalProxy()，再接收相同状态帧，再模拟重新激活应用。
+        c.detectStaleLocalProxy()
+        try check(c.staleProxyPort == t02Port && c.canCleanStaleProxy && c.issueKind == .staleProxy,
+                  "T02/M04 regression: detectStaleLocalProxy cleared service-confirmed residual port: port=\(c.staleProxyPort) canClean=\(c.canCleanStaleProxy)")
+        c.qaReceive(residualFrame)
+        c.detectStaleLocalProxy()
+        try check(c.staleProxyPort == t02Port && c.canCleanStaleProxy && c.issueKind == .staleProxy && c.issue.contains("清理代理残留"),
+                  "T02/M05 regression: residual cleanup entry disappeared after duplicate frame + reactivate: port=\(c.staleProxyPort) canClean=\(c.canCleanStaleProxy)")
+
+        // 切换到 proxy_unconfirmed：不得误导用户执行缺乏依据的残留清理（staleProxyPort 归零、canCleanStaleProxy=false）。
+        c.qaReceive(makeStateFrame(proxy: "127.0.0.1:\(t02Port)", recovery: true, failure: "proxy_unconfirmed", residualPort: 0))
+        try check(c.staleProxyPort == 0 && !c.canCleanStaleProxy && c.issueKind == .proxyRecovery && c.canRetryProxyRecovery,
+                  "T02 unconfirmed must hide stale clean entry and expose retry recovery: port=\(c.staleProxyPort) canClean=\(c.canCleanStaleProxy)")
+
+        // 切回 proxy_residual，然后模拟后台确认恢复完成 -> 旧警告、残留端口和入口全部消失。
+        c.qaReceive(residualFrame)
+        try check(c.staleProxyPort == t02Port && c.canCleanStaleProxy, "T02 re-entered residual")
+        _ = try await reply(c, "proxy", ["on": false])
+        try await wait("T02 listener stopped") { c.proxy.isEmpty }
+        c.qaReceive(makeStateFrame(proxy: "", recovery: false, failure: "", residualPort: 0))
+        try check(c.staleProxyPort == 0 && !c.canCleanStaleProxy && !c.hasServiceProxyRecovery && c.issue.isEmpty && c.issueKind == .none,
+                  "T02 recovery completion must clear warning and cleanup entry: port=\(c.staleProxyPort) issue=\(c.issue)")
+
+        // 普通历史无人监听残留：保留原有清理入口且弹窗准确描述为「无人监听」。
+        let deadHistoryPort = try allocateFreeLocalPort()
+        c.staleProxyPort = deadHistoryPort
+        try check(!c.hasLiveResidualListener && c.canCleanStaleProxy &&
+                  c.cleanStaleProxyConfirmationText.contains("无人监听") &&
+                  c.cleanStaleProxyConfirmationText.contains("127.0.0.1:\(deadHistoryPort)"),
+                  "T02 dead history residual must retain 无人监听 wording and cleanup entry")
+        c.staleProxyPort = 0
+
+        // ── T01：手动清理失败/无实际变更/复核异常后的真实联网保护（表驱动覆盖 A–G 及原端口被占） ──
+        struct CleanCase {
+            let id: String
+            let serviceRecovery: Bool
+            let startListener: Bool
+            let initialCommitted: Bool
+            let initialLive: Bool
+            let authSucceeds: Bool
+            let cleanerCode: String
+            let cleanerClearsCommitted: Bool
+            let cleanerClearsLive: Bool
+            let recheckUnconfirmed: Bool
+            let occupyPortDuringClean: Bool
+            let expectListeningAfter: Bool
+            let expectLiveProxyAfter: Bool
+            let expectRecoveryAfter: Bool
+            let expectStalePortKept: Bool
+            let expectCanCleanAfter: Bool
+            let expectRecoveredNotice: Bool
+            let expectIssueKind: Core.IssueKind
+            let expectIssueContains: String
+        }
+
+        let cases: [CleanCase] = [
+            // A：后台重启 residual + 保活监听，清理成功并确认持久化与运行态均清除。
+            CleanCase(id: "A-clean-success", serviceRecovery: true, startListener: true,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "off", cleanerClearsCommitted: true, cleanerClearsLive: true,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: false, expectLiveProxyAfter: false, expectRecoveryAfter: false,
+                      expectStalePortKept: false, expectCanCleanAfter: false, expectRecoveredNotice: true,
+                      expectIssueKind: .none, expectIssueContains: ""),
+            // B：仅运行态残留（持久化已空），清理器无配置变更返回 off -> 复核仍为 residual -> 绝不提前报恢复成功，必须精确恢复原端口监听！
+            CleanCase(id: "B-live-only-residual", serviceRecovery: true, startListener: true,
+                      initialCommitted: false, initialLive: true, authSucceeds: true,
+                      cleanerCode: "off", cleanerClearsCommitted: false, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: true, expectLiveProxyAfter: true, expectRecoveryAfter: true,
+                      expectStalePortKept: true, expectCanCleanAfter: true, expectRecoveredNotice: false,
+                      expectIssueKind: .staleProxy, expectIssueContains: "已恢复本地监听"),
+            // C：持久化和运行态均有残留，清理器 Commit 失败返回 permission -> 精确恢复原端口监听防断网！
+            CleanCase(id: "C-commit-failed", serviceRecovery: true, startListener: true,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "permission", cleanerClearsCommitted: false, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: true, expectLiveProxyAfter: true, expectRecoveryAfter: true,
+                      expectStalePortKept: true, expectCanCleanAfter: true, expectRecoveredNotice: false,
+                      expectIssueKind: .staleProxy, expectIssueContains: "已恢复本地监听"),
+            // D：Commit 成功但 Apply 失败（运行态仍指向原端口），清理器返回 permission -> 精确恢复原端口监听防断网！
+            CleanCase(id: "D-apply-failed", serviceRecovery: true, startListener: true,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "permission", cleanerClearsCommitted: true, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: true, expectLiveProxyAfter: true, expectRecoveryAfter: true,
+                      expectStalePortKept: true, expectCanCleanAfter: true, expectRecoveredNotice: false,
+                      expectIssueKind: .staleProxy, expectIssueContains: "已恢复本地监听"),
+            // E：清理器返回 off，复核阶段返回 unconfirmed -> 绝不提前宣告网络恢复，精确恢复原端口监听并转交重试恢复入口！
+            CleanCase(id: "E-recheck-unconfirmed", serviceRecovery: true, startListener: true,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "off", cleanerClearsCommitted: true, cleanerClearsLive: true,
+                      recheckUnconfirmed: true, occupyPortDuringClean: false,
+                      expectListeningAfter: true, expectLiveProxyAfter: false, expectRecoveryAfter: true,
+                      expectStalePortKept: false, expectCanCleanAfter: false, expectRecoveredNotice: false,
+                      expectIssueKind: .proxyRecovery, expectIssueContains: "已恢复本地监听"),
+            // F：用户取消授权 / 授权失败 -> 原监听全程不受影响，不调用清理器！
+            CleanCase(id: "F-auth-cancelled", serviceRecovery: true, startListener: true,
+                      initialCommitted: true, initialLive: true, authSucceeds: false,
+                      cleanerCode: "off", cleanerClearsCommitted: false, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: true, expectLiveProxyAfter: true, expectRecoveryAfter: true,
+                      expectStalePortKept: true, expectCanCleanAfter: true, expectRecoveredNotice: false,
+                      expectIssueKind: .staleProxy, expectIssueContains: "授权"),
+            // G1：原本无人监听的历史死端口残留清理失败 -> 绝不能错误启动新监听！
+            CleanCase(id: "G1-history-dead-failed", serviceRecovery: false, startListener: false,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "permission", cleanerClearsCommitted: false, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: false, expectLiveProxyAfter: true, expectRecoveryAfter: false,
+                      expectStalePortKept: true, expectCanCleanAfter: true, expectRecoveredNotice: false,
+                      expectIssueKind: .staleProxy, expectIssueContains: "授权"),
+            // G2：原本无人监听的历史死端口残留清理成功 -> 不启动监听，正确清理并提示恢复。
+            CleanCase(id: "G2-history-dead-cleaned", serviceRecovery: false, startListener: false,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "off", cleanerClearsCommitted: true, cleanerClearsLive: true,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: false, expectLiveProxyAfter: false, expectRecoveryAfter: false,
+                      expectStalePortKept: false, expectCanCleanAfter: false, expectRecoveredNotice: true,
+                      expectIssueKind: .none, expectIssueContains: ""),
+            // H：清理失败且原端口在清理期间被外部占用 -> 绝不误报成功，绝不偷偷换绑随机端口，如实提示端口被占！
+            CleanCase(id: "H-port-occupied", serviceRecovery: true, startListener: true,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "permission", cleanerClearsCommitted: false, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: true,
+                      expectListeningAfter: false, expectLiveProxyAfter: true, expectRecoveryAfter: true,
+                      expectStalePortKept: true, expectCanCleanAfter: true, expectRecoveredNotice: false,
+                      expectIssueKind: .staleProxy, expectIssueContains: "已被占用"),
+        ]
+
+        for tc in cases {
+            if !c.proxy.isEmpty {
+                _ = try await reply(c, "proxy", ["on": false])
+                try await wait("\(tc.id) clean initial listener") { c.proxy.isEmpty }
+            }
+            c.clearMessages()
+            c.staleProxyPort = 0
+
+            let port = try allocateFreeLocalPort()
+            if tc.startListener {
+                _ = try await reply(c, "proxy", ["on": true, "port": port])
+                try await wait("\(tc.id) keepalive listener ready") { c.proxyPort == port && isLocalPortListening(port) }
+            }
+
+            var simCommitted = tc.initialCommitted
+            var simLive = tc.initialLive
+            var simRecovery = tc.serviceRecovery
+            var simFailure = tc.serviceRecovery ? "proxy_residual" : ""
+            var simResidualPort = tc.serviceRecovery ? port : 0
+            var cleanerCalls = 0
+            var cleanerSawDeadPort = false
+            var noticeBeforeRecheckDone: String?
+            var recheckCalls = 0
+            var occupiedFD: Int32 = -1
+            defer {
+                c.qaOverlayState = nil
+                if occupiedFD >= 0 { close(occupiedFD) }
+            }
+
+            c.qaOverlayState = { frame in
+                frame["sysProxy"] = false
+                frame["sysProxyChanging"] = false
+                frame["sysProxyRecovery"] = simRecovery
+                frame["sysProxyFailure"] = simFailure
+                frame["sysProxyResidualPort"] = simResidualPort
+            }
+
+            if tc.serviceRecovery {
+                c.qaReceive(makeStateFrame(proxy: tc.startListener ? "127.0.0.1:\(port)" : "", recovery: true, failure: "proxy_residual", residualPort: port))
+            } else {
+                c.qaReceive(makeStateFrame(proxy: "", recovery: false, failure: "", residualPort: 0))
+                c.staleProxyPort = port
+                c.setIssue(c.staleProxyMessage, kind: .staleProxy)
+            }
+
+            c.qaAuthorizeClean = {
+                if tc.authSucceeds { return "qa-auth-token" }
+                throw Vault.Issue.access
+            }
+            c.qaRunCleaner = { cleanPort, done in
+                cleanerCalls += 1
+                cleanerSawDeadPort = (cleanPort == port) && !isLocalPortListening(cleanPort)
+                if tc.cleanerClearsCommitted { simCommitted = false }
+                if tc.cleanerClearsLive { simLive = false }
+                if tc.occupyPortDuringClean {
+                    occupiedFD = (try? bindOccupyingSocket(port: port)) ?? -1
+                }
+                DispatchQueue.main.async { done(tc.cleanerCode) }
+            }
+            c.qaServiceRestoreOverride = { _, done in
+                recheckCalls += 1
+                // M03 关键断言点：复核刚触发、尚无权威结果时，绝不能已经提前写入「网络已恢复」等成功提示！
+                noticeBeforeRecheckDone = c.notice
+                let outcome: String
+                var data: Fields = [:]
+                if tc.recheckUnconfirmed {
+                    outcome = "unconfirmed"
+                    data = ["outcome": outcome]
+                } else if simCommitted || simLive {
+                    outcome = "residual"
+                    data = ["outcome": outcome, "port": port]
+                } else {
+                    outcome = "clean"
+                    data = ["outcome": outcome]
+                }
+                DispatchQueue.main.async {
+                    // 同步后台权威状态（保持真实 c.proxy 地址不被伪造覆盖）。
+                    switch outcome {
+                    case "clean":
+                        simRecovery = false
+                        simFailure = ""
+                        simResidualPort = 0
+                    case "residual":
+                        simRecovery = true
+                        simFailure = "proxy_residual"
+                        simResidualPort = port
+                    default:
+                        simRecovery = true
+                        simFailure = "proxy_unconfirmed"
+                        simResidualPort = 0
+                    }
+                    c.qaReceive(makeStateFrame(proxy: c.proxy, recovery: simRecovery, failure: simFailure, residualPort: simResidualPort))
+                    done(["event": "response", "op": "sysProxy", "data": data])
+                }
+            }
+
+            var finished = false
+            c.proxyReleased = { finished = true }
+            c.cleanStaleProxy()
+            try await wait("\(tc.id) cleanStaleProxy completed") { finished && !c.proxyChanging }
+
+            if tc.authSucceeds {
+                try check(cleanerCalls == 1 && cleanerSawDeadPort,
+                          "T01(\(tc.id)): cleaner must run once after listener stopped: calls=\(cleanerCalls) dead=\(cleanerSawDeadPort)")
+            } else {
+                try check(cleanerCalls == 0, "T01(\(tc.id)): cancelled auth must never invoke cleaner")
+            }
+            if tc.serviceRecovery && tc.authSucceeds && tc.cleanerCode == "off" {
+                try check(recheckCalls == 1, "T01(\(tc.id)): service residual off must trigger authoritative recheck")
+                try check((noticeBeforeRecheckDone ?? "").isEmpty,
+                          "T01/M03(\(tc.id)): premature recovery notice before recheck finished: \(noticeBeforeRecheckDone ?? "")")
+            }
+            if tc.occupyPortDuringClean {
+                try check(c.proxy.isEmpty, "T01(\(tc.id)): occupied original port must not open random port, got \(c.proxy)")
+            } else if tc.expectListeningAfter {
+                try check(c.proxyPort == port && isLocalPortListening(port),
+                          "T01/M01/M02(\(tc.id)): expected exact original port \(port) listening, got proxy=\(c.proxy) tcp=\(isLocalPortListening(port))")
+            } else {
+                try check(c.proxy.isEmpty && !isLocalPortListening(port),
+                          "T01(\(tc.id)): unexpected listener left active on \(port): proxy=\(c.proxy)")
+            }
+            try check(simLive == tc.expectLiveProxyAfter, "T01(\(tc.id)): live proxy state mismatch")
+            try check(c.hasServiceProxyRecovery == tc.expectRecoveryAfter,
+                      "T01(\(tc.id)): recovery responsibility mismatch: hasServiceRecovery=\(c.hasServiceProxyRecovery)")
+            try check((c.staleProxyPort == port) == tc.expectStalePortKept,
+                      "T01(\(tc.id)): staleProxyPort mismatch: got=\(c.staleProxyPort) wantKept=\(tc.expectStalePortKept)")
+            try check(c.canCleanStaleProxy == tc.expectCanCleanAfter,
+                      "T01(\(tc.id)): canCleanStaleProxy mismatch: got=\(c.canCleanStaleProxy) want=\(tc.expectCanCleanAfter)")
+            if tc.expectRecoveredNotice {
+                try check(c.notice.contains("网络已恢复") && c.issue.isEmpty && c.issueKind == .none,
+                          "T01(\(tc.id)): expected clean recovery notice, got notice=\(c.notice) issue=\(c.issue)")
+            } else {
+                try check(!c.notice.contains("网络已恢复") && !c.notice.contains("已恢复"),
+                          "T01/M03(\(tc.id)): must not claim recovery succeeded: notice=\(c.notice)")
+                try check(c.issueKind == tc.expectIssueKind && c.issue.contains(tc.expectIssueContains),
+                          "T01(\(tc.id)): issue mismatch: kind=\(c.issueKind) issue=\(c.issue)")
+            }
+
+            // 对场景 B 额外验证：连续重复执行恢复操作仍返回 residual 且原监听继续保活；待真正清掉运行态后再重试则彻底释放！
+            if tc.id == "B-live-only-residual" {
+                for round in 1...2 {
+                    c.setSystemProxy(false, recover: true)
+                    try await wait("B repeat retry \(round)") { !c.proxyChanging }
+                    try check(c.hasServiceProxyRecovery && c.staleProxyPort == port && c.proxyPort == port && isLocalPortListening(port),
+                              "T01(B) repeat restore \(round) must keep residual port and listener")
+                }
+                simLive = false
+                c.setSystemProxy(false, recover: true)
+                try await wait("B final clean restore") { !c.proxyChanging && !c.hasServiceProxyRecovery }
+                try check(c.staleProxyPort == 0 && c.issue.isEmpty && c.issueKind == .none,
+                          "T01(B) final clean restore must clear stale state")
+            }
+
+            if occupiedFD >= 0 {
+                close(occupiedFD)
+                occupiedFD = -1
+            }
+            c.qaOverlayState = nil
+            if !c.proxy.isEmpty {
+                _ = try await reply(c, "proxy", ["on": false])
+                try await wait("\(tc.id) teardown listener") { c.proxy.isEmpty }
+            }
+            c.qaReceive(makeStateFrame(proxy: "", recovery: false, failure: "", residualPort: 0))
+            c.clearMessages()
+            c.staleProxyPort = 0
+        }
     }
 }

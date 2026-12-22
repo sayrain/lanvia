@@ -9,11 +9,19 @@ enum { LV_API = 1, LV_DNS_MAX = 8, LV_AUTH_BYTES = 32 };
 enum lv_status {
     LV_OK = 0, LV_PERMISSION, LV_CONFLICT, LV_DNS, LV_LOST, LV_UNSUPPORTED,
     LV_IDENTITY, LV_PATH, LV_INTERFACE, LV_INSTALL_ROUTE, LV_INSTALL_DNS, LV_BUSY,
-    LV_LAST_STATUS = LV_BUSY
+    LV_RECOVERY,
+    LV_LAST_STATUS = LV_RECOVERY
 };
 enum lv_op {
     LV_PREPARE = 1, LV_COMMIT, LV_RELEASE, LV_IDENTIFY, LV_REFRESH,
-    LV_PROXY_ENABLE, LV_PROXY_RESTORE
+    LV_PROXY_ENABLE, LV_PROXY_RESTORE, LV_PROXY_RECOVER
+};
+enum lv_recover_outcome {
+    LV_RECOVER_UNCONFIRMED = 0,
+    LV_RECOVER_RESTORED = 1,
+    LV_RECOVER_NO_RECORD_CLEAN = 2,
+    LV_RECOVER_NO_RECORD_RESIDUAL = 3,
+    LV_RECOVER_EXTERNAL_CHANGED = 4
 };
 enum lv_state { LV_IDLE = 0, LV_READY, LV_ACTIVE };
 
@@ -45,6 +53,7 @@ static inline enum lv_status lv_proxy_allowed(uint64_t version, uint64_t op, boo
     if (version!=LV_API) return LV_UNSUPPORTED;
     if (op==LV_PROXY_RESTORE) return active && samePeer ? LV_OK : LV_PERMISSION;
     if (!console) return LV_PERMISSION;
+    if (op==LV_PROXY_RECOVER) return active ? LV_BUSY : LV_OK;
     if (op==LV_PROXY_ENABLE) {
         if (active) return LV_CONFLICT;
         if (port<1024 || port>65535) return LV_UNSUPPORTED;

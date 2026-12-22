@@ -20,126 +20,286 @@ extension Dictionary where Key == String, Value == Any {
 
 enum Vault {
     enum Issue: Error { case access }
+    enum ReplaceOutcome: Equatable {
+        case saved
+        case savedLegacyCleanupFailed
+    }
+    enum CredentialSaveContext: Equatable {
+        case sameAccountPassword
+        case switchedAccountPassword
+        case wireGuardPrivateKey
+    }
+
+    /// 本机 0600 加密凭据文件存储核心：生产环境与隔离测试共用同一份 AES-256-GCM 原子落盘与旧钥匙串清理分离逻辑。
+    struct FileStore {
+        let directory: URL
+        let removeLegacyPrefix: (String) throws -> Void
+        let removeLegacyAccount: (String) throws -> Void
+        let legacyMasterKey: () throws -> Data?
+        let legacyMasterExists: () -> Bool
+
+        private static let credentialsSalt = Data("Lanvia-vault-v1".utf8)
+        private static let credentialsAAD = Data("Lanvia credentials v1".utf8)
+        private static let maxCredentialsFileBytes = 4 * 1024 * 1024
+
+        var keyFileURL: URL { directory.appendingPathComponent("vault.key") }
+        var credentialsFileURL: URL { directory.appendingPathComponent("credentials.lv") }
+
+        private var hasLegacyEncryptedFiles: Bool {
+            ["settings.lv", "previous.lv", "traffic.lv", "proxy-recovery.lv"].contains {
+                FileManager.default.fileExists(atPath: directory.appendingPathComponent($0).path)
+            }
+        }
+
+        private static func isPrivate(_ st: stat, directory: Bool) -> Bool {
+            guard st.st_uid == geteuid(), (st.st_mode & 0o077) == 0 else { return false }
+            if directory { return (st.st_mode & S_IFMT) == S_IFDIR }
+            return (st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1
+        }
+
+        private func ensurePrivateDirectory() throws {
+            let dir = directory
+            var st = stat()
+            if lstat(dir.path, &st) != 0 {
+                guard errno == ENOENT else { throw Issue.access }
+                do {
+                    try FileManager.default.createDirectory(at: dir.deletingLastPathComponent(), withIntermediateDirectories: true)
+                } catch {
+                    throw Issue.access
+                }
+                if mkdir(dir.path, 0o700) != 0 && errno != EEXIST {
+                    throw Issue.access
+                }
+                guard lstat(dir.path, &st) == 0 else { throw Issue.access }
+            }
+            guard Self.isPrivate(st, directory: true) else { throw Issue.access }
+        }
+
+        func readPrivateFile(_ url: URL, maxBytes: Int) throws -> Data? {
+            var st = stat()
+            if lstat(url.path, &st) != 0 {
+                if errno == ENOENT { return nil }
+                throw Issue.access
+            }
+            guard Self.isPrivate(st, directory: false), st.st_size >= 0, st.st_size <= off_t(maxBytes) else {
+                throw Issue.access
+            }
+            let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+            guard fd >= 0 else { throw Issue.access }
+            defer { close(fd) }
+            var actual = stat()
+            guard fstat(fd, &actual) == 0,
+                  Self.isPrivate(actual, directory: false),
+                  actual.st_dev == st.st_dev,
+                  actual.st_ino == st.st_ino,
+                  actual.st_size >= 0,
+                  actual.st_size <= off_t(maxBytes) else {
+                throw Issue.access
+            }
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = read(fd, &buffer, buffer.count)
+                if n > 0 {
+                    if data.count + n > maxBytes { throw Issue.access }
+                    data.append(contentsOf: buffer[0..<n])
+                } else if n == 0 {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    throw Issue.access
+                }
+            }
+            return data
+        }
+
+        private func writePrivateFile(_ data: Data, to url: URL) throws {
+            try ensurePrivateDirectory()
+            let tempURL = directory.appendingPathComponent(".vault-tmp-\(UUID().uuidString)")
+            let fd = open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { throw Issue.access }
+            var closed = false
+            let cleanup: () -> Void = {
+                if !closed { close(fd); closed = true }
+                unlink(tempURL.path)
+            }
+            do {
+                try data.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress else { return }
+                    var written = 0
+                    while written < raw.count {
+                        let n = write(fd, base.advanced(by: written), raw.count - written)
+                        if n > 0 {
+                            written += n
+                        } else if n < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            throw Issue.access
+                        }
+                    }
+                }
+                guard fchmod(fd, 0o600) == 0, fsync(fd) == 0, close(fd) == 0 else {
+                    closed = true
+                    throw Issue.access
+                }
+                closed = true
+                guard rename(tempURL.path, url.path) == 0 else { throw Issue.access }
+            } catch {
+                cleanup()
+                throw error
+            }
+        }
+
+        private static func deriveCredentialsKey(master: Data) -> SymmetricKey {
+            HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: master),
+                salt: credentialsSalt,
+                info: credentialsAAD,
+                outputByteCount: 32
+            )
+        }
+
+        func readCredentialsStore(master: Data) throws -> [String: String] {
+            guard let combined = try readPrivateFile(credentialsFileURL, maxBytes: Self.maxCredentialsFileBytes) else {
+                return [:]
+            }
+            guard let box = try? AES.GCM.SealedBox(combined: combined),
+                  let plaintext = try? AES.GCM.open(box, using: Self.deriveCredentialsKey(master: master), authenticating: Self.credentialsAAD),
+                  let map = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
+                throw Issue.access
+            }
+            return map
+        }
+
+        func writeCredentialsStore(_ map: [String: String], master: Data) throws {
+            if map.isEmpty {
+                if unlink(credentialsFileURL.path) != 0 && errno != ENOENT {
+                    throw Issue.access
+                }
+                return
+            }
+            guard let plaintext = try? JSONEncoder().encode(map),
+                  let sealed = try? AES.GCM.seal(plaintext, using: Self.deriveCredentialsKey(master: master), authenticating: Self.credentialsAAD),
+                  let combined = sealed.combined else {
+                throw Issue.access
+            }
+            try writePrivateFile(combined, to: credentialsFileURL)
+        }
+
+        func masterKeyData(create: Bool) throws -> Data {
+            if let local = try readPrivateFile(keyFileURL, maxBytes: 64) {
+                guard local.count == 32 else { throw Issue.access }
+                return local
+            }
+            let hasExistingData = hasLegacyEncryptedFiles
+            if (!create || hasExistingData) && legacyMasterExists() {
+                guard let migrated = try legacyMasterKey(), migrated.count == 32 else {
+                    throw Issue.access
+                }
+                try writePrivateFile(migrated, to: keyFileURL)
+                return migrated
+            }
+            guard create && !hasExistingData else { throw Issue.access }
+            let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+            try writePrivateFile(key, to: keyFileURL)
+            return key
+        }
+
+        func getLocal(_ account: String) throws -> Data? {
+            guard let localKey = try readPrivateFile(keyFileURL, maxBytes: 64) else { return nil }
+            guard localKey.count == 32 else { throw Issue.access }
+            let map = try readCredentialsStore(master: localKey)
+            guard let encoded = map[account] else { return nil }
+            guard let decoded = Data(base64Encoded: encoded) else { throw Issue.access }
+            return decoded
+        }
+
+        /// 原子替换同一配置下的全部历史凭据：
+        /// - 本地加密文件写入失败直接抛出 Issue.access，原凭据文件完好无损；
+        /// - 本地加密文件确认落盘后再清理旧版钥匙串同配置残留；若清理失败返回 .savedLegacyCleanupFailed，绝不误报为写入失败。
+        @discardableResult
+        func replace(profileID: String, account: String, data: Data) throws -> ReplaceOutcome {
+            let master = try masterKeyData(create: true)
+            var map = try readCredentialsStore(master: master)
+            if !profileID.isEmpty {
+                let prefix = "vpn.\(profileID)."
+                map = map.filter { !$0.key.hasPrefix(prefix) }
+            }
+            map[account] = data.base64EncodedString()
+            try writeCredentialsStore(map, master: master)
+            do {
+                if !profileID.isEmpty {
+                    try removeLegacyPrefix("vpn.\(profileID).")
+                } else {
+                    try removeLegacyAccount(account)
+                }
+                return .saved
+            } catch {
+                return .savedLegacyCleanupFailed
+            }
+        }
+    }
+
     #if LANVIA_QA
     private static var fixture: [String:Data] = [:]
+    static var qaFailNextWrite = false
+    static var qaFailNextLegacyCleanup = false
+    static func qaResetFaults() {
+        qaFailNextWrite = false
+        qaFailNextLegacyCleanup = false
+    }
     static func get(_ account:String) throws -> Data? { fixture[account] }
     static func remove(_ account:String) throws { fixture.removeValue(forKey:account) }
-    static func save(_ data:Data,account:String) throws { fixture[account]=data }
+    static func removeAll(profileID:String) throws {
+        guard !profileID.isEmpty else { return }
+        let prefix = "vpn.\(profileID)."
+        for key in fixture.keys where key.hasPrefix(prefix) {
+            fixture.removeValue(forKey: key)
+        }
+    }
+    static func save(_ data:Data,account:String) throws {
+        if qaFailNextWrite {
+            qaFailNextWrite = false
+            throw Issue.access
+        }
+        fixture[account]=data
+    }
+    /// 原子替换指定配置的全部凭据：写入失败时抛出异常且不破坏既有凭据；写入成功但旧钥匙串清理失败时返回明确结果。
+    @discardableResult
+    static func replace(profileID:String, account:String, data:Data) throws -> ReplaceOutcome {
+        if qaFailNextWrite {
+            qaFailNextWrite = false
+            throw Issue.access
+        }
+        var next = fixture
+        if !profileID.isEmpty {
+            let prefix = "vpn.\(profileID)."
+            for key in next.keys where key.hasPrefix(prefix) {
+                next.removeValue(forKey: key)
+            }
+        }
+        next[account] = data
+        fixture = next
+        if qaFailNextLegacyCleanup {
+            qaFailNextLegacyCleanup = false
+            return .savedLegacyCleanupFailed
+        }
+        return .saved
+    }
     static func master(create:Bool) throws -> String { throw Issue.access }
     #else
     private static let lock = NSLock()
     private static let masterAccount = "config-v1"
-    private static let credentialsSalt = Data("Lanvia-vault-v1".utf8)
-    private static let credentialsAAD = Data("Lanvia credentials v1".utf8)
-    private static let maxCredentialsFileBytes = 4 * 1024 * 1024
 
-    private static var keyFileURL: URL { Brand.data.appendingPathComponent("vault.key") }
-    private static var credentialsFileURL: URL { Brand.data.appendingPathComponent("credentials.lv") }
-
-    private static var hasLegacyEncryptedFiles: Bool {
-        ["settings.lv", "previous.lv", "traffic.lv", "proxy-recovery.lv"].contains {
-            FileManager.default.fileExists(atPath: Brand.data.appendingPathComponent($0).path)
-        }
-    }
-
-    private static func isPrivate(_ st: stat, directory: Bool) -> Bool {
-        guard st.st_uid == geteuid(), (st.st_mode & 0o077) == 0 else { return false }
-        if directory { return (st.st_mode & S_IFMT) == S_IFDIR }
-        return (st.st_mode & S_IFMT) == S_IFREG && st.st_nlink == 1
-    }
-
-    private static func ensurePrivateDirectory() throws {
-        let dir = Brand.data
-        var st = stat()
-        if lstat(dir.path, &st) != 0 {
-            guard errno == ENOENT else { throw Issue.access }
-            do {
-                try FileManager.default.createDirectory(at: dir.deletingLastPathComponent(), withIntermediateDirectories: true)
-            } catch {
-                throw Issue.access
-            }
-            if mkdir(dir.path, 0o700) != 0 && errno != EEXIST {
-                throw Issue.access
-            }
-            guard lstat(dir.path, &st) == 0 else { throw Issue.access }
-        }
-        guard isPrivate(st, directory: true) else { throw Issue.access }
-    }
-
-    private static func readPrivateFile(_ url: URL, maxBytes: Int) throws -> Data? {
-        var st = stat()
-        if lstat(url.path, &st) != 0 {
-            if errno == ENOENT { return nil }
-            throw Issue.access
-        }
-        guard isPrivate(st, directory: false), st.st_size >= 0, st.st_size <= off_t(maxBytes) else {
-            throw Issue.access
-        }
-        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
-        guard fd >= 0 else { throw Issue.access }
-        defer { close(fd) }
-        var actual = stat()
-        guard fstat(fd, &actual) == 0,
-              isPrivate(actual, directory: false),
-              actual.st_dev == st.st_dev,
-              actual.st_ino == st.st_ino,
-              actual.st_size >= 0,
-              actual.st_size <= off_t(maxBytes) else {
-            throw Issue.access
-        }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let n = read(fd, &buffer, buffer.count)
-            if n > 0 {
-                if data.count + n > maxBytes { throw Issue.access }
-                data.append(contentsOf: buffer[0..<n])
-            } else if n == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                throw Issue.access
-            }
-        }
-        return data
-    }
-
-    private static func writePrivateFile(_ data: Data, to url: URL) throws {
-        try ensurePrivateDirectory()
-        let tempURL = Brand.data.appendingPathComponent(".vault-tmp-\(UUID().uuidString)")
-        let fd = open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else { throw Issue.access }
-        var closed = false
-        let cleanup: () -> Void = {
-            if !closed { close(fd); closed = true }
-            unlink(tempURL.path)
-        }
-        do {
-            try data.withUnsafeBytes { raw in
-                guard let base = raw.baseAddress else { return }
-                var written = 0
-                while written < raw.count {
-                    let n = write(fd, base.advanced(by: written), raw.count - written)
-                    if n > 0 {
-                        written += n
-                    } else if n < 0 && errno == EINTR {
-                        continue
-                    } else {
-                        throw Issue.access
-                    }
-                }
-            }
-            guard fchmod(fd, 0o600) == 0, fsync(fd) == 0, close(fd) == 0 else {
-                closed = true
-                throw Issue.access
-            }
-            closed = true
-            guard rename(tempURL.path, url.path) == 0 else { throw Issue.access }
-        } catch {
-            cleanup()
-            throw error
-        }
+    private static var liveStore: FileStore {
+        FileStore(
+            directory: Brand.data,
+            removeLegacyPrefix: { try legacyKeychainDeleteAll(prefix: $0) },
+            removeLegacyAccount: { try legacyKeychainDeleteIfExists($0) },
+            legacyMasterKey: { try legacyKeychainGet(masterAccount) },
+            legacyMasterExists: { legacyKeychainExists(masterAccount) }
+        )
     }
 
     private static func legacyQuery(_ account: String) -> Fields {
@@ -168,117 +328,109 @@ enum Vault {
         return data
     }
 
-    private static func legacyKeychainDeleteIfExists(_ account: String) {
+    private static func legacyKeychainDeleteIfExists(_ account: String) throws {
         guard legacyKeychainExists(account) else { return }
-        _ = SecItemDelete(legacyQuery(account) as CFDictionary)
-    }
-
-    private static func deriveCredentialsKey(master: Data) -> SymmetricKey {
-        HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: master),
-            salt: credentialsSalt,
-            info: credentialsAAD,
-            outputByteCount: 32
-        )
-    }
-
-    private static func readCredentialsStoreLocked(master: Data) throws -> [String: String] {
-        guard let combined = try readPrivateFile(credentialsFileURL, maxBytes: maxCredentialsFileBytes) else {
-            return [:]
-        }
-        guard let box = try? AES.GCM.SealedBox(combined: combined),
-              let plaintext = try? AES.GCM.open(box, using: deriveCredentialsKey(master: master), authenticating: credentialsAAD),
-              let map = try? JSONDecoder().decode([String: String].self, from: plaintext) else {
+        let status = SecItemDelete(legacyQuery(account) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
             throw Issue.access
         }
-        return map
     }
 
-    private static func writeCredentialsStoreLocked(_ map: [String: String], master: Data) throws {
-        if map.isEmpty {
-            if unlink(credentialsFileURL.path) != 0 && errno != ENOENT {
-                throw Issue.access
-            }
-            return
+    /// 仅枚举旧钥匙串元数据属性并按前缀清除同配置的全部遗留项（不请求密文，绝不触发钥匙串密码弹窗）。
+    private static func legacyKeychainDeleteAll(prefix: String) throws {
+        let query: Fields = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Brand.keychain,
+            kSecAttrSynchronizable as String: false,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return }
+        guard status == errSecSuccess else { throw Issue.access }
+        let rows = result as? [[String: Any]] ?? []
+        for row in rows {
+            guard let account = row[kSecAttrAccount as String] as? String, account.hasPrefix(prefix) else { continue }
+            let del = SecItemDelete(legacyQuery(account) as CFDictionary)
+            guard del == errSecSuccess || del == errSecItemNotFound else { throw Issue.access }
         }
-        guard let plaintext = try? JSONEncoder().encode(map),
-              let sealed = try? AES.GCM.seal(plaintext, using: deriveCredentialsKey(master: master), authenticating: credentialsAAD),
-              let combined = sealed.combined else {
-            throw Issue.access
-        }
-        try writePrivateFile(combined, to: credentialsFileURL)
-    }
-
-    /// 优先从本机 0600 私有密钥文件读取 32 字节主密钥（零钥匙串弹窗）；
-    /// 仅当旧版加密配置已存在且尚未迁移时，一次性从旧钥匙串读取并落盘到 vault.key。
-    private static func masterKeyDataLocked(create: Bool) throws -> Data {
-        if let local = try readPrivateFile(keyFileURL, maxBytes: 64) {
-            guard local.count == 32 else { throw Issue.access }
-            return local
-        }
-        let hasExistingData = hasLegacyEncryptedFiles
-        if (!create || hasExistingData) && legacyKeychainExists(masterAccount) {
-            guard let migrated = try legacyKeychainGet(masterAccount), migrated.count == 32 else {
-                throw Issue.access
-            }
-            try writePrivateFile(migrated, to: keyFileURL)
-            return migrated
-        }
-        guard create && !hasExistingData else { throw Issue.access }
-        let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        try writePrivateFile(key, to: keyFileURL)
-        return key
     }
 
     static func get(_ account: String) throws -> Data? {
         lock.lock()
         defer { lock.unlock() }
-        if let localKey = try readPrivateFile(keyFileURL, maxBytes: 64) {
-            guard localKey.count == 32 else { throw Issue.access }
-            let map = try readCredentialsStoreLocked(master: localKey)
-            if let encoded = map[account] {
-                guard let decoded = Data(base64Encoded: encoded) else { throw Issue.access }
-                return decoded
-            }
+        let store = liveStore
+        if let local = try store.getLocal(account) {
+            return local
         }
         // 仅当旧钥匙串确实存在该 VPN 凭据元数据时，才做一次性读取并平滑迁入本机加密凭据库。
         guard legacyKeychainExists(account) else { return nil }
         guard let legacy = try legacyKeychainGet(account) else { return nil }
-        let master = try masterKeyDataLocked(create: true)
-        var map = try readCredentialsStoreLocked(master: master)
+        let master = try store.masterKeyData(create: true)
+        var map = try store.readCredentialsStore(master: master)
         map[account] = legacy.base64EncodedString()
-        try writeCredentialsStoreLocked(map, master: master)
-        legacyKeychainDeleteIfExists(account)
+        try store.writeCredentialsStore(map, master: master)
+        try? legacyKeychainDeleteIfExists(account)
         return legacy
     }
 
     static func save(_ data: Data, account: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        let master = try masterKeyDataLocked(create: true)
-        var map = try readCredentialsStoreLocked(master: master)
+        let store = liveStore
+        let master = try store.masterKeyData(create: true)
+        var map = try store.readCredentialsStore(master: master)
         map[account] = data.base64EncodedString()
-        try writeCredentialsStoreLocked(map, master: master)
-        legacyKeychainDeleteIfExists(account)
+        try store.writeCredentialsStore(map, master: master)
+        try legacyKeychainDeleteIfExists(account)
+    }
+
+    /// 原子替换同一配置下的全部历史凭据：写入失败时原凭据文件完好无损；新凭据确认落盘后再清理旧版钥匙串同配置残留。
+    @discardableResult
+    static func replace(profileID: String, account: String, data: Data) throws -> ReplaceOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+        return try liveStore.replace(profileID: profileID, account: account, data: data)
     }
 
     static func remove(_ account: String) throws {
         lock.lock()
         defer { lock.unlock() }
-        if let localKey = try readPrivateFile(keyFileURL, maxBytes: 64) {
+        let store = liveStore
+        if let localKey = try store.readPrivateFile(store.keyFileURL, maxBytes: 64) {
             guard localKey.count == 32 else { throw Issue.access }
-            var map = try readCredentialsStoreLocked(master: localKey)
+            var map = try store.readCredentialsStore(master: localKey)
             if map.removeValue(forKey: account) != nil {
-                try writeCredentialsStoreLocked(map, master: localKey)
+                try store.writeCredentialsStore(map, master: localKey)
             }
         }
-        legacyKeychainDeleteIfExists(account)
+        try legacyKeychainDeleteIfExists(account)
+    }
+
+    /// 按配置 ID 彻底清理本机加密库与旧版钥匙串中的全部历史凭据，杜绝切换账号或改网关后遗留静默凭据。
+    static func removeAll(profileID: String) throws {
+        guard !profileID.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        let store = liveStore
+        let prefix = "vpn.\(profileID)."
+        if let localKey = try store.readPrivateFile(store.keyFileURL, maxBytes: 64) {
+            guard localKey.count == 32 else { throw Issue.access }
+            var map = try store.readCredentialsStore(master: localKey)
+            let before = map.count
+            map = map.filter { !$0.key.hasPrefix(prefix) }
+            if map.count != before {
+                try store.writeCredentialsStore(map, master: localKey)
+            }
+        }
+        try legacyKeychainDeleteAll(prefix: prefix)
     }
 
     static func master(create: Bool) throws -> String {
         lock.lock()
         defer { lock.unlock() }
-        return try masterKeyDataLocked(create: create).base64EncodedString()
+        return try liveStore.masterKeyData(create: create).base64EncodedString()
     }
     #endif
     static func account(_ profile: Fields, username: String) -> String {
@@ -368,8 +520,11 @@ enum Message {
         case "proxy_permission": return "系统未授权修改网络偏好设置。请确认权限后重试。"
         case "proxy_inactive": return "当前网络服务不可用或存在多个主服务。已保留系统设置。"
         case "proxy_conflict": return "当前服务已有代理或自动配置。请先在原应用中关闭，再交由 Lanvia 管理。"
-        case "proxy_recovery", "proxy_journal": return "有待恢复的代理设置。请在设置中检查并恢复上次由 Lanvia 接管的项目。"
+        case "proxy_recovery", "proxy_journal": return "系统代理恢复尚未完成。请再次关闭系统代理或在「设置」中点击「重试恢复…」。"
+        case "proxy_residual": return "后台网络服务已无待恢复记录，但当前系统代理仍指向本机端口（未自动覆盖）。请点「清理代理残留…」或核对系统网络代理设置。"
+        case "proxy_unconfirmed": return "后台网络服务已无待恢复记录，暂无法确认当前系统代理是否已恢复。请点「重试恢复…」再次核查或核对系统网络代理设置。"
         case "proxy_changed": return "网络或系统代理已变化。Lanvia 已停止接管，保留其他应用的修改。"
+        case "proxy_cancelled": return "本次系统代理开启请求已取消。"
         case "proxy_failed", "proxy_transport": return "系统代理组件未正常完成。请检查签名和待恢复设置。"
         case "port": return "端口不可用，请更改监听端口。"
         case "loop": return "连接将形成代理回环，已阻止。"
@@ -454,8 +609,16 @@ final class Core: ObservableObject {
     private(set) var samples: [SpeedSample] = []
     private(set) var revision = 0
     var lastProbeWarning = ""
+    enum IssueKind: Equatable {
+        case none
+        case proxyRecovery
+        case staleProxy
+    }
     @Published var notice = ""
-    @Published var issue = ""
+    @Published var issue = "" {
+        didSet { issueKind = .none }
+    }
+    private(set) var issueKind: IssueKind = .none
     @Published var ready = false
     @Published var systemProxy = false
     @Published var proxyChanging = false
@@ -463,10 +626,47 @@ final class Core: ObservableObject {
     @Published var certificateTrusted = true
     @Published var certificateInstalling = false
     var certificatePromptShown = false
-    var proxyViaService = false
     var proxyGuardSawListener = false
     var proxyGuard: ProxyControl?
     var proxyReleased: (() -> Void)?
+
+    func setIssue(_ text: String, kind: IssueKind = .none) {
+        issue = text
+        issueKind = text.isEmpty ? .none : kind
+    }
+
+    func clearIssue(of kind: IssueKind) {
+        if issueKind == kind { issue = "" }
+    }
+
+    /// 统一处理凭据原子替换结果：严格区分新凭据写入失败（保留原凭据）与新凭据已生效但旧版钥匙串清理失败。
+    @discardableResult
+    func saveCredential(profileID: String, account: String, data: Data, context: Vault.CredentialSaveContext) -> Vault.ReplaceOutcome? {
+        do {
+            let outcome = try Vault.replace(profileID: profileID, account: account, data: data)
+            if outcome == .savedLegacyCleanupFailed {
+                switch context {
+                case .sameAccountPassword:
+                    issue = "新密码已保存到本机加密存储，可正常使用；但旧版钥匙串中的历史记录清理失败（无需重输密码，可在系统「钥匙串访问」中手动删除旧项）。"
+                case .switchedAccountPassword:
+                    issue = "新账号与新密码已保存到本机加密存储，可正常使用；但旧版钥匙串中的历史记录清理失败（无需重输密码，可在系统「钥匙串访问」中手动删除旧项）。"
+                case .wireGuardPrivateKey:
+                    issue = "配置与本机私钥已保存到本机加密存储，可正常使用；但旧版钥匙串中的历史记录清理失败（无需重输私钥，可在系统「钥匙串访问」中手动删除旧项）。"
+                }
+            }
+            return outcome
+        } catch {
+            switch context {
+            case .sameAccountPassword:
+                issue = "新密码写入本机加密存储失败，已保留原有已存密码。请检查应用数据目录权限后重试。"
+            case .switchedAccountPassword:
+                issue = "新账号已保存，但新密码写入本机加密存储失败（原凭据未破坏）。请检查应用数据目录权限后重试，或下次连接时重新输入密码。"
+            case .wireGuardPrivateKey:
+                issue = "配置已保存，但本机私钥写入失败（原凭据未破坏），请在连接时手动输入私钥或检查存储权限。"
+            }
+            return nil
+        }
+    }
     @Published var requestingTunnel = false
     @Published var tunnelStep = ""
     @Published var networkServiceChanging = false
@@ -484,6 +684,14 @@ final class Core: ObservableObject {
     #if LANVIA_QA
     var qaChild:pid_t { process.processIdentifier }
     var qaDenyStorage=false
+    var qaDropConnectingStates=false
+    var qaDroppedConnectingCount=0
+    var qaAfterResponse: ((Fields) -> Void)?
+    var qaAuthorizeClean: (() throws -> String)?
+    var qaRunCleaner: ((Int, @escaping (String) -> Void) -> Void)?
+    var qaServiceRestoreOverride: ((Fields, @escaping (Fields) -> Void) -> Void)?
+    var qaOverlayState: ((inout Fields) -> Void)?
+    func qaReceive(_ frame: Fields) { receive(frame) }
     #endif
     private var completions: [String: (Fields) -> Void] = [:]
     private var draining = false
@@ -499,23 +707,107 @@ final class Core: ObservableObject {
     var vpn: Fields { state.object("vpn") }
     var phase: VPNPhase { VPNPhase(rawValue: vpn.string("phase")) ?? .off }
     var awaitingMessage:Bool {phase == .otp && vpn.string("codeKind")=="message"}
-    var phaseLabel:String {awaitingMessage ? "等待验证码":phase.label}
-    var key: MenuKey { MenuKey(phase: phase, tun: tun, system: systemProxy) }
+    var vpnMatchesSelectedProfile: Bool {
+        let pid = vpn.string("profile")
+        return pid.isEmpty || pid == activeProfile.id
+    }
+    var effectivePhase: VPNPhase { (isBusy || vpnMatchesSelectedProfile) ? phase : .off }
+    var vpnAnyVerified: Bool { vpn.bool("verified") && vpnMatchesSelectedProfile }
+    var vpnVerified: Bool {
+        guard vpnAnyVerified else { return false }
+        if activeProfile.string("type") == "wireguard" { return true }
+        let testedUser = vpn.string("verifiedUser").clean
+        if testedUser.isEmpty { return true }
+        return testedUser == activeProfile.string("username").clean
+    }
+    var vpnTemporaryVerifiedUser: String {
+        guard vpnAnyVerified, activeProfile.string("type") == "easyconnect" else { return "" }
+        let testedUser = vpn.string("verifiedUser").clean
+        guard !testedUser.isEmpty, testedUser != activeProfile.string("username").clean else { return "" }
+        return testedUser
+    }
+    var phaseLabel:String {awaitingMessage ? "等待验证码":effectivePhase.label}
+    var key: MenuKey { MenuKey(phase: effectivePhase, tun: tun, system: systemProxy) }
     var current: Fields { profiles.first { $0.string("id") == config.string("current") } ?? profiles.first ?? [:] }
-    var activeProfile: Fields { profiles.first { $0.string("id") == vpn.string("profile") } ?? current }
+    var activeProfile: Fields {
+        isBusy ? (profiles.first { $0.string("id") == vpn.string("profile") } ?? current) : current
+    }
     var proxy: String { state.string("proxy") }
+    var proxyPort: Int { Int(proxy.split(separator: ":").last ?? "") ?? 0 }
+    var serviceResidualPort: Int {
+        guard state.bool("sysProxyRecovery"), state.string("sysProxyFailure") == "proxy_residual" else { return 0 }
+        let port = state.number("sysProxyResidualPort")
+        return (1024...65535).contains(port) ? port : 0
+    }
+    var hasLiveResidualListener: Bool { staleProxyPort > 0 && proxyPort == staleProxyPort }
+    var cleanStaleProxyConfirmationText: String {
+        guard staleProxyPort > 0 else {
+            return "清理网卡上指向无人监听本机端口的系统代理残留？仅清除该失效代理设置。"
+        }
+        if hasLiveResidualListener {
+            return "系统代理仍指向 Lanvia 本地保活端口（127.0.0.1:\(staleProxyPort)）。继续清理将先暂停该本地监听，仅移除指向该端口的系统代理设置；若清理未完成将自动恢复该端口监听以防断网。"
+        }
+        return "清理网卡上指向无人监听端口（127.0.0.1:\(staleProxyPort)）的系统代理残留？仅移除该失效端口的代理设置。"
+    }
     var nodes: [Fields] { index.nodes }
     var groups: [Fields] { index.groups }
     var feeds: [Fields] { index.feeds }
     var isBusy: Bool { [.connected,.connecting,.otp].contains(phase) }
     var selected: String { policy.string("selected") }
+    var hasServiceProxyRecovery: Bool { state.bool("sysProxyRecovery") }
+    var needsProxyRecovery: Bool { hasRecovery || hasServiceProxyRecovery }
+    var canRetryProxyRecovery: Bool { needsProxyRecovery && !proxyChanging && !tunChanging }
+    var canCleanStaleProxy: Bool {
+        staleProxyPort > 0 && !systemProxy && !hasRecovery &&
+        (!hasServiceProxyRecovery || state.string("sysProxyFailure") == "proxy_residual") &&
+        !proxyChanging && !tunChanging
+    }
+    static func proxyRecoveryText(
+        serviceRecovery: Bool, hasJournal: Bool, liveProxy: String, failureCode: String = "", residualPort: Int = 0
+    ) -> String {
+        if serviceRecovery {
+            if failureCode == "proxy_residual" {
+                let target = (1024...65535).contains(residualPort) ? "127.0.0.1:\(residualPort)" : "本机端口"
+                if !liveProxy.isEmpty {
+                    return "后台网络服务已无待恢复记录，但当前系统代理仍指向 \(target)（已保留本地监听防止断网，未自动覆盖）。请点「清理代理残留…」，或在系统设置关闭代理后点「重试恢复…」。"
+                }
+                return "后台网络服务已无待恢复记录，但当前系统代理仍指向 \(target)（本地监听已停止，可能影响当前联网，未自动覆盖）。请立即点「清理代理残留…」或核对系统网络代理设置。"
+            }
+            if failureCode == "proxy_unconfirmed" {
+                if !liveProxy.isEmpty {
+                    return "后台网络服务已无待恢复记录，暂无法确认当前系统代理是否已恢复（已保留本地监听防止断网）。请点「重试恢复…」再次核查或核对系统网络代理设置。"
+                }
+                return "后台网络服务已无待恢复记录，暂无法确认当前系统代理是否已恢复（可能影响当前联网）。请点「重试恢复…」再次核查或核对系统网络代理设置。"
+            }
+            if !liveProxy.isEmpty {
+                return "系统代理恢复尚未完成，已保留本地监听（\(liveProxy)）以防断网。请再次关闭系统代理或在「设置」点击「重试恢复…」。"
+            }
+            return "系统代理恢复尚未完成，本地监听已停止（可能影响当前联网）。请立即在「设置」点击「重试恢复…」或核对系统网络代理设置。"
+        }
+        if hasJournal {
+            if !liveProxy.isEmpty {
+                return "发现未完成的系统代理恢复日志，已保留本地监听（\(liveProxy)）。请前往「设置」点击「重试恢复…」。"
+            }
+            return "发现上次未完成的系统代理恢复日志（本地监听未运行）。请立即前往「设置」点击「重试恢复…」。"
+        }
+        return Message.text("proxy_recovery")
+    }
+    var proxyRecoveryMessage: String {
+        Self.proxyRecoveryText(
+            serviceRecovery: hasServiceProxyRecovery,
+            hasJournal: hasRecovery,
+            liveProxy: proxy,
+            failureCode: state.string("sysProxyFailure"),
+            residualPort: state.number("sysProxyResidualPort")
+        )
+    }
     var readyToRestart:Bool {
-        ready && !stopping && !draining && !certificateInstalling && completions.isEmpty && !recovery && !hasRecovery &&
+        ready && !stopping && !draining && !certificateInstalling && completions.isEmpty && !recovery && !needsProxyRecovery &&
         !isBusy && busyJobs.isEmpty && !tun && !tunChanging && !systemProxy &&
         !proxyChanging && !state.bool("sysProxy") && !state.bool("sysProxyChanging") &&
         proxyGuard==nil && proxy.isEmpty && traffic.number("active")==0
     }
-    var lastError: String { Message.vpnFailure(vpn) }
+    var lastError: String { (isBusy || vpnMatchesSelectedProfile) ? Message.vpnFailure(vpn) : "" }
 
     func name(_ id: String) -> String {
         switch id {
@@ -560,8 +852,10 @@ final class Core: ObservableObject {
         state = [:]
         completions.removeAll()
         requestingTunnel = false
+        tunnelStep = ""
+        networkServiceChanging = false
+        staleProxyPort = 0
         proxyChanging = false
-        proxyViaService = false
         systemProxy = false
         if !stopping { issue = Message.text("core"); updated?() }
         completion?()
@@ -573,10 +867,10 @@ final class Core: ObservableObject {
             return
         }
         guard process.isRunning else { cachedMaster = nil; done(); return }
-        // 退出前强保证先通过 XPC 显式释放由后台服务托管的系统代理与 TUN，等待归还完成（最多 3.5 秒）后再关闭内核。
-        if !draining && !stopping && (state.bool("sysProxy") || tun) {
+        // 退出前强保证先通过 XPC 显式释放由后台服务托管的系统代理（含在途开启与待恢复）与 TUN，等待归还完成（最多 3.5 秒）后再关闭内核。
+        if !draining && !stopping && (state.bool("sysProxy") || state.bool("sysProxyChanging") || state.bool("sysProxyRecovery") || tun) {
             draining = true
-            let needProxy = state.bool("sysProxy")
+            let needProxy = state.bool("sysProxy") || state.bool("sysProxyChanging") || state.bool("sysProxyRecovery")
             let needTun = tun
             var pending = (needProxy ? 1 : 0) + (needTun ? 1 : 0)
             var finished = false
@@ -682,6 +976,14 @@ final class Core: ObservableObject {
             } catch { issue = Message.text("keychain") }
             #endif
         case "state":
+            #if LANVIA_QA
+            var f = f
+            qaOverlayState?(&f)
+            if qaDropConnectingStates && f.object("vpn").string("phase") == "connecting" {
+                qaDroppedConnectingCount += 1
+                return
+            }
+            #endif
             let previousPhase = phase
             let first = !ready
             if !f.string("tunFailure").isEmpty && f.string("tunFailure") != state.string("tunFailure") {
@@ -689,14 +991,54 @@ final class Core: ObservableObject {
             } else if !f.string("tun").isEmpty && !f.bool("tunChanging") {
                 clearTunnelFailure()
             }
-            if !f.string("sysProxyFailure").isEmpty && f.string("sysProxyFailure") != state.string("sysProxyFailure") {
-                issue = Message.text(f.string("sysProxyFailure"))
+            let nextProxyFailure = f.string("sysProxyFailure")
+            let prevProxyFailure = state.string("sysProxyFailure")
+            let nextServiceRecovery = f.bool("sysProxyRecovery")
+            let prevServiceRecovery = state.bool("sysProxyRecovery")
+            let nextResidualPort = f.number("sysProxyResidualPort")
+            if nextServiceRecovery && nextProxyFailure == "proxy_residual" {
+                if (1024...65535).contains(nextResidualPort) {
+                    staleProxyPort = nextResidualPort
+                }
+                if nextProxyFailure != prevProxyFailure || !prevServiceRecovery {
+                    if (1024...65535).contains(nextResidualPort) {
+                        setIssue(
+                            Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure, residualPort: nextResidualPort),
+                            kind: .staleProxy
+                        )
+                    } else {
+                        setIssue(
+                            Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure),
+                            kind: .proxyRecovery
+                        )
+                    }
+                }
+            } else if nextServiceRecovery && nextProxyFailure == "proxy_unconfirmed" {
+                if staleProxyPort != 0 { staleProxyPort = 0 }
+                if nextProxyFailure != prevProxyFailure || !prevServiceRecovery {
+                    setIssue(
+                        Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure),
+                        kind: .proxyRecovery
+                    )
+                }
+            } else if !nextProxyFailure.isEmpty && nextProxyFailure != prevProxyFailure {
+                if nextProxyFailure == "proxy_recovery" || nextProxyFailure == "proxy_journal" {
+                    setIssue(
+                        Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure),
+                        kind: .proxyRecovery
+                    )
+                } else {
+                    issue = Message.text(nextProxyFailure)
+                }
             }
             if proxyGuard == nil {
                 systemProxy = f.bool("sysProxy")
-                if proxyViaService && !f.bool("sysProxyChanging") && proxyChanging {
-                    proxyViaService = false
-                    proxyChanging = false
+            }
+            if !nextServiceRecovery && !hasRecovery {
+                clearIssue(of: .proxyRecovery)
+                if prevServiceRecovery || prevProxyFailure == "proxy_residual" {
+                    clearIssue(of: .staleProxy)
+                    staleProxyPort = 0
                 }
             }
             index = Directory(f)
@@ -704,7 +1046,7 @@ final class Core: ObservableObject {
             state = f
             if !ready { ready = true }
             if first {
-                if hasRecovery { issue = Message.text("proxy_recovery") }
+                if needsProxyRecovery { setIssue(proxyRecoveryMessage, kind: .proxyRecovery) }
                 if f.bool("recovered") { issue = Message.text("review_recovery") }
                 inspectService(probeHealth: true)
                 firstState?()
@@ -739,6 +1081,9 @@ final class Core: ObservableObject {
             }
             let handler = completions.removeValue(forKey:f.string("ticket"))
             handler?(f)
+            #if LANVIA_QA
+            qaAfterResponse?(f)
+            #endif
         default: break
         }
     }

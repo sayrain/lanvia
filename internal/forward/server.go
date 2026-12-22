@@ -27,10 +27,10 @@ type Server struct {
 	mu       sync.Mutex
 	clients  map[net.Conn]bool
 	done     chan struct{}
-	process  func(netip.AddrPort, netip.AddrPort, string) string
+	process  func(netip.AddrPort, netip.AddrPort, string) (string, string)
 }
 
-func Listen(r *Router, port int, process func(netip.AddrPort, netip.AddrPort, string) string) (*Server, error) {
+func Listen(r *Router, port int, process func(netip.AddrPort, netip.AddrPort, string) (string, string)) (*Server, error) {
 	if port < 0 || port > 65535 || port > 0 && port < 1024 {
 		return nil, Blocked
 	}
@@ -102,7 +102,7 @@ func (s *Server) serve(c net.Conn) {
 	if s.process != nil {
 		if ap, e := netip.ParseAddrPort(c.RemoteAddr().String()); e == nil {
 			if dest, e := netip.ParseAddrPort(c.LocalAddr().String()); e == nil {
-				d.Process = s.process(ap, dest, "tcp")
+				d.Process, d.ProcessPath = s.process(ap, dest, "tcp")
 			}
 		}
 	}

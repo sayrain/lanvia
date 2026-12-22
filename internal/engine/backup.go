@@ -58,7 +58,7 @@ func (e *Engine) protectedBackup(c command) error {
 			delete(e.running, "backup")
 			var result any
 			if err == nil {
-				if tag.Op == "backupEncrypted" {
+				if tag.Op == "backupEncrypted" || tag.Op == "backupFeed" {
 					result = value
 				} else if generation != e.generation {
 					err = vpn.Stale

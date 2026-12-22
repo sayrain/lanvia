@@ -96,7 +96,8 @@ func (g *portal) secure(ctx context.Context, l3 bool) (*tls.UConn, error) {
 }
 func (g *portal) bind(ctx context.Context) ([48]byte, error) {
 	var token [48]byte
-	if len(g.session) != 16 {
+	sid := g.sessionID()
+	if len(sid) != 16 {
 		return token, Protocol
 	}
 	conn, err := g.secure(ctx, false)
@@ -111,14 +112,14 @@ func (g *portal) bind(ctx context.Context) ([48]byte, error) {
 		return token, Compatibility
 	}
 	copy(token[:31], hex.EncodeToString(hello.SessionId))
-	copy(token[32:], g.session)
+	copy(token[32:], sid)
 	// The portal associates the cookie and session ID when receiving these two requests.
 	for _, path := range []string{"conf.csp", "rclist.csp"} {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+g.endpoint+"/por/"+path, nil)
 		if err != nil {
 			return token, Invalid
 		}
-		req.AddCookie(&http.Cookie{Name: "TWFID", Value: g.session})
+		req.AddCookie(&http.Cookie{Name: "TWFID", Value: sid})
 		req.Header.Set("User-Agent", "EasyConnect_windows")
 		if err := req.Write(conn); err != nil {
 			return token, transportFailure(err)

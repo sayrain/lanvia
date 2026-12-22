@@ -87,6 +87,12 @@ struct ProfileEditor: View {
                 Text("EasyConnect").tag("easyconnect")
                 Text("WireGuard").tag("wireguard")
             }.pickerStyle(.segmented).labelsHidden().disabled(!original.isEmpty)
+            .onChange(of: kind) { _, _ in
+                importedPrivateKey = ""
+                saveImportedKey = true
+                importNote = ""
+                core.issue = ""
+            }
 
             if kind=="easyconnect" {
                 Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
@@ -182,12 +188,16 @@ struct ProfileEditor: View {
                     }
                 }.cardSurface(fill:Ink.subtle.opacity(0.65),border:Ink.stroke,cornerRadius:11,padding:13,elevated:false)
 
+                if !importNote.isEmpty {
+                    Hint(importNote, true)
+                }
+
                 CollapsibleSection("高级选项",summary:advancedSummary,isExpanded:$showAdvanced) {
                     Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
                         GridRow {Text("企业 DNS").foregroundStyle(Ink.soft);TextField("可选，须位于允许网段内",text:$dns)}
                         GridRow {Text("保活间隔").foregroundStyle(Ink.soft);TextField("0 或 15 至 600 秒",text:$keepalive)}
                     }
-                    Hint(importNote.isEmpty ? "单一对端，每行一个 CIDR。请仅添加必要的企业网段，不支持默认路由。":importNote, !importNote.isEmpty)
+                    Hint("单一对端，每行一个 CIDR。请仅添加必要的企业网段，不支持默认路由。")
                 }
             }
             if !core.issue.isEmpty { Hint(core.issue,true) }
@@ -199,7 +209,7 @@ struct ProfileEditor: View {
                                 core.persist {
                                     core.send("deleteProfile",["id":original.string("id")]){r in
                                         guard r["error"]==nil else{return}
-                                        do {try Vault.remove(Vault.account(original,username:original.string("username")))}
+                                        do {try Vault.removeAll(profileID:original.string("id"))}
                                         catch {core.issue = Message.text("keychain")}
                                         close()
                                     }
@@ -239,6 +249,14 @@ struct ProfileEditor: View {
             profile["legacyTLS"]=legacyTLS
         } else {
             guard let interval=Int(keepalive.clean), !allowed.lines.isEmpty else {core.issue="请检查允许网段和保活间隔。";return}
+            if !WireGuardImport.isValidKey(publicKey.clean) {
+                core.issue = WireGuardImport.ParseError.invalidPublicKey.message
+                return
+            }
+            if saveImportedKey && !importedPrivateKey.isEmpty && !WireGuardImport.isValidKey(importedPrivateKey) {
+                core.issue = WireGuardImport.ParseError.invalidPrivateKey.message
+                return
+            }
             profile["publicKey"]=publicKey.clean
             profile["address"]=address.lines.joined(separator:",")
             profile["allowed"]=allowed.lines
@@ -252,80 +270,57 @@ struct ProfileEditor: View {
                     if kind=="wireguard" {core.issue="请检查对端地址、端口、公钥、IP、允许网段及 DNS。"}
                     return
                 }
-                if !original.isEmpty {
-                    let oldAccount = Vault.account(original, username:original.string("username"))
-                    if oldAccount != Vault.account(profile,username:profile.string("username")) {
-                        do { try Vault.remove(oldAccount) } catch { core.issue = Message.text("keychain") }
-                    }
-                }
                 if kind=="wireguard" && saveImportedKey && !importedPrivateKey.isEmpty {
                     var savedProfile = profile
                     let newID = result.string("data")
                     if !newID.isEmpty { savedProfile["id"] = newID }
+                    let targetID = savedProfile.string("id")
                     let account = Vault.account(savedProfile, username:"")
-                    do { try Vault.save(Data(importedPrivateKey.utf8), account:account) }
-                    catch { core.issue = Message.text("keychain") }
+                    let keyToStore = importedPrivateKey
                     importedPrivateKey = ""
+                    // 原子替换同配置旧私钥并写入新私钥，准确区分写入失败与旧钥匙串清理失败。
+                    core.saveCredential(profileID: targetID, account: account, data: Data(keyToStore.utf8), context: .wireGuardPrivateKey)
+                } else if !original.isEmpty {
+                    let oldAccount = Vault.account(original, username:original.string("username"))
+                    if oldAccount != Vault.account(profile,username:profile.string("username")) {
+                        do { try Vault.removeAll(profileID:original.string("id")) } catch { core.issue = Message.text("keychain") }
+                    }
                 }
                 close()
             }
         }
     }
-    /// 解析标准 WireGuard .conf 文本，自动剔除全网默认路由并保护私钥仅存于内存或本机加密存储。
+    /// 严格解析单对端 WireGuard .conf 文本：校验失败原子保持现状不修改表单，校验成功全量覆盖全部字段杜绝串用残留。
     private func parseWireGuardConf(_ text:String) {
         core.issue = ""
-        importNote = ""
-        var section = ""
-        var parsedEndpoint = "", parsedPub = "", parsedAddr = "", parsedDNS = "", parsedKeep = "", parsedPriv = ""
-        var parsedAllowed:[String] = []
-        var filteredDefault = false
-        for raw in text.components(separatedBy:.newlines) {
-            let line = raw.split(separator:"#",maxSplits:1).first.map(String.init)?.clean ?? ""
-            if line.isEmpty { continue }
-            if line.hasPrefix("[") && line.hasSuffix("]") {
-                section = line.lowercased()
-                continue
-            }
-            guard let eq = line.firstIndex(of:"=") else { continue }
-            let k = String(line[..<eq]).clean.lowercased()
-            let v = String(line[line.index(after:eq)...]).clean
-            if section == "[interface]" {
-                switch k {
-                case "privatekey": parsedPriv = v
-                case "address": parsedAddr = v.lines.map { String($0.prefix(while:{$0 != "/"})) }.joined(separator:", ")
-                case "dns": parsedDNS = v
-                default: break
-                }
-            } else if section == "[peer]" {
-                switch k {
-                case "publickey": parsedPub = v
-                case "endpoint": parsedEndpoint = v
-                case "persistentkeepalive": parsedKeep = v
-                case "allowedips":
-                    for cidr in v.lines {
-                        if cidr == "0.0.0.0/0" || cidr == "::/0" { filteredDefault = true }
-                        else { parsedAllowed.append(cidr) }
-                    }
-                default: break
-                }
-            }
-        }
-        guard !parsedEndpoint.isEmpty || !parsedPub.isEmpty else {
+        var form = WireGuardFormState(
+            name: name,
+            gateway: gateway,
+            publicKey: publicKey,
+            address: address,
+            dns: dns,
+            allowed: allowed,
+            keepalive: keepalive,
+            importedPrivateKey: importedPrivateKey,
+            saveImportedKey: saveImportedKey,
+            importNote: importNote
+        )
+        do {
+            try form.applyImport(text)
+            name = form.name
+            gateway = form.gateway
+            publicKey = form.publicKey
+            address = form.address
+            dns = form.dns
+            keepalive = form.keepalive
+            allowed = form.allowed
+            importedPrivateKey = form.importedPrivateKey
+            saveImportedKey = form.saveImportedKey
+            importNote = form.importNote
+        } catch let err as WireGuardImport.ParseError {
+            core.issue = err.message
+        } catch {
             core.issue = "未识别到有效的 WireGuard [Interface] / [Peer] 配置。"
-            return
-        }
-        if name.clean.isEmpty { name = "企业 WireGuard" }
-        if !parsedEndpoint.isEmpty { gateway = parsedEndpoint }
-        if !parsedPub.isEmpty { publicKey = parsedPub }
-        if !parsedAddr.isEmpty { address = parsedAddr }
-        if !parsedDNS.isEmpty { dns = parsedDNS }
-        if !parsedKeep.isEmpty { keepalive = parsedKeep }
-        if !parsedAllowed.isEmpty { allowed = parsedAllowed.joined(separator:"\n") }
-        if !parsedPriv.isEmpty { importedPrivateKey = parsedPriv; saveImportedKey = true }
-        if filteredDefault {
-            importNote = "已自动忽略 0.0.0.0/0 或 ::/0 默认路由，请确认「允许网段」仅包含公司内网 CIDR。"
-        } else {
-            importNote = "已从 WireGuard 配置自动填入字段，请核对后保存。"
         }
     }
 }
@@ -388,9 +383,10 @@ struct ImportEditor: View {
     @ViewState private var interval = 0
     @ViewState private var acceptRemoval=false
     @ViewState private var exclusiveImport=true
+    private var isNewFeed: Bool { original.string("id").isEmpty }
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            EditorHeader(icon:"square.and.arrow.down",title:original.isEmpty ? "导入订阅" : "更新订阅来源",
+            EditorHeader(icon:"square.and.arrow.down",title:isNewFeed ? "导入订阅" : "更新订阅来源",
                          subtitle:"仅按你的选择读取配置。预览不会改动原文件或当前规则。")
             if preview.isEmpty {
                 TextField("订阅名称",text:$name).disabled(pending)
@@ -443,7 +439,7 @@ struct ImportEditor: View {
                 let review=SubscriptionReview(feed)
                 if let certificate=review.certificate {Hint(certificate,!review.strict)}
                 if let settings=review.groups[.accepted] {
-                    Text(settings.map(SubscriptionReview.display).joined(separator:"、")+(original.isEmpty ? "将在确认后采用。":"保留本机选择。"))
+                    Text(settings.map(SubscriptionReview.display).joined(separator:"、")+(isNewFeed ? "将在确认后采用。":"保留本机选择。"))
                         .font(TypeScale.note.font).foregroundStyle(Ink.soft)
                 }
                 if review.skipped>0 {
@@ -462,7 +458,7 @@ struct ImportEditor: View {
                         }.disabled(pending)
                     }
                 }
-                if original.isEmpty && !core.feeds.isEmpty {
+                if isNewFeed && !core.feeds.isEmpty {
                     VStack(alignment:.leading,spacing:4) {
                         Toggle("停用其他订阅，仅启用此订阅（推荐）",isOn:$exclusiveImport).disabled(pending)
                         Text("避免多套机场订阅的同名策略组与兜底规则冲突；如需同时叠加多份节点可取消勾选。")
@@ -485,7 +481,7 @@ struct ImportEditor: View {
                         core.persist(onFailure:{_ in pending=false}) {
                             guard active else {return}
                             var payload:Fields=["id":preview.string("token"),"name":name.clean,"interval":interval,"on":acceptRemoval]
-                            if original.isEmpty && !core.feeds.isEmpty && exclusiveImport { payload["exclusive"]=true }
+                            if isNewFeed && !core.feeds.isEmpty && exclusiveImport { payload["exclusive"]=true }
                             core.send("applyPreview",payload) { result in
                                 pending=false
                                 if result["error"] == nil { close() }

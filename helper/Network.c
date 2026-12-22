@@ -23,6 +23,8 @@
 #include "Contract.h"
 #include "Resolver.h"
 #include "PhysicalPath.h"
+#include "ProxyTransaction.h"
+#include "ProxyXPC.h"
 #include "../internal/capture/routes_darwin.h"
 
 // 仅输出固定摘要与状态码，不向共享临时路径写入诊断数据。
@@ -36,7 +38,6 @@
 #endif
 
 #define LV_DNS_KEY CFSTR("State:/Network/Service/" LV_SERVICE "/DNS")
-#define LV_MAX_PROXY_SERVICES 4
 
 // TUN 租约与系统代理租约相互独立，全部状态变更均在主队列串行执行。
 static struct {
@@ -52,22 +53,7 @@ static struct {
     bool refreshing;
 } lease={.fd=-1};
 
-typedef struct {
-    CFStringRef service;
-    CFDictionaryRef original;
-    bool emptyConfig;
-    bool addedExceptions;
-} lv_proxy_record;
-
-static struct {
-    bool active;
-    xpc_connection_t peer;
-    uint16_t port;
-    SCDynamicStoreRef store;
-    lv_proxy_record records[LV_MAX_PROXY_SERVICES];
-    unsigned count;
-    uint64_t generation;
-} proxy_lease={0};
+static lv_proxy_service proxy_lease={0};
 
 static bool console_user(xpc_connection_t peer) {
     uid_t uid=0;
@@ -82,7 +68,7 @@ static void idle_timeout(void) {
     uint64_t pgen=proxy_lease.generation;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,30*NSEC_PER_SEC),dispatch_get_main_queue(),^{
         if (tgen==lease.generation && lease.state==LV_IDLE &&
-            pgen==proxy_lease.generation && !proxy_lease.active) {
+            pgen==proxy_lease.generation && lv_proxy_svc_is_idle(&proxy_lease)) {
             exit(0);
         }
     });
@@ -292,55 +278,109 @@ static enum lv_status prepare(xpc_connection_t peer,xpc_object_t reply) {
     return LV_OK;
 }
 
-// ---------- Root 系统代理托管（零弹窗、双网卡支持、切网自动迁移、崩溃自动还原） ----------
+// ---------- Root 系统代理托管（零弹窗、双网卡支持、切网自动迁移、事务安全还原） ----------
 
-typedef struct {
-    CFStringRef enable;
-    CFStringRef proxy;
-    CFStringRef port;
-    CFStringRef user;
-} lv_proxy_keys;
-
-static const lv_proxy_keys kProxyModes[3] = {
-    { CFSTR("HTTPEnable"),  CFSTR("HTTPProxy"),  CFSTR("HTTPPort"),  CFSTR("HTTPUser")  },
-    { CFSTR("HTTPSEnable"), CFSTR("HTTPSProxy"), CFSTR("HTTPSPort"), CFSTR("HTTPSUser") },
-    { CFSTR("SOCKSEnable"), CFSTR("SOCKSProxy"), CFSTR("SOCKSPort"), CFSTR("SOCKSUser") }
-};
-
-static bool cf_int_nonzero(CFDictionaryRef dict, CFStringRef key) {
-    if (!dict) return false;
-    CFTypeRef v = CFDictionaryGetValue(dict, key);
-    if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return false;
-    int n = 0;
-    return CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &n) && n != 0;
+static void *sc_prefs_create(void *ctx) {
+    (void)ctx;
+    return (void *)SCPreferencesCreate(NULL, CFSTR(LV_SERVICE), NULL);
 }
-
-static bool cf_str_nonempty(CFDictionaryRef dict, CFStringRef key) {
-    if (!dict) return false;
-    CFTypeRef v = CFDictionaryGetValue(dict, key);
-    return v && CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetLength((CFStringRef)v) > 0;
+static bool sc_prefs_lock(void *ctx, void *prefs) {
+    (void)ctx;
+    return SCPreferencesLock((SCPreferencesRef)prefs, true);
 }
-
-static bool proxy_owns_mode(CFDictionaryRef now, unsigned m, uint16_t port) {
-    if (!now || !cf_int_nonzero(now, kProxyModes[m].enable)) return false;
-    if (cf_str_nonempty(now, kProxyModes[m].user)) return false;
-    CFTypeRef host = CFDictionaryGetValue(now, kProxyModes[m].proxy);
-    if (!host || CFGetTypeID(host) != CFStringGetTypeID() || !CFEqual(host, CFSTR("127.0.0.1"))) return false;
-    CFTypeRef p = CFDictionaryGetValue(now, kProxyModes[m].port);
-    if (!p || CFGetTypeID(p) != CFNumberGetTypeID()) return false;
-    int actual = 0;
-    return CFNumberGetValue((CFNumberRef)p, kCFNumberIntType, &actual) && actual == (int)port;
+static void sc_prefs_unlock(void *ctx, void *prefs) {
+    (void)ctx;
+    SCPreferencesUnlock((SCPreferencesRef)prefs);
 }
-
-static bool proxy_intact(CFDictionaryRef now, uint16_t port) {
-    if (!now) return false;
-    if (cf_int_nonzero(now, CFSTR("ProxyAutoConfigEnable")) ||
-        cf_int_nonzero(now, CFSTR("ProxyAutoDiscoveryEnable"))) return false;
-    for (unsigned m = 0; m < 3; m++) {
-        if (!proxy_owns_mode(now, m, port)) return false;
+static void sc_prefs_sync(void *ctx, void *prefs) {
+    (void)ctx;
+    SCPreferencesSynchronize((SCPreferencesRef)prefs);
+}
+static bool sc_prefs_commit(void *ctx, void *prefs) {
+    (void)ctx;
+    return SCPreferencesCommitChanges((SCPreferencesRef)prefs);
+}
+static bool sc_prefs_apply(void *ctx, void *prefs) {
+    (void)ctx;
+    return SCPreferencesApplyChanges((SCPreferencesRef)prefs);
+}
+static void sc_prefs_release(void *ctx, void *prefs) {
+    (void)ctx;
+    if (prefs) CFRelease((SCPreferencesRef)prefs);
+}
+static enum lv_proto_status sc_proto_open(void *ctx, void *prefs, CFStringRef serviceID, void **protoOut, bool *enabledOut) {
+    (void)ctx;
+    if (protoOut) *protoOut = NULL;
+    if (enabledOut) *enabledOut = false;
+    SCNetworkServiceRef svc = SCNetworkServiceCopy((SCPreferencesRef)prefs, serviceID);
+    if (!svc) {
+        int err = SCError();
+        return (err == kSCStatusNoKey) ? LV_PROTO_ABSENT : LV_PROTO_ERROR;
     }
-    return true;
+    bool svcOn = SCNetworkServiceGetEnabled(svc);
+    SCNetworkProtocolRef proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies);
+    CFRelease(svc);
+    if (!proto) {
+        int err = SCError();
+        return (err == kSCStatusNoKey) ? LV_PROTO_ABSENT : LV_PROTO_ERROR;
+    }
+    if (enabledOut) *enabledOut = svcOn && SCNetworkProtocolGetEnabled(proto);
+    if (protoOut) *protoOut = (void *)proto;
+    else CFRelease(proto);
+    return LV_PROTO_OK;
 }
+static void sc_proto_close(void *ctx, void *proto) {
+    (void)ctx;
+    if (proto) CFRelease((SCNetworkProtocolRef)proto);
+}
+static enum lv_proto_status sc_proto_get(void *ctx, void *proto, CFDictionaryRef *cfgOut) {
+    (void)ctx;
+    CFDictionaryRef cfg = SCNetworkProtocolGetConfiguration((SCNetworkProtocolRef)proto);
+    if (!cfg) {
+        int err = SCError();
+        if (err != kSCStatusOK && err != kSCStatusNoKey) {
+            if (cfgOut) *cfgOut = NULL;
+            return LV_PROTO_ERROR;
+        }
+    }
+    if (cfgOut) *cfgOut = cfg;
+    return LV_PROTO_OK;
+}
+static bool sc_proto_set(void *ctx, void *proto, CFDictionaryRef cfg) {
+    (void)ctx;
+    return SCNetworkProtocolSetConfiguration((SCNetworkProtocolRef)proto, cfg);
+}
+static enum lv_proto_status sc_live_proxies_get(void *ctx, CFDictionaryRef *cfgOut) {
+    (void)ctx;
+    if (cfgOut) *cfgOut = NULL;
+    CFDictionaryRef live = SCDynamicStoreCopyProxies(NULL);
+    if (!live) {
+        int err = SCError();
+        if (err != kSCStatusOK && err != kSCStatusNoKey) {
+            return LV_PROTO_ERROR;
+        }
+        return LV_PROTO_OK;
+    }
+    if (cfgOut) *cfgOut = live;
+    else CFRelease(live);
+    return LV_PROTO_OK;
+}
+
+static const lv_sc_ops kLiveSC = {
+    .ctx = NULL,
+    .prefs_create = sc_prefs_create,
+    .prefs_lock = sc_prefs_lock,
+    .prefs_unlock = sc_prefs_unlock,
+    .prefs_sync = sc_prefs_sync,
+    .prefs_commit = sc_prefs_commit,
+    .prefs_apply = sc_prefs_apply,
+    .prefs_release = sc_prefs_release,
+    .proto_open = sc_proto_open,
+    .proto_close = sc_proto_close,
+    .proto_get = sc_proto_get,
+    .proto_set = sc_proto_set,
+    .live_proxies_get = sc_live_proxies_get,
+};
 
 static unsigned collect_primary_services(SCDynamicStoreRef store, CFStringRef out[LV_MAX_PROXY_SERVICES]) {
     unsigned n = 0;
@@ -356,7 +396,7 @@ static unsigned collect_primary_services(SCDynamicStoreRef store, CFStringRef ou
         char ifname[IFNAMSIZ] = {0};
         if (iface && svc && CFStringGetLength(svc) > 0 && CFStringGetLength(svc) <= 128 &&
             CFStringGetCString(iface, ifname, sizeof(ifname), kCFStringEncodingUTF8) &&
-            lv_interface(ifname, "en")) {
+            (lv_interface(ifname, "en") || lv_interface(ifname, "bridge"))) {
             bool dup = false;
             for (unsigned j = 0; j < n; j++) {
                 if (CFEqual(out[j], svc)) { dup = true; break; }
@@ -370,342 +410,94 @@ static unsigned collect_primary_services(SCDynamicStoreRef store, CFStringRef ou
     return n;
 }
 
-static CFArrayRef proxy_default_exceptions(void) {
-    const void *items[] = { CFSTR("127.0.0.1"), CFSTR("localhost"), CFSTR("*.local"), CFSTR("169.254/16") };
-    return CFArrayCreate(NULL, items, 4, &kCFTypeArrayCallBacks);
+static void proxy_changed(SCDynamicStoreRef store, CFArrayRef keys, void *context);
+
+static void *live_watcher_open(void *ctx) {
+    (void)ctx;
+    return (void *)SCDynamicStoreCreate(NULL, CFSTR(LV_SERVICE ".proxy"), proxy_changed, NULL);
 }
-
-static bool proxy_restore_record(SCPreferencesRef prefs, const lv_proxy_record *rec, uint16_t port, bool *foreignChanged) {
-    SCNetworkServiceRef svc = SCNetworkServiceCopy(prefs, rec->service);
-    if (!svc) return false;
-    SCNetworkProtocolRef proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies);
-    CFRelease(svc);
-    if (!proto) return false;
-    CFDictionaryRef cur = SCNetworkProtocolGetConfiguration(proto);
-    CFMutableDictionaryRef next = cur
-        ? CFDictionaryCreateMutableCopy(NULL, 0, cur)
-        : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    unsigned owned = 0;
-    for (unsigned m = 0; m < 3; m++) {
-        if (!proxy_owns_mode(cur, m, port)) continue;
-        owned++;
-        const CFStringRef ks[3] = { kProxyModes[m].enable, kProxyModes[m].proxy, kProxyModes[m].port };
-        for (unsigned k = 0; k < 3; k++) {
-            CFTypeRef prev = rec->original ? CFDictionaryGetValue(rec->original, ks[k]) : NULL;
-            if (prev) CFDictionarySetValue(next, ks[k], prev);
-            else CFDictionaryRemoveValue(next, ks[k]);
-        }
-    }
-    if (owned > 0 && rec->addedExceptions) {
-        CFTypeRef ex = CFDictionaryGetValue(next, CFSTR("ExceptionsList"));
-        CFArrayRef defaults = proxy_default_exceptions();
-        if (ex && defaults && CFEqual(ex, defaults)) {
-            CFDictionaryRemoveValue(next, CFSTR("ExceptionsList"));
-        }
-        if (defaults) CFRelease(defaults);
-    }
-    if (owned != 3 && foreignChanged) *foreignChanged = true;
-    bool updated = false;
-    if (owned > 0) {
-        CFDictionaryRef toSet = (rec->emptyConfig && CFDictionaryGetCount(next) == 0) ? NULL : next;
-        updated = SCNetworkProtocolSetConfiguration(proto, toSet);
-    }
-    CFRelease(next);
-    CFRelease(proto);
-    return updated;
-}
-
-static enum lv_status proxy_apply_service(SCPreferencesRef prefs, CFStringRef serviceID, uint16_t port, lv_proxy_record *outRec) {
-    SCNetworkServiceRef svc = SCNetworkServiceCopy(prefs, serviceID);
-    if (!svc) return LV_PATH;
-    if (!SCNetworkServiceGetEnabled(svc)) { CFRelease(svc); return LV_PATH; }
-    SCNetworkProtocolRef proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies);
-    CFRelease(svc);
-    if (!proto || !SCNetworkProtocolGetEnabled(proto)) {
-        if (proto) CFRelease(proto);
-        return LV_PATH;
-    }
-    CFDictionaryRef cur = SCNetworkProtocolGetConfiguration(proto);
-    if (cf_int_nonzero(cur, CFSTR("ProxyAutoConfigEnable")) ||
-        cf_int_nonzero(cur, CFSTR("ProxyAutoDiscoveryEnable"))) {
-        CFRelease(proto);
-        return LV_CONFLICT;
-    }
-    for (unsigned m = 0; m < 3; m++) {
-        if (cf_int_nonzero(cur, kProxyModes[m].enable) || cf_str_nonempty(cur, kProxyModes[m].user)) {
-            CFRelease(proto);
-            return LV_CONFLICT;
-        }
-    }
-    CFMutableDictionaryRef saved = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    CFMutableDictionaryRef next = cur
-        ? CFDictionaryCreateMutableCopy(NULL, 0, cur)
-        : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-    int one = 1, pval = (int)port;
-    CFNumberRef cfOne = CFNumberCreate(NULL, kCFNumberIntType, &one);
-    CFNumberRef cfPort = CFNumberCreate(NULL, kCFNumberIntType, &pval);
-    for (unsigned m = 0; m < 3; m++) {
-        const CFStringRef ks[3] = { kProxyModes[m].enable, kProxyModes[m].proxy, kProxyModes[m].port };
-        for (unsigned k = 0; k < 3; k++) {
-            CFTypeRef prev = cur ? CFDictionaryGetValue(cur, ks[k]) : NULL;
-            if (prev) CFDictionarySetValue(saved, ks[k], prev);
-        }
-        CFDictionarySetValue(next, kProxyModes[m].enable, cfOne);
-        CFDictionarySetValue(next, kProxyModes[m].proxy, CFSTR("127.0.0.1"));
-        CFDictionarySetValue(next, kProxyModes[m].port, cfPort);
-    }
-    CFRelease(cfOne);
-    CFRelease(cfPort);
-    bool addedEx = false;
-    CFTypeRef curEx = cur ? CFDictionaryGetValue(cur, CFSTR("ExceptionsList")) : NULL;
-    if (!curEx || CFGetTypeID(curEx) != CFArrayGetTypeID() || CFArrayGetCount((CFArrayRef)curEx) == 0) {
-        CFArrayRef defaults = proxy_default_exceptions();
-        if (defaults) {
-            CFDictionarySetValue(next, CFSTR("ExceptionsList"), defaults);
-            CFRelease(defaults);
-            addedEx = true;
-        }
-    }
-    bool ok = SCNetworkProtocolSetConfiguration(proto, next);
-    CFRelease(next);
-    CFRelease(proto);
-    if (!ok) {
-        CFRelease(saved);
-        return LV_INTERFACE;
-    }
-    outRec->service = (CFStringRef)CFRetain(serviceID);
-    outRec->original = saved;
-    outRec->emptyConfig = (cur == NULL);
-    outRec->addedExceptions = addedEx;
-    return LV_OK;
-}
-
-static void proxy_clear_records(void) {
-    for (unsigned i = 0; i < proxy_lease.count; i++) {
-        if (proxy_lease.records[i].service) CFRelease(proxy_lease.records[i].service);
-        if (proxy_lease.records[i].original) CFRelease(proxy_lease.records[i].original);
-        proxy_lease.records[i] = (lv_proxy_record){0};
-    }
-    proxy_lease.count = 0;
-}
-
-static void proxy_release_lease(bool notifyForeign) {
-    if (!proxy_lease.active && proxy_lease.count == 0) return;
-    proxy_lease.generation++;
-    xpc_connection_t peer = proxy_lease.peer;
-    uint16_t port = proxy_lease.port;
-    if (proxy_lease.store) {
-        SCDynamicStoreSetDispatchQueue(proxy_lease.store, NULL);
-        CFRelease(proxy_lease.store);
-        proxy_lease.store = NULL;
-    }
-    bool foreignChanged = false;
-    if (proxy_lease.count > 0) {
-        SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR(LV_SERVICE), NULL);
-        if (prefs) {
-            if (SCPreferencesLock(prefs, true)) {
-                bool dirty = false;
-                for (unsigned i = 0; i < proxy_lease.count; i++) {
-                    if (proxy_restore_record(prefs, &proxy_lease.records[i], port, &foreignChanged)) {
-                        dirty = true;
-                    }
-                }
-                if (dirty) {
-                    SCPreferencesCommitChanges(prefs);
-                    SCPreferencesApplyChanges(prefs);
-                }
-                SCPreferencesUnlock(prefs);
-            }
-            CFRelease(prefs);
-        }
-    }
-    proxy_clear_records();
-    proxy_lease.active = false;
-    proxy_lease.port = 0;
-    proxy_lease.peer = NULL;
-    if (notifyForeign && peer) {
-        xpc_object_t note = xpc_dictionary_create_empty();
-        xpc_dictionary_set_uint64(note, "api", LV_API);
-        xpc_dictionary_set_bool(note, "proxyChanged", true);
-        xpc_connection_send_message(peer, note);
-        xpc_release(note);
-        xpc_connection_cancel(peer);
-    }
-    LV_LOG("proxy: released (foreign=%d)", foreignChanged);
-    idle_timeout();
-}
-
-static bool service_in_list(CFStringRef svc, CFStringRef list[], unsigned count) {
-    for (unsigned i = 0; i < count; i++) {
-        if (CFEqual(svc, list[i])) return true;
-    }
-    return false;
-}
-
-static void proxy_changed(SCDynamicStoreRef store, CFArrayRef keys, void *context) {
-    (void)keys; (void)context;
-    if (!proxy_lease.active || proxy_lease.store != store) return;
-    if (!proxy_lease.peer || !console_user(proxy_lease.peer)) {
-        proxy_release_lease(true);
-        return;
-    }
-    SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR(LV_SERVICE), NULL);
-    if (!prefs) return;
-    if (!SCPreferencesLock(prefs, true)) { CFRelease(prefs); return; }
-
-    // 检查当前租约记录是否被第三方手动修改。
-    for (unsigned i = 0; i < proxy_lease.count; i++) {
-        SCNetworkServiceRef svc = SCNetworkServiceCopy(prefs, proxy_lease.records[i].service);
-        if (!svc) continue;
-        SCNetworkProtocolRef proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies);
-        CFRelease(svc);
-        if (!proto) continue;
-        CFDictionaryRef cur = SCNetworkProtocolGetConfiguration(proto);
-        bool ok = proxy_intact(cur, proxy_lease.port);
-        CFRelease(proto);
-        if (!ok) {
-            // 用户或第三方修改了代理配置：尊重外部更改，停止接管并归还剩余字段。
-            SCPreferencesUnlock(prefs);
-            CFRelease(prefs);
-            LV_LOG("proxy: third-party change detected");
-            proxy_release_lease(true);
-            return;
-        }
-    }
-
-    // 检查主物理网卡是否发生切换（如 Wi-Fi <-> 有线扩展坞），无缝迁移系统代理。
-    CFStringRef active[LV_MAX_PROXY_SERVICES] = {0};
-    unsigned activeCount = collect_primary_services(store, active);
-    bool same = (activeCount == proxy_lease.count);
-    for (unsigned i = 0; same && i < activeCount; i++) {
-        bool found = false;
-        for (unsigned j = 0; j < proxy_lease.count; j++) {
-            if (CFEqual(active[i], proxy_lease.records[j].service)) { found = true; break; }
-        }
-        if (!found) same = false;
-    }
-    if (!same && activeCount > 0) {
-        bool dirty = false;
-        // 归还不再是主服务的旧网卡代理设置
-        lv_proxy_record kept[LV_MAX_PROXY_SERVICES] = {0};
-        unsigned keptCount = 0;
-        for (unsigned i = 0; i < proxy_lease.count; i++) {
-            if (service_in_list(proxy_lease.records[i].service, active, activeCount)) {
-                kept[keptCount++] = proxy_lease.records[i];
-                proxy_lease.records[i] = (lv_proxy_record){0};
-            } else {
-                if (proxy_restore_record(prefs, &proxy_lease.records[i], proxy_lease.port, NULL)) {
-                    dirty = true;
-                }
-                CFRelease(proxy_lease.records[i].service);
-                CFRelease(proxy_lease.records[i].original);
-                proxy_lease.records[i] = (lv_proxy_record){0};
-            }
-        }
-        // 为新主服务应用相同端口的本地代理
-        for (unsigned i = 0; i < activeCount && keptCount < LV_MAX_PROXY_SERVICES; i++) {
-            bool already = false;
-            for (unsigned j = 0; j < keptCount; j++) {
-                if (CFEqual(active[i], kept[j].service)) { already = true; break; }
-            }
-            if (already) continue;
-            lv_proxy_record rec = {0};
-            if (proxy_apply_service(prefs, active[i], proxy_lease.port, &rec) == LV_OK) {
-                kept[keptCount++] = rec;
-                dirty = true;
-            }
-        }
-        for (unsigned i = 0; i < keptCount; i++) proxy_lease.records[i] = kept[i];
-        proxy_lease.count = keptCount;
-        if (dirty) {
-            SCPreferencesCommitChanges(prefs);
-            SCPreferencesApplyChanges(prefs);
-            LV_LOG("proxy: migrated to %u active service(s)", keptCount);
-        }
-    }
-    for (unsigned i = 0; i < activeCount; i++) CFRelease(active[i]);
-    SCPreferencesUnlock(prefs);
-    CFRelease(prefs);
-}
-
-static enum lv_status proxy_enable(xpc_connection_t peer, uint16_t port) {
-    SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR(LV_SERVICE ".proxy"), proxy_changed, NULL);
-    if (!store) return LV_INTERFACE;
-    CFStringRef active[LV_MAX_PROXY_SERVICES] = {0};
-    unsigned n = collect_primary_services(store, active);
-    if (n == 0) {
-        CFRelease(store);
-        return LV_PATH;
-    }
-    SCPreferencesRef prefs = SCPreferencesCreate(NULL, CFSTR(LV_SERVICE), NULL);
-    if (!prefs) {
-        for (unsigned i = 0; i < n; i++) CFRelease(active[i]);
-        CFRelease(store);
-        return LV_INTERFACE;
-    }
-    if (!SCPreferencesLock(prefs, true)) {
-        CFRelease(prefs);
-        for (unsigned i = 0; i < n; i++) CFRelease(active[i]);
-        CFRelease(store);
-        return LV_PERMISSION;
-    }
-    enum lv_status st = LV_OK;
-    for (unsigned i = 0; i < n; i++) {
-        lv_proxy_record rec = {0};
-        st = proxy_apply_service(prefs, active[i], port, &rec);
-        if (st != LV_OK) break;
-        proxy_lease.records[proxy_lease.count++] = rec;
-    }
-    if (st == LV_OK) {
-        if (!SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs)) {
-            st = LV_INTERFACE;
-        }
-    }
-    if (st != LV_OK) {
-        // 原子回滚已修改的部分服务
-        bool dirty = false;
-        for (unsigned i = 0; i < proxy_lease.count; i++) {
-            if (proxy_restore_record(prefs, &proxy_lease.records[i], port, NULL)) dirty = true;
-        }
-        if (dirty) {
-            SCPreferencesCommitChanges(prefs);
-            SCPreferencesApplyChanges(prefs);
-        }
-        proxy_clear_records();
-    }
-    SCPreferencesUnlock(prefs);
-    CFRelease(prefs);
-    for (unsigned i = 0; i < n; i++) CFRelease(active[i]);
-    if (st != LV_OK) {
-        CFRelease(store);
-        return st;
-    }
-
+static bool live_watcher_start(void *ctx, void *watcher) {
+    (void)ctx;
+    SCDynamicStoreRef store = (SCDynamicStoreRef)watcher;
     CFStringRef console = SCDynamicStoreKeyCreateConsoleUser(NULL);
     const void *watchKeys[] = { LV_IPV4_KEY, LV_IPV6_KEY, console };
     CFArrayRef wkeys = console ? CFArrayCreate(NULL, watchKeys, 3, &kCFTypeArrayCallBacks) : NULL;
     if (console) CFRelease(console);
     const void *watchPats[] = { CFSTR("Setup:/Network/Service/[^/]+/Proxies") };
     CFArrayRef wpats = CFArrayCreate(NULL, watchPats, 1, &kCFTypeArrayCallBacks);
-    bool watchOK = wkeys && wpats &&
+    bool ok = wkeys && wpats &&
         SCDynamicStoreSetNotificationKeys(store, wkeys, wpats) &&
         SCDynamicStoreSetDispatchQueue(store, dispatch_get_main_queue());
     if (wkeys) CFRelease(wkeys);
     if (wpats) CFRelease(wpats);
-    if (!watchOK) {
-        CFRelease(store);
-        proxy_lease.port = port;
-        proxy_lease.active = true;
-        proxy_release_lease(false);
-        return LV_INTERFACE;
+    return ok;
+}
+static void live_watcher_close(void *ctx, void *watcher) {
+    (void)ctx;
+    if (!watcher) return;
+    SCDynamicStoreRef store = (SCDynamicStoreRef)watcher;
+    SCDynamicStoreSetDispatchQueue(store, NULL);
+    CFRelease(store);
+}
+static unsigned live_collect_services(void *ctx, void *watcher, CFStringRef out[LV_MAX_PROXY_SERVICES]) {
+    (void)ctx;
+    return collect_primary_services((SCDynamicStoreRef)watcher, out);
+}
+static bool live_is_console(void *ctx, void *peer) {
+    (void)ctx;
+    return peer && console_user((xpc_connection_t)peer);
+}
+static void live_notify_peer(void *ctx, void *peer, enum lv_proxy_notice notice) {
+    (void)ctx;
+    if (!peer) return;
+    xpc_object_t note = lv_proxy_make_notice(notice);
+    if (!note) return;
+    xpc_connection_send_message((xpc_connection_t)peer, note);
+    xpc_release(note);
+}
+static void live_cancel_peer(void *ctx, void *peer) {
+    (void)ctx;
+    if (peer) xpc_connection_cancel((xpc_connection_t)peer);
+}
+static void live_schedule_retry(void *ctx);
+static void live_on_idle(void *ctx) {
+    (void)ctx;
+    idle_timeout();
+}
+
+static const lv_proxy_host_ops kLiveHost = {
+    .ctx = NULL,
+    .sc = &kLiveSC,
+    .watcher_open = live_watcher_open,
+    .watcher_start = live_watcher_start,
+    .watcher_close = live_watcher_close,
+    .collect_services = live_collect_services,
+    .is_console = live_is_console,
+    .notify_peer = live_notify_peer,
+    .cancel_peer = live_cancel_peer,
+    .schedule_retry = live_schedule_retry,
+    .on_idle = live_on_idle,
+};
+
+static void live_schedule_retry(void *ctx) {
+    (void)ctx;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        enum lv_status st = lv_proxy_svc_retry_tick(&proxy_lease, &kLiveHost);
+        LV_LOG("proxy: retry tick status=%d remaining=%u", st, proxy_lease.txn.count);
+    });
+}
+
+static void proxy_changed(SCDynamicStoreRef store, CFArrayRef keys, void *context) {
+    (void)keys; (void)context;
+    bool thirdParty = false;
+    enum lv_migrate_outcome outcome = lv_proxy_svc_network_changed(&proxy_lease, &kLiveHost, (void *)store, &thirdParty);
+    if (outcome == LV_MIGRATE_APPLIED) {
+        LV_LOG("proxy: migrated to %u active service(s)", proxy_lease.txn.count);
+    } else if (outcome == LV_MIGRATE_NO_SERVICE) {
+        LV_LOG("proxy: no eligible active service after network switch, lease released");
+    } else if (outcome == LV_MIGRATE_FAILED) {
+        LV_LOG("proxy: %s", thirdParty ? "third-party change detected" : "migration failed, lease released");
     }
-    proxy_lease.active = true;
-    proxy_lease.peer = peer;
-    proxy_lease.port = port;
-    proxy_lease.store = store;
-    proxy_lease.generation++;
-    LV_LOG("proxy: active on port %u (%u service(s))", port, proxy_lease.count);
-    return LV_OK;
 }
 
 // ---------- XPC 分发 ----------
@@ -713,7 +505,7 @@ static enum lv_status proxy_enable(xpc_connection_t peer, uint16_t port) {
 static void serve(xpc_connection_t peer,xpc_object_t request) {
     if (xpc_get_type(request)!=XPC_TYPE_DICTIONARY) {
         if (lease.peer==peer) release_lease();
-        if (proxy_lease.peer==peer) proxy_release_lease(false);
+        lv_proxy_svc_peer_disconnected(&proxy_lease, &kLiveHost, (void *)peer);
         return;
     }
     xpc_object_t reply=xpc_dictionary_create_reply(request);
@@ -722,12 +514,13 @@ static void serve(xpc_connection_t peer,xpc_object_t request) {
     uint64_t op=xpc_dictionary_get_uint64(request,"op");
     bool console=console_user(peer);
     enum lv_status status;
-    if (op==LV_PROXY_ENABLE || op==LV_PROXY_RESTORE) {
+    if (op==LV_PROXY_ENABLE || op==LV_PROXY_RESTORE || op==LV_PROXY_RECOVER) {
         uint64_t port=xpc_dictionary_get_uint64(request,"port");
-        status=lv_proxy_allowed(api,op,proxy_lease.active,proxy_lease.peer==peer,console,port);
-        if (status==LV_OK) {
-            if (op==LV_PROXY_ENABLE) status=proxy_enable(peer,(uint16_t)port);
-            else proxy_release_lease(false);
+        enum lv_recover_outcome outcome = LV_RECOVER_UNCONFIRMED;
+        uint16_t residualPort = 0;
+        status=lv_proxy_svc_handle_request_detail(&proxy_lease, &kLiveHost, api, op, (void *)peer, console, port, &outcome, &residualPort);
+        if (status==LV_OK && (op==LV_PROXY_RESTORE || op==LV_PROXY_RECOVER)) {
+            lv_proxy_fill_recover_reply(reply, outcome, residualPort);
         }
     } else {
         // 对端已通过 XPC 内核级代码签名校验与当前控制台用户检查，免除重复密码弹窗。
@@ -756,7 +549,7 @@ int main(int argc,char **argv) {
     signal(SIGTERM, SIG_IGN);
     dispatch_source_t term = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(term, ^{
-        proxy_release_lease(false);
+        (void)lv_proxy_svc_release(&proxy_lease, &kLiveHost, LV_RELEASE_EXPLICIT, NULL);
         lv_revoke();
         exit(0);
     });
@@ -766,7 +559,11 @@ int main(int argc,char **argv) {
         dispatch_get_main_queue(),XPC_CONNECTION_MACH_SERVICE_LISTENER);
     if (!listener || xpc_connection_set_peer_code_signing_requirement(listener,LV_CLIENT_REQ)!=0) return 3;
     xpc_connection_set_event_handler(listener,^(xpc_object_t obj){
-        if (xpc_get_type(obj)!=XPC_TYPE_CONNECTION) {proxy_release_lease(false);lv_revoke();exit(1);}
+        if (xpc_get_type(obj)!=XPC_TYPE_CONNECTION) {
+            (void)lv_proxy_svc_release(&proxy_lease, &kLiveHost, LV_RELEASE_EXPLICIT, NULL);
+            lv_revoke();
+            exit(1);
+        }
         xpc_connection_t peer=(xpc_connection_t)obj;
         xpc_connection_set_target_queue(peer,dispatch_get_main_queue());
         xpc_connection_set_event_handler(peer,^(xpc_object_t message){serve(peer,message);});

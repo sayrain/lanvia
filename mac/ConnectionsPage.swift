@@ -189,10 +189,20 @@ struct ConnectionsPage:View {
         }
     }
     func example(_ r:Fields)->Fields {
-        ["host":r.string("host").isEmpty ? r.string("ip"):r.string("host"),"network":r.string("network"),"port":r.number("port"),"process":r.string("process")]
+        var out:Fields = [
+            "host":r.string("host").isEmpty ? r.string("ip"):r.string("host"),
+            "network":r.string("network"),
+            "port":r.number("port"),
+            "process":r.string("process")
+        ]
+        let path = r.string("processPath")
+        if !path.isEmpty { out["processPath"] = path }
+        return out
     }
     func detail(_ r:Fields)->some View {
-        VStack(alignment:.leading,spacing:9) {
+        let procName = r.string("process")
+        let procPath = r.string("processPath")
+        return VStack(alignment:.leading,spacing:9) {
             HStack {
                 GroupTitle("连接详情",Format.kind(r.string("ingress"))+" · "+Format.kind(r.string("network"))+" · 端口 \(r.number("port"))")
                 Spacer()
@@ -200,7 +210,7 @@ struct ConnectionsPage:View {
                 IconButton("xmark","收起详情"){selected=0}
             }
             HStack {
-                Pair("应用进程",r.string("process"))
+                Pair("应用进程",procName).help(procPath.isEmpty ? procName : procPath)
                 Pair("域名",r.string("host"))
                 Pair("IP",r.string("ip").isEmpty ? "远端解析或未知":r.string("ip"))
             }

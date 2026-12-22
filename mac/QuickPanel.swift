@@ -161,7 +161,7 @@ private struct StatusPopoverView: View {
                         .font(TypeScale.emphasis.font).foregroundStyle(Ink.primary).lineLimit(1).truncationMode(.middle)
                     Text(profile.isEmpty ? "点击添加公司 VPN" : (vpnConnected && !vpnIP.isEmpty ? "已连接 · \(vpnIP)" : core.phaseLabel))
                         .font(TypeScale.caption.font)
-                        .foregroundStyle(vpnConnected ? Ink.indigo : core.phase == .error ? Ink.amber : Ink.soft)
+                        .foregroundStyle(vpnConnected ? Ink.indigo : core.effectivePhase == .error ? Ink.amber : Ink.soft)
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
@@ -269,15 +269,15 @@ private struct StatusPopoverView: View {
                 .shadow(color: Color.black.opacity(0.05), radius: 3, x: 0, y: 1)
             }
 
-            let problem = !core.issue.isEmpty ? core.issue : (core.canRepairService ? core.tunnelIssue : (core.phase == .error ? core.lastError : core.notice))
-            let warn = !core.issue.isEmpty || core.canRepairService || core.phase == .error
+            let problem = !core.issue.isEmpty ? core.issue : (core.canRepairService ? core.tunnelIssue : (core.effectivePhase == .error ? core.lastError : core.notice))
+            let warn = !core.issue.isEmpty || core.canRepairService || core.effectivePhase == .error
             if !problem.isEmpty {
                 Button {
                     close()
                     if core.canRepairService || problem.contains("TUN") || problem.contains("网络服务") || problem.contains("修复服务") {
                         nav.settingsSearch = "TUN"
                         nav.show(.settings)
-                    } else if core.hasRecovery && !core.systemProxy {
+                    } else if core.needsProxyRecovery || core.staleProxyPort > 0 {
                         nav.settingsSearch = "恢复系统代理"
                         nav.show(.settings)
                     } else {
@@ -540,7 +540,14 @@ private struct StatusPopoverView: View {
         menu.addItem(.separator())
 
         section("代理与出口")
-        add("系统代理",icon:"globe",check:c.systemProxy,enabled:c.canToggleNetwork){c.setSystemProxy(!c.systemProxy)}
+        if c.needsProxyRecovery && !c.systemProxy {
+            add("重试恢复系统代理…",icon:"arrow.counterclockwise",enabled:c.canToggleNetwork){c.setSystemProxy(false,recover:true)}
+        } else {
+            add(c.hasServiceProxyRecovery ? "系统代理（待恢复）":"系统代理",icon:"globe",check:c.systemProxy,enabled:c.canToggleNetwork){
+                if c.hasServiceProxyRecovery { c.setSystemProxy(false,recover:true) }
+                else { c.setSystemProxy(!c.systemProxy) }
+            }
+        }
         add(c.tunnelProgress.isEmpty ? "TUN":"TUN · "+c.tunnelProgress,icon:"bolt.shield",check:c.tun,enabled:c.canToggleNetwork){c.toggleTunnel(!c.tun,navigation:nav)}.toolTip=c.tunnelHelp
         if c.ready {policy()}
 
@@ -548,13 +555,16 @@ private struct StatusPopoverView: View {
         section("企业 VPN")
         vpn()
 
-        let problem = !c.issue.isEmpty ? c.issue : (c.canRepairService ? c.tunnelIssue : (c.phase == .error ? c.lastError:c.notice))
+        let problem = !c.issue.isEmpty ? c.issue : (c.canRepairService ? c.tunnelIssue : (c.effectivePhase == .error ? c.lastError:c.notice))
         if !problem.isEmpty {
             menu.addItem(.separator())
             let info=add(c.canRepairService ? "修复后台网络服务（影响 TUN 与系统代理）…":problem,
-                         icon:c.issue.isEmpty && !c.canRepairService && c.phase != .error ? "info.circle":"exclamationmark.triangle"){
+                         icon:c.issue.isEmpty && !c.canRepairService && c.effectivePhase != .error ? "info.circle":"exclamationmark.triangle"){
                 if c.canRepairService {
                     nav.settingsSearch="TUN"
+                    nav.show(.settings)
+                } else if c.needsProxyRecovery || c.staleProxyPort > 0 {
+                    nav.settingsSearch="恢复系统代理"
                     nav.show(.settings)
                 } else {
                     nav.show(.overview)
@@ -652,7 +662,7 @@ private struct StatusPopoverView: View {
             let row = add(label+"　"+sub,icon:vpnIcon){nav.show(.vpn)}
             row.attributedTitle = pairAttributed(label, sub)
         }
-        switch c.phase {
+        switch c.effectivePhase {
         case .connected:
             add("断开企业 VPN",icon:"xmark.shield",enabled:ok){c.send("disconnect")}
             add("重新认证…",icon:"person.badge.key",enabled:ok){nav.signIn(c.activeProfile,"reconnect")}
@@ -662,9 +672,9 @@ private struct StatusPopoverView: View {
         case .connecting:
             add("取消连接",icon:"xmark.circle"){c.send("disconnect")}
         case .error,.off:
-            add(profile.isEmpty ? "添加企业 VPN…":c.phase == .error ? "重新连接企业 VPN…":"连接企业 VPN…",
+            add(profile.isEmpty ? "添加企业 VPN…":c.effectivePhase == .error ? "重新连接企业 VPN…":"连接企业 VPN…",
                 icon:profile.isEmpty ? "plus.circle":"lock.shield",enabled:ok){
-                nav.signIn(c.current)
+                nav.signIn(profile)
             }
         }
     }

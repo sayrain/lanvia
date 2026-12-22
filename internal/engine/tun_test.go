@@ -173,8 +173,17 @@ type fakeProxyLease struct {
 	closed  atomic.Int32
 }
 
-func (l *fakeProxyLease) Done() <-chan struct{} { return l.done }
-func (l *fakeProxyLease) Changed() bool         { return l.changed.Load() }
+func (l *fakeProxyLease) Done() <-chan struct{}     { return l.done }
+func (l *fakeProxyLease) Recovery() <-chan struct{} { return nil }
+func (l *fakeProxyLease) Changed() bool             { return l.changed.Load() }
+func (l *fakeProxyLease) RecoveryFailed() bool      { return false }
+func (l *fakeProxyLease) Restored() bool            { return false }
+func (l *fakeProxyLease) Outcome() capture.ProxyRecoverOutcome {
+	if l.changed.Load() {
+		return capture.ProxyRecoverExternalChanged
+	}
+	return capture.ProxyRecoverRestored
+}
 func (l *fakeProxyLease) Close() error {
 	if l.closed.Add(1) == 1 {
 		close(l.done)

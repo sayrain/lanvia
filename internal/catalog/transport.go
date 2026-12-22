@@ -73,8 +73,8 @@ func (n Node) ProbeURL(ctx context.Context, netw Network, remote bool) Health {
 		return Health{Checked: start.Unix(), Error: probeError(ctx, err)}
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMovedPermanently && resp.StatusCode != http.StatusFound {
-		return Health{Checked: start.Unix(), Error: "probe_connect"}
+	if resp.StatusCode != http.StatusNoContent {
+		return Health{Checked: start.Unix(), Error: "probe_status"}
 	}
 	return Health{Checked: start.Unix(), Latency: max(1, int(time.Since(start).Milliseconds()))}
 }

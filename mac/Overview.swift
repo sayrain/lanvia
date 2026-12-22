@@ -42,8 +42,8 @@ struct VPNAction:View {
             case .connected:
                 Button("断开"){core.send("disconnect")}
             default:
-                let p=profile.isEmpty ? core.current : profile
-                Button(p.isEmpty ? "添加配置" : core.phase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
+                let p=profile.isEmpty ? core.activeProfile : profile
+                Button(p.isEmpty ? "添加配置" : core.effectivePhase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
             }
         }.disabled(!core.ready || core.tunChanging || core.recovery)
     }

@@ -42,7 +42,7 @@ static int exchange_ext(xpc_connection_t c,unsigned op,const void *ticket,uint64
     });
     xpc_release(request);
     int status=LV_LOST;
-    int timeout=(op==LV_RELEASE || op==LV_PROXY_RESTORE) ? 3 : (op==LV_REFRESH || op==LV_IDENTIFY ? 2 : 7);
+    int timeout=(op==LV_RELEASE || op==LV_PROXY_RESTORE || op==LV_PROXY_RECOVER) ? 3 : (op==LV_REFRESH || op==LV_IDENTIFY ? 2 : 7);
     if (!dispatch_semaphore_wait(p->signal,dispatch_time(DISPATCH_TIME_NOW,timeout*NSEC_PER_SEC))) {
         xpc_object_t r=p->answer;
         if (r==XPC_ERROR_PEER_CODE_SIGNING_REQUIREMENT) status=LV_IDENTITY;
@@ -155,10 +155,8 @@ int lv_proxy_open(lv_proxy_link *link,const char *service,const char *requiremen
         if(event==XPC_ERROR_CONNECTION_INVALID) {
             close(writer);
         } else if(xpc_get_type(event)==XPC_TYPE_DICTIONARY && xpc_connection_get_euid(c)==0 &&
-                  xpc_dictionary_get_uint64(event,"api")==LV_API &&
-                  xpc_dictionary_get_bool(event,"proxyChanged")) {
-            const char byte=2;
-            (void)write(writer,&byte,1);
+                  lv_proxy_notify(writer,event)) {
+            // 通知字节已通过共用解析逻辑写入事件管道。
         } else {
             xpc_connection_cancel(c);
         }
@@ -177,12 +175,55 @@ int lv_proxy_open(lv_proxy_link *link,const char *service,const char *requiremen
     return LV_OK;
 }
 
-void lv_proxy_close(void *client) {
-    if(!client) return;
+int lv_proxy_restore(void *client,unsigned *outcomeOut) {
+    if(outcomeOut) *outcomeOut=LV_RECOVER_UNCONFIRMED;
+    if(!client) return LV_OK;
     xpc_connection_t c=client;
-    (void)exchange_ext(c,LV_PROXY_RESTORE,NULL,0,NULL);
+    xpc_object_t answer=NULL;
+    int status=exchange_ext(c,LV_PROXY_RESTORE,NULL,0,&answer);
+    if(status==LV_OK && answer) {
+        lv_proxy_decode_recover_reply(answer,outcomeOut,NULL);
+        xpc_release(answer);
+    }
+    return status;
+}
+
+// 仅在无活跃租约时向特权服务权威探查或触发待恢复记录的清理，绝不干扰正在活跃的租约。
+int lv_proxy_recover(const char *service,const char *requirement,unsigned expectedPort,unsigned *outcomeOut,unsigned *residualPortOut) {
+    if(outcomeOut) *outcomeOut=LV_RECOVER_UNCONFIRMED;
+    if(residualPortOut) *residualPortOut=0;
+    xpc_connection_t c=xpc_connection_create_mach_service(service,NULL,XPC_CONNECTION_MACH_SERVICE_PRIVILEGED);
+    if(!c) return LV_UNSUPPORTED;
+    xpc_connection_set_event_handler(c,^(xpc_object_t event){
+        if(event!=XPC_ERROR_CONNECTION_INVALID && xpc_get_type(event)!=XPC_TYPE_DICTIONARY) {
+            xpc_connection_cancel(c);
+        }
+    });
+    int bad=xpc_connection_set_peer_code_signing_requirement(c,requirement);
+    xpc_connection_activate(c);
+    xpc_object_t answer=NULL;
+    int status=bad ? LV_IDENTITY : exchange_ext(c,LV_PROXY_RECOVER,NULL,expectedPort,&answer);
+    if(status==LV_OK && answer) {
+        lv_proxy_decode_recover_reply(answer,outcomeOut,residualPortOut);
+        xpc_release(answer);
+    }
     xpc_connection_cancel(c);
     xpc_release(c);
+    return status;
+}
+
+void lv_proxy_drop(void *client) {
+    if(!client) return;
+    xpc_connection_t c=client;
+    xpc_connection_cancel(c);
+    xpc_release(c);
+}
+
+int lv_proxy_close(void *client) {
+    if(!client) return LV_OK;
+    int status=lv_proxy_restore(client,NULL);
+    lv_proxy_drop(client);
+    return status;
 }
 
 // 只读校验已注册的后台网络服务是否在线且签名与当前应用匹配，不修改任何网络或代理配置。

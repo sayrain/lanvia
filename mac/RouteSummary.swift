@@ -60,10 +60,73 @@ struct RoutePreview {
     }
 }
 
+/// 总览快捷出口选择器的列表窗口化、同名消歧与完整搜索辅助：
+/// 1. 在菜单阈值内全量展示，避免 24/40 硬截断；
+/// 2. 超大列表时确保当前正在使用的出口始终位于菜单内（永不丢失选中状态）；
+/// 3. 多订阅出现同名节点或策略组时自动附带所属订阅名消歧，并通过搜索浮窗提供全量检索。
+struct QuickExitItem: Equatable, Identifiable {
+    let id: String
+    let label: String
+    let detail: String
+    let searchText: String
+}
+
+enum QuickExitOptions {
+    static let menuLimit = 80
+    static func menuSlice(all: [String], selected: String, limit: Int = menuLimit) -> (items: [String], truncated: Bool) {
+        guard all.count > limit else { return (all, false) }
+        var head = Array(all.prefix(limit))
+        if !selected.isEmpty && all.contains(selected) && !head.contains(selected) {
+            head = [selected] + Array(all.prefix(max(0, limit - 1)))
+        }
+        return (head, true)
+    }
+
+    static func filter(items: [QuickExitItem], query: String) -> [QuickExitItem] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return items }
+        return items.filter {
+            $0.label.localizedCaseInsensitiveContains(q) ||
+            $0.detail.localizedCaseInsensitiveContains(q) ||
+            $0.searchText.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    @MainActor
+    static func buildItems(ids: [String], core: Core) -> [QuickExitItem] {
+        var nameCounts: [String: Int] = [:]
+        for id in ids {
+            let n = core.name(id)
+            nameCounts[n, default: 0] += 1
+        }
+        var feedNames: [String: String] = [:]
+        for f in core.feeds {
+            feedNames[f.id] = f.label
+        }
+        return ids.map { id in
+            let entry = core.index.entries[id] ?? [:]
+            let rawName = core.name(id)
+            let base: String
+            if let f = RegionFlag.flag(region: entry.string("region"), name: rawName) {
+                base = "\(f) \(RegionFlag.cleanTitle(rawName))"
+            } else {
+                base = rawName
+            }
+            let feedName = feedNames[entry.string("feed")] ?? ""
+            let duplicated = (nameCounts[rawName] ?? 0) > 1 && !feedName.isEmpty
+            let label = duplicated ? "\(base) · \(feedName)" : base
+            let kindDetail = core.groupID(id).isEmpty ? core.latency(id) : "策略组"
+            let detail = (!feedName.isEmpty && !duplicated && core.feeds.count > 1) ? "\(feedName) · \(kindDetail)" : kindDetail
+            return QuickExitItem(id: id, label: label, detail: detail, searchText: "\(rawName) \(feedName) \(entry.string("region"))")
+        }
+    }
+}
+
 struct RouteSummary:View {
     var compact=false
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
+    @ViewState private var exitSearchOpen=false
     var body:some View {
         let previews=core.state.rows("projections")
         let international = previews.first.map { RoutePreview($0, core: core) }
@@ -110,18 +173,19 @@ struct RouteSummary:View {
                     .background(Ink.page,in:RoundedRectangle(cornerRadius:10,style:.continuous))
                     .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
             }
-            if !core.lastError.isEmpty && core.phase == .error {Hint(core.lastError,true)}
+            if !core.lastError.isEmpty && core.effectivePhase == .error {Hint(core.lastError,true)}
             if core.phase == .connected && !core.networkActive {Hint(NetworkSetup.connectedHint,true)}
         }
     }
 
     @ViewBuilder private func bentoRouteCard(_ row:RoutePreview, pad:CGFloat, allowQuickSwitch:Bool)->some View {
+        // 仅在真正命中 select 策略组时切换该组；直连模式不显示切换器；全局模式选具体节点时切换全局出口 core.selected，绝不误改无关策略组。
         let activeSelectGroup: Fields? = {
-            guard allowQuickSwitch else { return nil }
-            let gid = row.group.isEmpty ? core.firstGroup : row.group
-            guard !gid.isEmpty, let g = core.groups.first(where: { $0.id == gid }), g.string("kind") == "select" else { return nil }
+            guard allowQuickSwitch, core.mode != "direct", !row.group.isEmpty else { return nil }
+            guard let g = core.groups.first(where: { $0.id == row.group }), g.string("kind") == "select" else { return nil }
             return g
         }()
+        let useGlobalExitPicker = allowQuickSwitch && core.mode == "global" && activeSelectGroup == nil && (!core.groups.isEmpty || !core.nodes.isEmpty)
         let badgeFill: Color = row.example == "domestic" ? Ink.tealFill : Ink.blueFill
         let pillFill: Color = row.example == "domestic" ? Ink.tealFill : (row.isNode ? Ink.blueFill : Ink.slateFill)
         let selectedNode = core.index.entries[row.candidate] ?? [:]
@@ -154,19 +218,84 @@ struct RouteSummary:View {
             HStack(spacing:8) {
                 if let g = activeSelectGroup {
                     let members = g.strings("members")
-                    ChoiceMenu(g.label, selection: Binding(get: { core.groupValue(g) }, set: { core.choose($0, in: g.id) }), value: selectedDisplay) {
-                        ForEach(members.prefix(40), id: \.self) { id in
-                            let entry = core.index.entries[id] ?? [:]
-                            let rawName = core.name(id)
-                            let label: String = {
-                                if let f = RegionFlag.flag(region: entry.string("region"), name: rawName) {
-                                    return "\(f) \(RegionFlag.cleanTitle(rawName))"
-                                }
-                                return rawName
-                            }()
-                            Text(label).tag(id)
+                    let allItems = QuickExitOptions.buildItems(ids: members, core: core)
+                    let labelByID = Dictionary(uniqueKeysWithValues: allItems.map { ($0.id, $0.label) })
+                    let currentChoice = core.groupValue(g)
+                    let slice = QuickExitOptions.menuSlice(all: members, selected: currentChoice)
+                    Menu {
+                        Picker(g.label, selection: Binding(get: { currentChoice }, set: { core.choose($0, in: g.id) })) {
+                            ForEach(slice.items, id: \.self) { id in
+                                Text(labelByID[id] ?? exitOptionLabel(id)).tag(id)
+                            }
+                        }.pickerStyle(.inline).labelsHidden()
+                        if slice.truncated || members.count > 20 {
+                            Divider()
+                            Button(slice.truncated ? "搜索或查看全部 \(members.count) 项…" : "按名称搜索成员…") {
+                                exitSearchOpen = true
+                            }
                         }
-                    }.frame(maxWidth:.infinity)
+                    } label: { ChoiceLabel(selectedDisplay) }
+                    .choiceStyle()
+                    .accessibilityLabel(g.label).accessibilityValue(selectedDisplay)
+                    .frame(maxWidth:.infinity)
+                    .popover(isPresented: $exitSearchOpen, arrowEdge: .bottom) {
+                        QuickExitSearchPopover(
+                            title: g.label,
+                            selectedID: currentChoice,
+                            items: allItems,
+                            onPick: { picked in
+                                core.choose(picked, in: g.id)
+                                exitSearchOpen = false
+                            },
+                            onOpenFull: {
+                                exitSearchOpen = false
+                                nav.inspectPolicy(group: g.id, node: row.candidate)
+                            }
+                        ).scaledInterface(core.zoom)
+                    }
+                } else if useGlobalExitPicker {
+                    let allGroupIDs = core.groups.map(\.id)
+                    let allNodeIDs = core.nodes.map(\.id)
+                    let combined = allGroupIDs + allNodeIDs
+                    let allItems = QuickExitOptions.buildItems(ids: combined, core: core)
+                    let labelByID = Dictionary(uniqueKeysWithValues: allItems.map { ($0.id, $0.label) })
+                    let groupSlice = QuickExitOptions.menuSlice(all: allGroupIDs, selected: core.selected, limit: 40)
+                    let nodeSlice = QuickExitOptions.menuSlice(all: allNodeIDs, selected: core.selected, limit: QuickExitOptions.menuLimit)
+                    let truncated = groupSlice.truncated || nodeSlice.truncated
+                    Menu {
+                        Picker(core.selectionLabel, selection: Binding(get: { core.selected }, set: { core.choose($0) })) {
+                            ForEach(groupSlice.items, id: \.self) { gid in
+                                Text(labelByID[gid] ?? core.name(gid)).tag(gid)
+                            }
+                            ForEach(nodeSlice.items, id: \.self) { nid in
+                                Text(labelByID[nid] ?? exitOptionLabel(nid)).tag(nid)
+                            }
+                        }.pickerStyle(.inline).labelsHidden()
+                        if truncated || combined.count > 20 {
+                            Divider()
+                            Button(truncated ? "搜索或查看全部 \(combined.count) 项…" : "按名称搜索出口…") {
+                                exitSearchOpen = true
+                            }
+                        }
+                    } label: { ChoiceLabel(selectedDisplay) }
+                    .choiceStyle()
+                    .accessibilityLabel(core.selectionLabel).accessibilityValue(selectedDisplay)
+                    .frame(maxWidth:.infinity)
+                    .popover(isPresented: $exitSearchOpen, arrowEdge: .bottom) {
+                        QuickExitSearchPopover(
+                            title: core.selectionLabel,
+                            selectedID: core.selected,
+                            items: allItems,
+                            onPick: { picked in
+                                core.choose(picked)
+                                exitSearchOpen = false
+                            },
+                            onOpenFull: {
+                                exitSearchOpen = false
+                                nav.inspectPolicy(group: row.group, node: row.candidate)
+                            }
+                        ).scaledInterface(core.zoom)
+                    }
                 } else {
                     VStack(alignment:.leading,spacing:2) {
                         Text(row.output+" · "+row.detail).font(TypeScale.name.font).foregroundStyle(row.color).lineLimit(1).truncationMode(.middle)
@@ -185,6 +314,15 @@ struct RouteSummary:View {
             }
             Button("查看分流规则"){nav.rulesSource="";nav.page = .rules}
         }
+    }
+
+    private func exitOptionLabel(_ id: String) -> String {
+        let entry = core.index.entries[id] ?? [:]
+        let rawName = core.name(id)
+        if let f = RegionFlag.flag(region: entry.string("region"), name: rawName) {
+            return "\(f) \(RegionFlag.cleanTitle(rawName))"
+        }
+        return rawName
     }
 
     @ViewBuilder func action(_ row:RoutePreview)->some View {
@@ -310,7 +448,7 @@ struct CompanyPreview:View {
                         .padding(.horizontal,9).padding(.vertical,3)
                         .background(Ink.indigoFill,in:Capsule())
                 } else {
-                    Pill(scope.status, core.phase == .error ? Ink.amber : Ink.soft)
+                    Pill(scope.status, core.effectivePhase == .error ? Ink.amber : Ink.soft)
                 }
             }
             Hairline().opacity(0.6)
@@ -403,6 +541,67 @@ struct LANDetails:View {
         }
     }
 }
+private struct QuickExitSearchPopover: View {
+    let title: String
+    let selectedID: String
+    let items: [QuickExitItem]
+    let onPick: (String) -> Void
+    let onOpenFull: () -> Void
+    @ViewState private var query = ""
+
+    private var filtered: [QuickExitItem] {
+        QuickExitOptions.filter(items: items, query: query)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                GroupTitle(title, "共 \(items.count) 项")
+                Spacer()
+                LinkButton("打开策略页", arrow: true) { onOpenFull() }
+            }
+            FinderField("搜索节点、地区或策略组", $query)
+            if filtered.isEmpty {
+                VStack(spacing: 8) {
+                    Text("没有匹配的出口，请调整关键词。")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                    if !query.clean.isEmpty {
+                        LinkButton("清空搜索") { query = "" }
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 80)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(filtered) { item in
+                            let chosen = item.id == selectedID
+                            Button { onPick(item.id) } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: chosen ? "checkmark.circle.fill" : "circle")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(chosen ? Ink.blue : Ink.soft.opacity(0.45))
+                                    Text(item.label).font(TypeScale.name.font).foregroundStyle(Ink.primary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                    Spacer(minLength: 6)
+                                    Text(item.detail).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 6)
+                                .background(chosen ? Ink.blue.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                            .accessibilityLabel(item.label)
+                            .accessibilityValue(chosen ? "当前已选，\(item.detail)" : item.detail)
+                        }
+                    }
+                }.frame(height: min(320, max(120, CGFloat(filtered.count) * 32)))
+            }
+        }
+        .padding(14).frame(width: 340)
+        .font(TypeScale.body.font).foregroundStyle(Ink.primary)
+    }
+}
+
 private extension Dictionary where Key==String, Value==Any {
     var exampleKey:String {string("example")}
 }

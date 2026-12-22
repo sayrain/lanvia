@@ -5,9 +5,10 @@ import SystemConfiguration
 import Darwin
 
 #if !LANVIA_GUARD_MOCK
-final class NetworkSettings {
+final class NetworkSettings: ProxyConfigStore {
     var authorization:AuthorizationRef
     var prefs:SCPreferences
+    private lazy var controller = ProxyTransactionController(store: self)
     // 默认优先复用父进程传入的会话授权，避免重复弹窗；若跨进程令牌在 macOS 15 下过期或失效，则兜底在同进程重建一次交互授权。
     init(grant:Data) throws {
         var ref:AuthorizationRef?
@@ -45,7 +46,7 @@ final class NetworkSettings {
         authorization=auth
         prefs=newPrefs
     }
-    private func primary() throws ->String {
+    func primaryService() throws -> String {
         // 优先取 IPv4 主服务，无 IPv4 时回退 IPv6 主服务，兼容 Wi-Fi 与有线扩展坞双网卡场景。
         for type in ["IPv4","IPv6"] {
             if let it=SCDynamicStoreCopyValue(nil,"State:/Network/Global/\(type)" as CFString) as? Values,
@@ -56,18 +57,42 @@ final class NetworkSettings {
         }
         throw ProxyIssue.inactive
     }
-    private func configuration(_ service:String) throws ->SCNetworkProtocol {
-        guard let item=SCNetworkServiceCopy(prefs,service as CFString),
-              let proto=SCNetworkServiceCopyProtocol(item,kSCNetworkProtocolTypeProxies),
-              SCNetworkProtocolGetEnabled(proto)
-        else {throw ProxyIssue.inactive}
-        return proto
+    func lock() throws { try lock(interactive: false, allowReauth: true) }
+    func unlock() { SCPreferencesUnlock(prefs) }
+    func synchronize() { SCPreferencesSynchronize(prefs) }
+    func serviceExists(_ service: String) throws -> Bool {
+        if let svc = SCNetworkServiceCopy(prefs, service as CFString) {
+            if SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies) != nil {
+                return true
+            }
+            let err = SCError()
+            if err == kSCStatusNoKey { return false }
+            throw ProxyIssue.failed
+        }
+        let err = SCError()
+        if err == kSCStatusNoKey { return false }
+        throw ProxyIssue.failed
     }
-    private func save(_ proto:SCNetworkProtocol,_ next:Values?)throws{
-        guard SCNetworkProtocolSetConfiguration(proto,next as CFDictionary?),
-              SCPreferencesCommitChanges(prefs),SCPreferencesApplyChanges(prefs)
-        else {throw ProxyIssue.permission}
+    func serviceEnabled(_ service: String) -> Bool {
+        guard let svc = SCNetworkServiceCopy(prefs, service as CFString),
+              SCNetworkServiceGetEnabled(svc),
+              let proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies) else { return false }
+        return SCNetworkProtocolGetEnabled(proto)
     }
+    func currentConfiguration(_ service: String) throws -> Values? {
+        guard let svc = SCNetworkServiceCopy(prefs, service as CFString),
+              let proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies) else {
+            throw ProxyIssue.inactive
+        }
+        return SCNetworkProtocolGetConfiguration(proto) as? Values
+    }
+    func setConfiguration(_ service: String, values: Values?) -> Bool {
+        guard let svc = SCNetworkServiceCopy(prefs, service as CFString),
+              let proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies) else { return false }
+        return SCNetworkProtocolSetConfiguration(proto, values as CFDictionary?)
+    }
+    func commit() -> Bool { SCPreferencesCommitChanges(prefs) }
+    func apply() -> Bool { SCPreferencesApplyChanges(prefs) }
     private func lock(interactive:Bool=false,allowReauth:Bool=true) throws {
         let flags:AuthorizationFlags = interactive ? [.extendRights,.interactionAllowed] : [.extendRights]
         let status = "system.preferences.network".withCString { name in
@@ -101,36 +126,13 @@ final class NetworkSettings {
         throw ProxyIssue.permission
     }
     func enable(port:Int, journal:RecoveryJournal)throws ->ProxyLease{
-        if journal.exists {throw ProxyIssue.recovery}
-        // 在触发权限检查前先做冲突校验，获得锁后再二次复核避免竞态。
-        let candidate=try primary()
-        let check=try configuration(candidate)
-        _=try ProxyLease.plan(service:candidate,port:port,current:SCNetworkProtocolGetConfiguration(check) as? Values)
-        try lock()
-        defer {SCPreferencesUnlock(prefs)}
-        let id=try primary()
-        guard candidate == id else {throw ProxyIssue.changed}
-        let proto=try configuration(id)
-        guard let svc=SCNetworkServiceCopy(prefs,id as CFString),SCNetworkServiceGetEnabled(svc) else {throw ProxyIssue.inactive}
-        let (lease,next)=try ProxyLease.plan(service:id,port:port,current:SCNetworkProtocolGetConfiguration(proto) as? Values)
-        try journal.write(lease)
-        do {
-            try save(proto,next)
-        } catch {
-            // 若未能真正写入系统偏好设置，立刻清理刚写出的恢复日志，避免假残留锁死后续开启。
-            try? journal.remove()
-            throw error
-        }
-        return lease
+        try controller.enable(port: port, journal: journal)
     }
     func restore(_ lease:ProxyLease,journal:RecoveryJournal)throws ->Bool{
-        try lock()
-        defer {SCPreferencesUnlock(prefs)}
-        let proto=try configuration(lease.service)
-        let restored=try lease.restore(service:lease.service,current:SCNetworkProtocolGetConfiguration(proto) as? Values)
-        if restored.count>0 {try save(proto,restored.value)}
-        try journal.remove()
-        return restored.changed
+        try controller.restoreAll([lease], journal: journal)
+    }
+    func restoreAll(_ fallback:[ProxyLease],journal:RecoveryJournal)throws ->Bool{
+        try controller.restoreAll(fallback, journal: journal)
     }
     /// 确认 127.0.0.1:<port> 当前确实无人监听（返回 ECONNREFUSED），防止误清正在运行的其他代理工具。
     private static func isDeadLocalPort(_ port:Int) -> Bool {
@@ -207,29 +209,10 @@ final class NetworkSettings {
         }
     }
     func migrate(_ lease:ProxyLease,journal:RecoveryJournal)throws ->ProxyLease? {
-        SCPreferencesSynchronize(prefs)
-        guard let nextID=try? primary(), nextID != lease.service else {return nil}
-        guard let oldProto=try? configuration(lease.service),
-              lease.intact((SCNetworkProtocolGetConfiguration(oldProto) as? Values) ?? [:]) else {
-            return nil
-        }
-        try lock()
-        defer {SCPreferencesUnlock(prefs)}
-        let oldLive=try configuration(lease.service)
-        guard lease.intact((SCNetworkProtocolGetConfiguration(oldLive) as? Values) ?? [:]) else {return nil}
-        let target=try configuration(nextID)
-        let (nextLease,nextValues)=try ProxyLease.plan(service:nextID,port:lease.port,current:SCNetworkProtocolGetConfiguration(target) as? Values)
-        let restored=try lease.restore(service:lease.service,current:SCNetworkProtocolGetConfiguration(oldLive) as? Values)
-        if restored.count>0 {try save(oldLive,restored.value)}
-        try journal.remove()
-        try journal.write(nextLease)
-        try save(target,nextValues)
-        return nextLease
+        try controller.migrate(lease, journal: journal)
     }
     func stillActive(_ lease:ProxyLease)->Bool {
-        SCPreferencesSynchronize(prefs)
-        guard let actual=try? primary(),actual==lease.service,let proto=try? configuration(actual) else{return false}
-        return lease.intact((SCNetworkProtocolGetConfiguration(proto) as? Values) ?? [:])
+        controller.stillActive(lease)
     }
 }
 
@@ -258,13 +241,14 @@ final class GuardSession {
               st.st_mode & 0o077 == 0,st.st_nlink==1,flock(fd,LOCK_EX|LOCK_NB)==0 else {throw ProxyIssue.recovery}
         settings=try NetworkSettings(grant:grant)
     }
-    func recover()throws {
-        if !journal.exists {return}
-        if try settings.restore(journal.read(),journal:journal){throw ProxyIssue.changed}
+    func recover()throws -> Bool {
+        if !journal.exists {return false}
+        if try settings.restoreAll([],journal:journal){throw ProxyIssue.changed}
+        return true
     }
     func clean(_ port:Int)throws {
         if journal.exists {
-            _ = try? settings.restore(journal.read(),journal:journal)
+            _ = try? settings.restoreAll([],journal:journal)
         }
         try settings.cleanStale(port:port)
     }
@@ -285,8 +269,8 @@ final class GuardSession {
         do {
             lease=try settings.enable(port:port,journal:journal)
         }catch {
-            if !existed && journal.exists, let pending=try? journal.read(),pending.port==port {
-                _=try? settings.restore(pending,journal:journal)
+            if !existed && journal.exists, let pending=try? journal.readAll(), pending.contains(where: { $0.port == port }) {
+                _=try? settings.restoreAll(pending,journal:journal)
             }
             throw error
         }
@@ -320,7 +304,7 @@ final class GuardSession {
         lease=nil
         if let watcher {SCDynamicStoreSetDispatchQueue(watcher,nil)}
         do {
-            let changed=try settings.restore(active,journal:journal)
+            let changed=try settings.restoreAll([active],journal:journal)
             ProxyGuard.emit(reason?.rawValue ?? (changed ? ProxyIssue.changed.rawValue : "off"))
             exit(0)
         } catch {
@@ -346,7 +330,7 @@ struct ProxyGuard {
               let port=request["port"] as? Int else {emit("invalid");exit(2)}
         do {
             let session=try GuardSession(key:key,grant:grant)
-            if action=="recover" {try session.recover();emit("off");return}
+            if action=="recover" {let restored = try session.recover();emit(restored ? "off" : "none");return}
             if action=="clean" {try session.clean(port);emit("off");return}
             active=session
             try session.begin(port)

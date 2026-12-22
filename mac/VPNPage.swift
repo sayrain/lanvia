@@ -8,7 +8,7 @@ struct VPNPage:View {
     @ViewState private var offset=0
     @ViewState private var confirmed=false
     private let limit=80
-    private var profile:Fields {core.isBusy ? core.activeProfile:core.current}
+    private var profile:Fields {core.activeProfile}
     private var connected:Bool {core.phase == .connected}
     var body:some View {
         if core.profiles.isEmpty {
@@ -39,7 +39,7 @@ struct VPNPage:View {
                 } else {
                     Text(profile.label).font(TypeScale.dialog.font).lineLimit(1).truncationMode(.middle).help(profile.label)
                 }
-                Pill(core.phaseLabel,connected ? Ink.indigo : core.phase == .off ? Ink.soft : Ink.amber)
+                Pill(core.phaseLabel,connected ? Ink.indigo : core.effectivePhase == .off ? Ink.soft : Ink.amber)
                 if core.vpn.bool("test") && core.isBusy {Pill("测试登录",Ink.blue)}
                 if connected {Pill("物理网卡已绑定 · 支持热切 TUN",Ink.teal)}
                 Spacer(minLength:0)
@@ -62,7 +62,7 @@ struct VPNPage:View {
                 } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize().help("更多配置操作")
                     .confirmationDialog("移除此配置已保存的密码或私钥？",isPresented:$confirmed,titleVisibility:.visible) {
                         Button("清除凭据",role:.destructive){
-                            do {try Vault.remove(Vault.account(profile,username:profile.string("username")));core.notice="凭据已清除。"}
+                            do {try Vault.removeAll(profileID:profile.id);core.notice="凭据已清除。"}
                             catch {core.issue=Message.text("keychain")}
                         }
                     }
@@ -93,12 +93,19 @@ struct VPNPage:View {
             if !core.lastError.isEmpty {
                 HStack(alignment:.firstTextBaseline,spacing:10) {
                     Hint(core.lastError,true)
-                    if core.vpn.string("failure")=="tls" && profile.string("type")=="easyconnect" && !profile.bool("legacyTLS") && !core.isBusy {
+                    if core.vpnMatchesSelectedProfile && core.vpn.string("failure")=="tls" && profile.string("type")=="easyconnect" && !profile.bool("legacyTLS") && !core.isBusy {
                         LinkButton("开启旧版隧道兼容…"){nav.edit(.profile,profile)}.fixedSize()
                     }
                 }
             }
-            if core.vpn.bool("verified") { Hint("测试登录已通过。正式连接需重新认证，请使用新口令或验证码。") }
+            if core.vpnVerified {
+                Hint("测试登录已通过。正式连接需重新认证，请使用新口令或验证码。")
+            } else if !core.vpnTemporaryVerifiedUser.isEmpty {
+                let savedUser = profile.string("username").clean
+                Hint(savedUser.isEmpty
+                     ? "临时账号「\(core.vpnTemporaryVerifiedUser)」测试登录已通过（未保存凭据）。正式连接需重新认证。"
+                     : "临时账号「\(core.vpnTemporaryVerifiedUser)」测试登录已通过（当前配置保存的账号仍为「\(savedUser)」，原有凭据未修改）。正式连接需重新认证。")
+            }
             if connected && !core.networkActive {Hint(NetworkSetup.connectedHint,true)}
             HStack(alignment:.top,spacing:10) {
                 telemetryTile("连接时长",connected ? Format.elapsed(v.number("since")):"—",Ink.primary)

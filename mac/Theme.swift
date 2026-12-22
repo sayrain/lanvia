@@ -407,8 +407,8 @@ struct IssueStrip:View {
         let value = core.issue.isEmpty ? core.notice:core.issue
         let error = !core.issue.isEmpty || value==core.lastProbeWarning
         let needsRepair = core.canRepairService && (value == core.tunnelIssue || value.contains("修复服务"))
-        let needsProxyRecover = core.hasRecovery && !core.systemProxy && (value == Message.text("proxy_recovery") || value == Message.text("proxy_journal"))
-        let needsCleanStale = core.staleProxyPort > 0 && !core.systemProxy && value == core.staleProxyMessage
+        let needsProxyRecover = core.needsProxyRecovery && core.issueKind == .proxyRecovery
+        let needsCleanStale = core.staleProxyPort > 0 && !core.systemProxy && core.issueKind == .staleProxy
         let needsCertTrust = !core.certificateTrusted && CertificateTrust.available && value == core.certificatePromptMessage
         let inlineTunnel=nav.page == .settings && value==core.tunnelIssue &&
             (nav.settingsSearch.clean.isEmpty || nav.settingsSearch.clean.uppercased()=="TUN" || nav.settingsSearch.clean.contains("服务") || nav.settingsSearch.clean.contains("系统代理"))
@@ -427,11 +427,11 @@ struct IssueStrip:View {
                 } else if needsProxyRecover {
                     Button("恢复系统代理…"){confirmRecover = true}
                         .buttonStyle(PrimaryButtonStyle(compact:true))
-                        .disabled(core.proxyChanging)
+                        .disabled(!core.canRetryProxyRecovery)
                 } else if needsCleanStale {
                     Button("清理代理残留…"){confirmCleanStale = true}
                         .buttonStyle(PrimaryButtonStyle(compact:true))
-                        .disabled(core.proxyChanging || core.tunChanging)
+                        .disabled(!core.canCleanStaleProxy)
                 } else if needsCertTrust {
                     Button("安装签名证书…"){core.installCodeSigningCertificate()}
                         .buttonStyle(PrimaryButtonStyle(compact:true))
@@ -454,7 +454,7 @@ struct IssueStrip:View {
                     Button("恢复设置"){core.setSystemProxy(false,recover:true)}
                     Button("取消",role:.cancel){}
                 }
-                .confirmationDialog("清理网卡上指向无人监听端口（127.0.0.1:\(core.staleProxyPort)）的系统代理残留？仅移除该失效端口的代理设置。",isPresented:$confirmCleanStale,titleVisibility:.visible) {
+                .confirmationDialog(core.cleanStaleProxyConfirmationText,isPresented:$confirmCleanStale,titleVisibility:.visible) {
                     Button("清理残留"){core.cleanStaleProxy()}
                     Button("取消",role:.cancel){}
                 }

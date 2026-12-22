@@ -29,6 +29,7 @@ var (
 	pathChanged      = &fault{"tun_path_changed", Lost}
 	leaseBusy        = &fault{"tun_service_busy", Conflict}
 	stackSetup       = &fault{"tun_stack", Unsupported}
+	ProxyRecovery    = &fault{"proxy_recovery", Conflict}
 )
 
 // FailureCode never includes input, IPs or raw system messages.
@@ -38,4 +39,20 @@ func FailureCode(err error) string {
 		return detail.code
 	}
 	return ""
+}
+
+// ProxyRecoverOutcome 描述系统代理恢复或无记录核查的真实结果，避免将“无记录”误报为“已恢复”。
+type ProxyRecoverOutcome string
+
+const (
+	ProxyRecoverUnconfirmed     ProxyRecoverOutcome = "unconfirmed"
+	ProxyRecoverRestored        ProxyRecoverOutcome = "restored"
+	ProxyRecoverNoRecordClean   ProxyRecoverOutcome = "clean"
+	ProxyRecoverResidual        ProxyRecoverOutcome = "residual"
+	ProxyRecoverExternalChanged ProxyRecoverOutcome = "external"
+)
+
+type ProxyRecoverResult struct {
+	Outcome      ProxyRecoverOutcome `json:"outcome"`
+	ResidualPort uint16              `json:"port,omitempty"`
 }

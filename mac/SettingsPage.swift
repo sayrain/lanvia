@@ -118,7 +118,7 @@ struct SettingsPage:View {
         .onChange(of:prefs.number("port")){port=String(prefs.number("port"));nav.unsavedPort=false}
         .onChange(of:port){nav.unsavedPort=Int(port) != prefs.number("port")}
         .onDisappear{nav.unsavedPort=false}
-        .confirmationDialog(prompt?.description ?? "确认修改？",isPresented:Binding(get:{prompt != nil},set:{if !$0 {prompt=nil}}),titleVisibility:.visible,presenting:prompt){value in
+        .confirmationDialog(prompt == .cleanStale ? core.cleanStaleProxyConfirmationText : (prompt?.description ?? "确认修改？"),isPresented:Binding(get:{prompt != nil},set:{if !$0 {prompt=nil}}),titleVisibility:.visible,presenting:prompt){value in
             Button(value.action,role:value == .register || value == .repair || value == .proxy || value == .cleanStale ? nil:.destructive){perform(value)}
             Button("取消",role:.cancel){}
         }
@@ -274,13 +274,23 @@ struct SettingsPage:View {
             }
         }
         Setting("恢复系统代理",
-                core.hasRecovery && !core.systemProxy ? "发现上次未完成的恢复记录。"
+                core.hasServiceProxyRecovery ? core.proxyRecoveryMessage
+                : core.hasRecovery && !core.systemProxy ? core.proxyRecoveryMessage
                 : core.staleProxyPort > 0 && !core.systemProxy ? "检测到失效的本机代理残留（127.0.0.1:\(core.staleProxyPort)，无人监听）。"
                 : "退出时自动释放并仅恢复 Lanvia 接管的字段。"){
-            if core.staleProxyPort > 0 && !core.hasRecovery && !core.systemProxy {
-                Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(core.proxyChanging || core.tunChanging)
+            if core.hasServiceProxyRecovery {
+                if core.canCleanStaleProxy {
+                    HStack(spacing:8) {
+                        Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canCleanStaleProxy)
+                        Button("重试恢复…"){prompt = .proxy}.disabled(!core.canRetryProxyRecovery)
+                    }
+                } else {
+                    Button("重试恢复…"){prompt = .proxy}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canRetryProxyRecovery)
+                }
+            } else if core.staleProxyPort > 0 && !core.hasRecovery && !core.systemProxy {
+                Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canCleanStaleProxy)
             } else {
-                Button("检查并恢复…"){prompt = .proxy}.disabled(core.systemProxy || !core.hasRecovery || core.proxyChanging)
+                Button("重试恢复…"){prompt = .proxy}.disabled(core.systemProxy || !core.canRetryProxyRecovery)
             }
         }
         Setting("公司网络范围","VPN 连接后优先，其余时间遵循规则。历史授权 \(core.state.number("learnedCount")) 条。",divider:false){

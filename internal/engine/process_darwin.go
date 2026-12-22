@@ -36,7 +36,7 @@ static int matches(struct socket_info *s, const struct flow_owner *f) {
         !memcmp(f->destination,&address->insi_faddr.ina_6,16);
 }
 
-static int checkOwner(pid_t pid, const struct flow_owner *f, char *out, int capacity) {
+static int checkOwner(pid_t pid, const struct flow_owner *f, char *out, int capacity, char *pathOut, int pathCapacity) {
     if (pid < 1 || pid == getpid()) return 0;
     struct proc_bsdinfo info={0};
     if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
@@ -48,14 +48,21 @@ static int checkOwner(pid_t pid, const struct flow_owner *f, char *out, int capa
         if (fds[j].proc_fdtype!=PROX_FDTYPE_SOCKET) continue;
         struct socket_fdinfo fd={0};
         if (proc_pidfdinfo(pid,fds[j].proc_fd,PROC_PIDFDSOCKETINFO,&fd,sizeof(fd)) != sizeof(fd)) continue;
-        if (matches(&fd.psi,f) && proc_name(pid,out,capacity)>0) return pid;
+        if (matches(&fd.psi,f) && proc_name(pid,out,capacity)>0) {
+            if (pathOut && pathCapacity > 0) {
+                if (proc_pidpath(pid, pathOut, (uint32_t)pathCapacity) <= 0) {
+                    pathOut[0] = 0;
+                }
+            }
+            return pid;
+        }
     }
     return 0;
 }
-static int ownerOfSocket(int local, int remote, int tcp, int length, void *src, void *dst, int *recent, int size, char *out, int capacity) {
+static int ownerOfSocket(int local, int remote, int tcp, int length, void *src, void *dst, int *recent, int size, char *out, int capacity, char *pathOut, int pathCapacity) {
     struct flow_owner flow={length==4,tcp,htons(local),htons(remote),src,dst};
     for(int i=0; i<size && recent[i];i++)
-        if(checkOwner(recent[i],&flow,out,capacity))return recent[i];
+        if(checkOwner(recent[i],&flow,out,capacity,pathOut,pathCapacity))return recent[i];
     int count=proc_listallpids(NULL,0);
     if(count<=0 || count>65536) return 0;
     int bytes=(count+128)*sizeof(pid_t);
@@ -64,7 +71,7 @@ static int ownerOfSocket(int local, int remote, int tcp, int length, void *src, 
     count=proc_listallpids(ids,bytes);
     if(count>bytes/sizeof(pid_t))count=bytes/sizeof(pid_t);
     int pid=0;
-    for(int i=0;i<count && !pid;i++)pid=checkOwner(ids[i],&flow,out,capacity);
+    for(int i=0;i<count && !pid;i++)pid=checkOwner(ids[i],&flow,out,capacity,pathOut,pathCapacity);
     free(ids);
     return pid;
 }
@@ -86,9 +93,14 @@ var owners struct {
 var processQueries = make(chan struct{}, 4)
 
 func processName(source, destination netip.AddrPort, network string) string {
+	name, _ := processIdentity(source, destination, network)
+	return name
+}
+
+func processIdentity(source, destination netip.AddrPort, network string) (string, string) {
 	src, dst := source.Addr().Unmap(), destination.Addr().Unmap()
 	if !source.IsValid() || !destination.IsValid() || source.Port() == 0 || destination.Port() == 0 || src.BitLen() != dst.BitLen() || src.Zone() != "" || dst.Zone() != "" || network != "tcp" && network != "udp" {
-		return ""
+		return "", ""
 	}
 	processQueries <- struct{}{}
 	defer func() { <-processQueries }()
@@ -96,14 +108,15 @@ func processName(source, destination netip.AddrPort, network string) string {
 	recent := owners.recent
 	owners.Unlock()
 	var buf [256]C.char
+	var pathBuf [C.PROC_PIDPATHINFO_MAXSIZE]C.char
 	var tcp C.int
 	if network == "tcp" {
 		tcp = 1
 	}
 	a, b := src.AsSlice(), dst.AsSlice()
-	pid := C.ownerOfSocket(C.int(source.Port()), C.int(destination.Port()), tcp, C.int(len(a)), unsafe.Pointer(&a[0]), unsafe.Pointer(&b[0]), &recent[0], C.int(len(recent)), &buf[0], C.int(len(buf)))
+	pid := C.ownerOfSocket(C.int(source.Port()), C.int(destination.Port()), tcp, C.int(len(a)), unsafe.Pointer(&a[0]), unsafe.Pointer(&b[0]), &recent[0], C.int(len(recent)), &buf[0], C.int(len(buf)), &pathBuf[0], C.int(len(pathBuf)))
 	if pid <= 0 {
-		return ""
+		return "", ""
 	}
 	owners.Lock()
 	current := owners.recent[:]
@@ -114,5 +127,5 @@ func processName(source, destination netip.AddrPort, network string) string {
 	copy(current[1:], current[:i])
 	current[0] = pid
 	owners.Unlock()
-	return C.GoString(&buf[0])
+	return C.GoString(&buf[0]), C.GoString(&pathBuf[0])
 }

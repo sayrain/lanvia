@@ -24,7 +24,7 @@ def start(op='enable',status='on',**extra):
     p.stdin.flush()
     result=line(p)
     assert result==status,(result,status)
-    if status!='on': assert p.wait(3)==(0 if status=='off' else 1 if status!='invalid' else 2)
+    if status!='on': assert p.wait(3)==(0 if status in ('off','none') else 1 if status!='invalid' else 2)
     return p
 
 with tempfile.TemporaryDirectory(prefix='lanvia-guard-test-',dir=root/'.build') as td:
@@ -71,4 +71,7 @@ with tempfile.TemporaryDirectory(prefix='lanvia-guard-test-',dir=root/'.build') 
     refusal.unlink()
     start('recover','off')
     assert read()==original and not journal.exists()
-    print('Guard mock · EOF, signals, killed process, bad key/API, restore denial and third-party changes passed')
+    # 无待恢复日志时重复 recover 不得误报 off，应明确返回 none。
+    start('recover','none')
+    assert read()==original and not journal.exists()
+    print('Guard mock · EOF, signals, killed process, bad key/API, restore denial, idempotent no-journal and third-party changes passed')

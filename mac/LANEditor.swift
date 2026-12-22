@@ -75,7 +75,7 @@ struct LANEditor:View {
                     VStack(alignment:.leading,spacing:6) {
                         GroupTitle("Fake-IP 真实解析旁路","TUN 模式下跳过 Fake-IP，直接返回真实 IP")
                         NetworkLines(text:$bypass,height:64).accessibilityLabel("Fake-IP 旁路域名")
-                        Text("已内置 Apple/Google/Windows 联网探测与核心校时旁路。支持 *.lan、+.example.com 等通配。")
+                        Text("已内置 Apple/Windows 联网探测与核心校时旁路。支持 *.lan、+.example.com 等通配。")
                             .font(TypeScale.caption.font).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
                     }
                 }

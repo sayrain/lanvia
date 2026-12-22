@@ -32,7 +32,9 @@ func virtualHost(t *testing.T, r *forward.Router) (*mipstack.Stack, *Stack) {
 	if err = host.Start(); err != nil {
 		t.Fatal(err)
 	}
-	server, err := New(r, nil, func(source, dest netip.AddrPort, network string) string { return "fixture" })
+	server, err := New(r, nil, func(source, dest netip.AddrPort, network string) (string, string) {
+		return "fixture", "/Applications/Fixture.app/Contents/MacOS/fixture"
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -23,11 +23,22 @@ final class NetworkSettings {
         return lease
     }
     func restore(_ lease:ProxyLease,journal:RecoveryJournal)throws->Bool {
-        let result=try lease.restore(service:"mock",current:read())
+        try restoreAll([lease], journal: journal)
+    }
+    func restoreAll(_ fallback:[ProxyLease],journal:RecoveryJournal)throws->Bool {
+        let targets = journal.exists ? try journal.readAll() : fallback
+        guard !targets.isEmpty else { return false }
         if FileManager.default.fileExists(atPath:"refuse") {throw ProxyIssue.permission}
-        try save(result.value ?? [:])
-        try journal.remove()
-        return result.changed
+        var current = try read()
+        var anyChanged = false
+        for lease in targets {
+            let result = try lease.restore(service:"mock",current:current)
+            if result.changed { anyChanged = true }
+            if result.count > 0 { current = result.value ?? [:] }
+        }
+        try save(current)
+        if journal.exists { try journal.remove() }
+        return anyChanged
     }
     func stillActive(_ lease:ProxyLease) -> Bool {lease.intact((try? read()) ?? [:])}
     func cleanStale(port:Int) throws {}

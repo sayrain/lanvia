@@ -344,10 +344,75 @@ func TestExtendedRuleKindsAndFakeIPBypass(t *testing.T) {
 	if got := table.Match(Destination{Host: "dns.example.org", Port: 443, Network: "udp"}, false); got.Target != Block {
 		t.Fatalf("NETWORK udp failed: %+v", got)
 	}
-	if got := table.Match(Destination{Host: "dl.example.org", Port: 443, Process: "xcodebuild"}, false); got.Target != Direct {
-		t.Fatalf("PROCESS-PATH failed: %+v", got)
+	// PROCESS-PATH 仅匹配完整路径，绝不能因为进程名相同而误匹配其他目录下的同名进程或无路径进程。
+	if got := table.Match(Destination{Host: "dl.example.org", Port: 443, Process: "xcodebuild"}, false); got.Target == Direct {
+		t.Fatalf("PROCESS-PATH must not match bare process name: %+v", got)
+	}
+	if got := table.Match(Destination{Host: "dl.example.org", Port: 443, Process: "xcodebuild", ProcessPath: "/tmp/xcodebuild"}, false); got.Target == Direct {
+		t.Fatalf("PROCESS-PATH must not match different directory with same process name: %+v", got)
+	}
+	if got := table.Match(Destination{Host: "dl.example.org", Port: 443, Process: "xcodebuild", ProcessPath: "/Applications/Xcode.app/Contents/MacOS/xcodebuild"}, false); got.Target != Direct {
+		t.Fatalf("PROCESS-PATH exact path failed: %+v", got)
 	}
 	if !table.BypassFakeIP("printer.lan") || !table.BypassFakeIP("ntp.corp.test") || !table.BypassFakeIP("captive.apple.com") || table.BypassFakeIP("github.com") {
 		t.Fatal("Fake-IP bypass check failed")
+	}
+}
+
+// 回归验证 P2-02：不同目录同名进程、同进程同时存在 PROCESS-NAME 与 PROCESS-PATH 规则（含不同优先级）、
+// 仅有进程名、仅有完整进程路径（自动派生进程名）、以及无进程信息时，实际转发与规则诊断保持完全一致。
+func TestProcessNameAndPathRuleConsistency(t *testing.T) {
+	// 场景 A：PROCESS-NAME 优先级高于 PROCESS-PATH
+	tableNameFirst, err := Compile(Config{
+		Scene: Follow,
+		Mode:  "rule",
+		Local: []Rule{
+			{ID: "r1", Kind: "PROCESS-NAME", Value: "xcodebuild", Target: "by-name"},
+			{ID: "r2", Kind: "PROCESS-PATH", Value: "/Applications/Xcode.app/Contents/MacOS/xcodebuild", Target: "by-path"},
+		},
+	}, []Rule{{ID: "m", Kind: "MATCH", Target: "fallback"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 仅传入 ProcessPath（如规则测试窗直接输入完整路径）必须派生 Process="xcodebuild" 并命中优先级更高的 PROCESS-NAME！
+	if got := tableNameFirst.Match(Destination{Host: "api.example.org", Port: 443, ProcessPath: "/Applications/Xcode.app/Contents/MacOS/xcodebuild"}, false); got.Target != "by-name" {
+		t.Fatalf("仅传 ProcessPath 时未命中高优先级 PROCESS-NAME: %+v", got)
+	}
+	// 同时传 Process 与 ProcessPath 与仅传 ProcessPath 结果必须完全一致。
+	if got := tableNameFirst.Match(Destination{Host: "api.example.org", Port: 443, Process: "xcodebuild", ProcessPath: "/Applications/Xcode.app/Contents/MacOS/xcodebuild"}, false); got.Target != "by-name" {
+		t.Fatalf("同时传 Process 与 ProcessPath 结果不一致: %+v", got)
+	}
+	// 仅把完整路径写在 Process 字段（历史/CLI 输入）同样派生两者。
+	if got := tableNameFirst.Match(Destination{Host: "api.example.org", Port: 443, Process: "/Applications/Xcode.app/Contents/MacOS/xcodebuild/"}, false); got.Target != "by-name" {
+		t.Fatalf("Process 含完整路径时结果不一致: %+v", got)
+	}
+
+	// 场景 B：PROCESS-PATH 优先级高于 PROCESS-NAME
+	tablePathFirst, err := Compile(Config{
+		Scene: Follow,
+		Mode:  "rule",
+		Local: []Rule{
+			{ID: "r1", Kind: "PROCESS-PATH", Value: "/Applications/Xcode.app/Contents/MacOS/xcodebuild", Target: "by-path"},
+			{ID: "r2", Kind: "PROCESS-NAME", Value: "xcodebuild", Target: "by-name"},
+		},
+	}, []Rule{{ID: "m", Kind: "MATCH", Target: "fallback"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 精确路径命中 PROCESS-PATH
+	if got := tablePathFirst.Match(Destination{Host: "api.example.org", Port: 443, ProcessPath: "/Applications/Xcode.app/Contents/MacOS/xcodebuild"}, false); got.Target != "by-path" {
+		t.Fatalf("仅传精确 ProcessPath 应命中高优先级 PROCESS-PATH: %+v", got)
+	}
+	// 其他目录同名进程不命中 PROCESS-PATH，但应回落命中 PROCESS-NAME
+	if got := tablePathFirst.Match(Destination{Host: "api.example.org", Port: 443, ProcessPath: "/tmp/xcodebuild"}, false); got.Target != "by-name" {
+		t.Fatalf("不同目录同名进程仅传 ProcessPath 应命中 PROCESS-NAME: %+v", got)
+	}
+	// 仅有进程名时跳过 PROCESS-PATH，命中 PROCESS-NAME
+	if got := tablePathFirst.Match(Destination{Host: "api.example.org", Port: 443, Process: "xcodebuild"}, false); got.Target != "by-name" {
+		t.Fatalf("仅有进程名时应命中 PROCESS-NAME: %+v", got)
+	}
+	// 无法获取进程信息时落入 MATCH
+	if got := tablePathFirst.Match(Destination{Host: "api.example.org", Port: 443}, false); got.Target != "fallback" {
+		t.Fatalf("无进程信息时应命中 fallback: %+v", got)
 	}
 }

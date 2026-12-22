@@ -9,8 +9,8 @@ enum LogItem {
         "tun_rechecking":"正在复核物理网卡、DNS 和 TUN 路由","tun_refreshed":"TUN 路径复核通过，已保留服务会话",
         "tun_on":"TUN 已启动","tun_off":"TUN 已关闭","imported":"已导入订阅","updated":"已完成订阅更新",
         "recovery_confirmed":"已核对恢复的公司网络范围","proxy_on":"系统代理已启用","proxy_off":"系统代理已关闭",
-        "sleep":"已收到系统休眠事件","wake":"已收到系统唤醒事件","probe_done":"首跳测试完成",
-        "probe_failed":"部分节点首跳测试未通过","verified":"VPN 测试登录通过"
+        "sleep":"已收到系统休眠事件","wake":"已收到系统唤醒事件","probe_done":"节点测速完成",
+        "probe_failed":"部分节点测速未通过","verified":"VPN 测试登录通过"
     ]
     static func line(_ row:Fields)->String {
         let code=row.string("code")

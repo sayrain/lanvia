@@ -175,7 +175,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return n.amount+String(n.unit.prefix(1))
         }
         var text=speeds ? "  ↓"+value("down")+" ↑"+value("up"):""
-        if vpn {text+="  VPN "+[VPNPhase.off:"未连",.connecting:"连接中",.otp:core.awaitingMessage ? "待验证码":"待口令",.connected:"已连",.error:"异常"][core.phase,default:"—"]}
+        if vpn {text+="  VPN "+[VPNPhase.off:"未连",.connecting:"连接中",.otp:core.awaitingMessage ? "待验证码":"待口令",.connected:"已连",.error:"异常"][core.effectivePhase,default:"—"]}
         if text != button.title {
             button.attributedTitle=NSAttributedString(string:text,attributes:[.font:TypeScale.badge.native])
         }

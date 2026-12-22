@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -230,6 +231,7 @@ type Network struct {
 	ExchangeDNS func(context.Context, []byte) ([]byte, error)
 	Restricted  func(string) bool
 	Self        func(string) bool
+	RootCAs     *x509.CertPool
 }
 
 // Node diagnostics are fixed categories. Preserve the original public error
@@ -355,7 +357,7 @@ func (n Network) feedTransport(ctx context.Context, u *url.URL, proxy func(strin
 		}
 	}
 	tr := &http.Transport{DisableKeepAlives: true, DisableCompression: true, MaxResponseHeaderBytes: 32768,
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: n.RootCAs}}
 	port := u.Port()
 	if port == "" {
 		port = "443"

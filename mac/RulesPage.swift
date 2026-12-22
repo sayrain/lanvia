@@ -20,18 +20,26 @@ struct RulesPage:View {
     }
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
-            // 顶部 5 步可视化优先级流向条：让用户 1 秒看懂流量匹配先后顺序，点击任意阶段可快速筛选。
+            // 顶部可视化优先级流向条：与内核 policy.MatchSession 实际执行顺序保持严格一致。
             VStack(alignment:.leading,spacing:6) {
                 HStack(spacing:6) {
-                    flowStage("1. 公司 VPN", tag: "company", color: Ink.indigo)
-                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                    flowStage("2. 局域网", tag: "system", color: Ink.soft)
-                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                    flowStage("3. 本地规则", tag: "local", color: Ink.blue)
-                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                    flowStage("4. 订阅规则", tag: "subscription", color: Ink.soft)
-                    Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                    flowStage("5. 兜底匹配", tag: "", color: Ink.soft)
+                    if core.mode == "rule" {
+                        flowStage("1. 公司 VPN", tag: "company", color: Ink.indigo)
+                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                        flowStage("2. 本地规则", tag: "local", color: Ink.blue)
+                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                        flowStage("3. 局域网", tag: "system", color: Ink.soft)
+                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                        flowStage("4. 订阅规则", tag: "subscription", color: Ink.soft)
+                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                        flowStage("5. 兜底匹配", tag: "", color: Ink.soft)
+                    } else {
+                        flowStage("1. 公司 VPN", tag: "company", color: Ink.indigo)
+                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                        flowStage("2. 局域网", tag: "system", color: Ink.soft)
+                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
+                        flowStage("3. \(Format.kind(core.mode))模式", tag: "", color: Ink.blue)
+                    }
                     Spacer(minLength:0)
                 }
                 Text(explanation)
@@ -339,6 +347,7 @@ extension Format {
         let v=r.string("value")
         switch r.string("kind") {
         case "PROCESS-NAME":return ["process":v]
+        case "PROCESS-PATH":return ["processPath":v]
         case "DOMAIN","DOMAIN-SUFFIX":return ["host":v]
         case "IP","IP-CIDR","IP-CIDR6","IP-RANGE":
             return ["host":String(v.prefix(while:{$0 != "/" && $0 != "~"}))]

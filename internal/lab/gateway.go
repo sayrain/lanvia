@@ -44,9 +44,12 @@ const (
 type Gateway struct {
 	SplitAddress  atomic.Bool
 	Delivered     atomic.Bool
+	NoChallenge   atomic.Bool
+	LoginDelayMs  atomic.Int64
 	Verifications atomic.Int32
 	Renewals      atomic.Int32
 	Expired       atomic.Bool
+	ExtraOTPs     map[string]bool
 	net.Listener
 	CA, URL                                              string
 	cfg                                                  *tls.Config
@@ -161,6 +164,9 @@ func (g *Gateway) Close() error {
 }
 func (g *Gateway) Shutdown()     { g.svc.Close(); g.Close() }
 func (g *Gateway) RejectTunnel() { g.deny.Store(true) }
+func (g *Gateway) validOTP(code string) bool {
+	return code == OTP || g.ExtraOTPs[code]
+}
 func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 	write := func(body string) { io.WriteString(w, "<Auth>"+body+"</Auth>") }
 	c, _ := r.Cookie("TWFID")
@@ -173,13 +179,26 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 		g.Logins.Add(1)
 		write(fmt.Sprintf("<TwfID>pending</TwfID><RSA_ENCRYPT_KEY>%x</RSA_ENCRYPT_KEY><CSRF_RAND_CODE>nonce</CSRF_RAND_CODE>", g.key.N))
 	case "/por/login_psw.csp":
+		if delay := g.LoginDelayMs.Load(); delay > 0 {
+			time.Sleep(time.Duration(delay) * time.Millisecond)
+		}
 		enc, _ := hex.DecodeString(r.FormValue("svpn_password"))
 		plain, err := rsa.DecryptPKCS1v15(rand.Reader, g.key, enc)
-		if err != nil || id != "pending" || r.FormValue("svpn_name") != User || string(plain) != Password+"_nonce" {
+		if err != nil || id != "pending" {
 			write("<Result>0</Result>")
 			return
 		}
-		if g.Delivered.Load() {
+		if r.FormValue("svpn_name") == "unsupported-user" {
+			write("<NextAuth>8</NextAuth><NextService>auth/radius</NextService>")
+			return
+		}
+		if r.FormValue("svpn_name") != User || string(plain) != Password+"_nonce" {
+			write("<Result>0</Result>")
+			return
+		}
+		if g.NoChallenge.Load() {
+			write("<Result>1</Result><TwfID>" + cookie + "</TwfID>")
+		} else if g.Delivered.Load() {
 			write("<NextAuth>2</NextAuth><NextService>auth/sms</NextService><TwfID>delivery</TwfID>")
 		} else {
 			write("<NextAuth>7</NextAuth><TwfID>challenge</TwfID>")
@@ -190,13 +209,13 @@ func (g *Gateway) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(403)
 			return
 		}
-		if r.PostFormValue("svpn_inputsms") != OTP {
+		if !g.validOTP(r.PostFormValue("svpn_inputsms")) {
 			write("<Result>0</Result><NextService>auth/sms</NextService><TwfID>retry</TwfID>")
 			return
 		}
 		write("<Result>1</Result><TwfID>" + cookie + "</TwfID>")
 	case "/por/login_token.csp":
-		if g.Delivered.Load() || id != "challenge" || r.FormValue("svpn_inputtoken") != OTP {
+		if g.Delivered.Load() || id != "challenge" || !g.validOTP(r.FormValue("svpn_inputtoken")) {
 			write("<Result>0</Result><NextAuth>7</NextAuth>")
 			return
 		}

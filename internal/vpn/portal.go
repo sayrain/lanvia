@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -30,11 +31,24 @@ var noRefresh = errors.New("optional keepalive unavailable")
 var cookiePattern = regexp.MustCompile(`^[a-zA-Z0-9._~-]{1,128}$`)
 
 type portal struct {
+	mu                      sync.Mutex
 	host, endpoint, session string
 	roots                   *x509.CertPool
 	dial                    Dialer
 	client                  *http.Client
 	legacyTLS               bool
+}
+
+func (g *portal) sessionID() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.session
+}
+
+func (g *portal) setSessionID(id string) {
+	g.mu.Lock()
+	g.session = id
+	g.mu.Unlock()
 }
 
 func concealed(s string) bool {
@@ -201,8 +215,8 @@ func (g *portal) request(ctx context.Context, path string, form url.Values) ([]b
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	}
-	if g.session != "" {
-		req.AddCookie(&http.Cookie{Name: "TWFID", Value: g.session})
+	if sid := g.sessionID(); sid != "" {
+		req.AddCookie(&http.Cookie{Name: "TWFID", Value: sid})
 	}
 	resp, err := g.client.Do(req)
 	if err != nil {
@@ -262,7 +276,7 @@ func (g *portal) exchange(ctx context.Context, path string, form url.Values) (re
 		if !cookiePattern.MatchString(r.ID) {
 			return reply{}, Protocol
 		}
-		g.session = r.ID
+		g.setSessionID(r.ID)
 	}
 	message := strings.ToLower(r.Message)
 	if strings.HasPrefix(path, "login_sms1.csp") && (strings.Contains(message, "验证码已过期") ||
@@ -327,7 +341,7 @@ func (g *portal) login(ctx context.Context, user, password string, prompt Prompt
 	return g.verifyCode(ctx, kind, prompt)
 }
 func (g *portal) logout() {
-	if g.session == "" {
+	if g.sessionID() == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

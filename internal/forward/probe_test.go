@@ -94,3 +94,41 @@ func TestProbeURL204RoundTrip(t *testing.T) {
 		t.Fatalf("url-test probe failed: %+v", h)
 	}
 }
+
+func TestProbeURLRejectsNon204Status(t *testing.T) {
+	public := netip.MustParseAddr("8.8.8.8")
+	for _, tc := range []struct {
+		name string
+		resp string
+	}{
+		{"200-portal", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"},
+		{"301-redirect", "HTTP/1.1 301 Moved Permanently\r\nLocation: http://captive.example/\r\nContent-Length: 0\r\n\r\n"},
+		{"302-captive", "HTTP/1.1 302 Found\r\nLocation: http://login.example/\r\nContent-Length: 0\r\n\r\n"},
+		{"403-blocked", "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := catalog.Node{ID: "n1", Feed: "f", Kind: "http", Server: "edge.example", Port: 8080}
+			p := &Plan{Index: catalog.Index{Nodes: map[string]catalog.Node{n.ID: n}}, Remote: map[string]bool{n.Feed: true}}
+			p.Network.Lookup = func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{public}, nil
+			}
+			p.Network.Dial = func(context.Context, string, string) (net.Conn, error) {
+				a, b := net.Pipe()
+				go func() {
+					defer b.Close()
+					buf := make([]byte, 1024)
+					_, _ = b.Read(buf)
+					_, _ = b.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+					_, _ = b.Read(buf)
+					_, _ = b.Write([]byte(tc.resp))
+				}()
+				return a, nil
+			}
+			r := New(p, vpn.New(nil), observe.New(observe.Archive{}))
+			h := r.Check(t.Context(), n, true)
+			if h.Error != "probe_status" || h.Latency != 0 {
+				t.Fatalf("%s 应返回 probe_status，实际 %+v", tc.name, h)
+			}
+		})
+	}
+}

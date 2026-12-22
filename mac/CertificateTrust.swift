@@ -64,6 +64,16 @@ enum CertificateTrust {
             var sawDeny = false
             var sawTrust = false
             for entry in entries {
+                // 若条目限定了策略，仅认可适用于代码签名（kSecPolicyAppleCodeSigning）的信任项。
+                if let rawPolicy = entry[kSecTrustSettingsPolicy as String] {
+                    let cfPolicy = rawPolicy as CFTypeRef
+                    guard CFGetTypeID(cfPolicy) == SecPolicyGetTypeID() else { continue }
+                    let secPolicy = unsafeBitCast(cfPolicy, to: SecPolicy.self)
+                    let props = SecPolicyCopyProperties(secPolicy) as? [String: Any] ?? [:]
+                    guard (props[kSecPolicyOid as String] as? String) == (kSecPolicyAppleCodeSigning as String) else {
+                        continue
+                    }
+                }
                 let raw = (entry[kSecTrustSettingsResult as String] as? NSNumber)?.uint32Value
                 let result = raw.flatMap(SecTrustSettingsResult.init(rawValue:)) ?? .trustRoot
                 if result == .deny {

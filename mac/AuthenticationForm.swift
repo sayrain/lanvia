@@ -22,12 +22,16 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     @Published var message=""
     @Published var remaining=0
     @Published var deliveryNote=""
-    @Published var resending=false
+    @Published var resending=false {
+        didSet { validate() }
+    }
     @Published var resendCooldown=0
     @Published var resendNote=""
     /// 仅在一次性验证码/动态口令阶段同步短暂展示字符供 6 格 OTP 视图渲染，提交或重试时立即清零；永不发布登录密码。
     @Published var otpPreview=""
     @Published var freeformCode=false
+    private let initialUsername:String
+    private var prefilledSecret:Bool
     var accept:(()->Void)?
     var cancel:(()->Void)?
     var resend:(()->Void)?
@@ -36,6 +40,8 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
         self.profile=profile
         self.action=action
         self.delivered=delivered && action=="code"
+        self.initialUsername=profile.string("username").clean
+        self.prefilledSecret = (action != "code") && !password.isEmpty
         super.init()
         user.stringValue=profile.string("username")
         secret.stringValue=password
@@ -66,8 +72,16 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     }
     var initial:NSTextField { !isToken && accountLogin && user.stringValue.isEmpty ? user:secret }
     func controlTextDidChange(_ obj:Notification) {
-        if let view=obj.object as? NSTextField,view===user && user.stringValue != profile.string("username") {
-            if remember && !profile.string("username").isEmpty { secret.stringValue="" }
+        if let view=obj.object as? NSTextField {
+            if view===secret {
+                // 用户手动输入/修改密码后，不再视作旧账号的自动预填密码。
+                prefilledSecret=false
+            } else if view===user && prefilledSecret && user.stringValue.clean != initialUsername {
+                // 无论是否勾选「记住密码」，一旦更换登录账号必须立即清空此前自动填入的旧密码，绝不跨账号串用。
+                if let editor=secret.currentEditor() {editor.string=""}
+                secret.stringValue=""
+                prefilledSecret=false
+            }
         }
         if !message.isEmpty {message=""}
         if isToken {
@@ -83,7 +97,7 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     }
     func validate() {
         canRemember = !accountLogin || !user.stringValue.clean.isEmpty
-        canSubmit = !waiting && !secret.stringValue.isEmpty &&
+        canSubmit = !waiting && !resending && !secret.stringValue.isEmpty &&
             (isToken ? !secret.stringValue.clean.isEmpty :
              (!accountLogin || !user.stringValue.clean.isEmpty) && (!automatic || !seed.stringValue.isEmpty))
     }
@@ -111,12 +125,17 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     }
     func retry(_ reason:String) {
         waiting=false
+        if !isToken {
+            user.isEnabled=true
+            seed.isEnabled=true
+        }
         secret.isEnabled=true
         clearSecrets()
         message=reason
         validate()
     }
     func clearSecrets() {
+        prefilledSecret=false
         otpPreview=""
         for field in [secret,seed] {
             if let editor=field.currentEditor() {editor.string=""}
@@ -322,15 +341,9 @@ struct AuthenticationView:View {
             }
             .padding(.horizontal,12).padding(.vertical,6)
             .background(Ink.subtle,in:Capsule())
-        } else if !form.message.isEmpty {
-            HStack(spacing:6) {
-                Image(systemName:"exclamationmark.circle.fill").font(.system(size:12)).foregroundStyle(Ink.amber)
-                Text(form.message).font(TypeScale.note.font).foregroundStyle(Ink.amber).lineLimit(2)
-            }
-            .padding(.horizontal,12).padding(.vertical,6)
-            .background(Ink.amber.opacity(0.10),in:RoundedRectangle(cornerRadius:8,style:.continuous))
         } else {
             VStack(spacing:6) {
+                // 倒计时、重发按钮与切换输入方式始终保留，不因重发失败/限流或错误提示而消失。
                 HStack(spacing:10) {
                     HStack(spacing:4) {
                         Image(systemName:"clock").font(.system(size:11))
@@ -354,7 +367,15 @@ struct AuthenticationView:View {
                     .font(TypeScale.caption.font)
                     .foregroundStyle(Ink.soft)
                 }
-                if !form.resendNote.isEmpty || !form.deliveryNote.isEmpty {
+                if !form.message.isEmpty {
+                    HStack(spacing:5) {
+                        Image(systemName:"exclamationmark.circle.fill").font(.system(size:11)).foregroundStyle(Ink.amber)
+                        Text(form.message).font(TypeScale.caption.font).foregroundStyle(Ink.amber)
+                            .multilineTextAlignment(.center).lineLimit(2)
+                    }
+                    .padding(.horizontal,10).padding(.vertical,4)
+                    .background(Ink.amber.opacity(0.10),in:RoundedRectangle(cornerRadius:7,style:.continuous))
+                } else if !form.resendNote.isEmpty || !form.deliveryNote.isEmpty {
                     let noteText:String = {
                         if !form.resendNote.isEmpty { return form.resendNote }
                         switch form.deliveryNote {

@@ -84,11 +84,17 @@ extension Core {
 
     /// 只读探测系统当前主代理是否指向本机 127.0.0.1:<port> 且该端口无人监听（常见于旧版被强杀或重装后残留）。
     func detectStaleLocalProxy() {
-        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
-        guard !systemProxy, !state.bool("sysProxy"), proxyGuard == nil, !proxyChanging, !hasRecovery else {
+        // 后台服务已权威确认的 proxy_residual 端口绝不被普通本机探测清空。
+        let confirmedResidual = serviceResidualPort
+        if confirmedResidual > 0 {
+            if staleProxyPort != confirmedResidual { staleProxyPort = confirmedResidual }
+            return
+        }
+        guard !systemProxy, !state.bool("sysProxy"), proxyGuard == nil, !proxyChanging, !needsProxyRecovery else {
             if staleProxyPort != 0 { staleProxyPort = 0 }
             return
         }
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         guard let raw = SCDynamicStoreCopyProxies(nil) as? Fields else {
             if staleProxyPort != 0 { staleProxyPort = 0 }
             return
@@ -118,20 +124,28 @@ extension Core {
             let dead = Self.isLocalPortUnreachable(foundPort)
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                guard !self.systemProxy, !self.state.bool("sysProxy"), self.proxyGuard == nil, !self.hasRecovery else {
+                let confirmed = self.serviceResidualPort
+                if confirmed > 0 {
+                    if self.staleProxyPort != confirmed { self.staleProxyPort = confirmed }
+                    return
+                }
+                guard !self.systemProxy, !self.state.bool("sysProxy"), self.proxyGuard == nil, !self.needsProxyRecovery else {
                     self.staleProxyPort = 0
                     return
                 }
                 if dead {
                     self.staleProxyPort = foundPort
                     if self.issue.isEmpty {
-                        self.issue = self.staleProxyMessage
+                        self.setIssue(self.staleProxyMessage, kind: .staleProxy)
                     }
                 } else if self.staleProxyPort != 0 {
-                    if self.issue == self.staleProxyMessage { self.issue = "" }
+                    self.clearIssue(of: .staleProxy)
                     self.staleProxyPort = 0
                 }
                 self.updated?()
+                let completion = self.proxyReleased
+                self.proxyReleased = nil
+                completion?()
             }
         }
         #endif
@@ -165,43 +179,145 @@ extension Core {
         return soErr == ECONNREFUSED
     }
 
-    /// 清理检测到无人监听的本机系统代理残留。
-    func cleanStaleProxy() {
-        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
-        let targetPort = staleProxyPort
-        guard ready, targetPort > 0, !proxyChanging, !tunChanging, proxyGuard == nil, !state.bool("sysProxy") else {
+    private func finishProxyAction() {
+        proxyChanging = false
+        updated?()
+        let completion = proxyReleased
+        proxyReleased = nil
+        completion?()
+    }
+
+    /// 清理失败或复核仍未解除时，仅对原先由 Lanvia 保活的本地监听按原端口精确恢复，绝不为原本无人监听的历史残留误启监听。
+    private func restoreKeepaliveIfNeeded(
+        hadKeepalive: Bool,
+        port: Int,
+        keepResidualPort: Int,
+        issueKind: IssueKind,
+        restoredIssue: String,
+        unavailableIssue: String,
+        noKeepaliveIssue: String
+    ) {
+        guard hadKeepalive, (1024...65535).contains(port) else {
+            staleProxyPort = keepResidualPort
+            setIssue(noKeepaliveIssue, kind: issueKind)
+            finishProxyAction()
             return
         }
+        send("proxy", ["on": true, "port": port]) { [weak self] frame in
+            guard let self else { return }
+            self.staleProxyPort = keepResidualPort
+            if frame["error"] == nil, frame.number("data") == port {
+                self.setIssue(restoredIssue, kind: issueKind)
+            } else {
+                self.setIssue(unavailableIssue, kind: issueKind)
+            }
+            self.finishProxyAction()
+        }
+    }
+
+    /// 清理检测到的本机系统代理残留；若当前存在 Lanvia 保活监听，则先授权后停监听，清理失败或复核未解除时按原端口精确恢复监听防断网。
+    func cleanStaleProxy() {
+        #if LANVIA_UPDATE_TEST
+        return
+        #else
+        let targetPort = staleProxyPort
+        guard ready, (1024...65535).contains(targetPort), !proxyChanging, !tunChanging, proxyGuard == nil, !state.bool("sysProxy") else {
+            return
+        }
+        let wasServiceRecovery = hasServiceProxyRecovery
+        let hadKeepalive = state.string("sysProxyFailure") == "proxy_residual" && proxyPort == targetPort
         persist { [weak self] in
             guard let self, self.ready, self.proxyGuard == nil, !self.proxyChanging else { return }
             self.proxyChanging = true
+            self.notice = ""
             let token: String
-            do { token = try self.networkAuthorization() }
-            catch {
-                self.proxyChanging = false
-                self.issue = Message.text("proxy_permission")
+            do {
+                #if LANVIA_QA
+                if let qaAuth = self.qaAuthorizeClean {
+                    token = try qaAuth()
+                } else {
+                    throw Vault.Issue.access
+                }
+                #else
+                token = try self.networkAuthorization()
+                #endif
+            } catch {
+                self.setIssue(Message.text("proxy_permission"), kind: .staleProxy)
+                self.finishProxyAction()
                 return
             }
-            let cleaner = ProxyControl { [weak self] code, done in
-                guard let self, done else { return }
+            let handleCleanerDone: (String) -> Void = { [weak self] code in
+                guard let self else { return }
                 self.proxyGuard = nil
-                self.proxyChanging = false
                 if code == "off" {
-                    if self.issue == self.staleProxyMessage { self.issue = "" }
+                    if wasServiceRecovery {
+                        // 后台服务残留必须经 LV_PROXY_RECOVER 权威复核持久化与运行态，绝不在复核前提前宣告网络已恢复或清空端口。
+                        self.retryServiceProxyRestore(afterCleanPort: targetPort, restoreKeepalive: hadKeepalive)
+                        return
+                    }
+                    self.clearIssue(of: .staleProxy)
+                    self.clearIssue(of: .proxyRecovery)
                     self.staleProxyPort = 0
                     self.notice = "已清理失效的系统代理残留，网络已恢复。"
-                } else {
-                    self.issue = Message.text("proxy_" + code)
+                    self.finishProxyAction()
+                    return
                 }
-                self.updated?()
+                let reason = Message.text("proxy_" + code)
+                self.restoreKeepaliveIfNeeded(
+                    hadKeepalive: hadKeepalive,
+                    port: targetPort,
+                    keepResidualPort: targetPort,
+                    issueKind: .staleProxy,
+                    restoredIssue: "\(reason) 已恢复本地监听（127.0.0.1:\(targetPort)）防止断网，可重试清理或在系统设置手动关闭代理。",
+                    unavailableIssue: "\(reason) 且原监听端口 127.0.0.1:\(targetPort) 已被占用无法恢复（可能影响当前联网），请在系统设置手动关闭代理后点「重试恢复…」。",
+                    noKeepaliveIssue: reason
+                )
             }
-            do {
-                let master = try self.cachedMasterKey()
-                try cleaner.start(action: "clean", port: targetPort, authorization: token, masterKey: master)
-                self.proxyGuard = cleaner
-            } catch {
-                self.proxyChanging = false
-                self.issue = Message.text(error is Vault.Issue ? "keychain" : "proxy_failed")
+            let runCleaner: () -> Void = { [weak self] in
+                guard let self else { return }
+                #if LANVIA_QA
+                if let qaCleaner = self.qaRunCleaner {
+                    qaCleaner(targetPort, handleCleanerDone)
+                    return
+                }
+                handleCleanerDone("failed")
+                #else
+                let cleaner = ProxyControl { [weak self] code, done in
+                    guard self != nil, done else { return }
+                    handleCleanerDone(code)
+                }
+                do {
+                    let master = try self.cachedMasterKey()
+                    try cleaner.start(action: "clean", port: targetPort, authorization: token, masterKey: master)
+                    self.proxyGuard = cleaner
+                } catch {
+                    let reason = Message.text(error is Vault.Issue ? "keychain" : "proxy_failed")
+                    self.restoreKeepaliveIfNeeded(
+                        hadKeepalive: hadKeepalive,
+                        port: targetPort,
+                        keepResidualPort: targetPort,
+                        issueKind: .staleProxy,
+                        restoredIssue: "\(reason) 已恢复本地监听（127.0.0.1:\(targetPort)）防止断网，可重试清理或在系统设置手动关闭代理。",
+                        unavailableIssue: "\(reason) 且原监听端口 127.0.0.1:\(targetPort) 已被占用无法恢复（可能影响当前联网），请在系统设置手动关闭代理后点「重试恢复…」。",
+                        noKeepaliveIssue: reason
+                    )
+                }
+                #endif
+            }
+            if hadKeepalive {
+                // 为防断网而保活的本机监听在用户明确授权清理残留前先停止，使 ProxyGuard 可安全校验端口已释放并清理；
+                // 必须核实停止监听本身执行成功，失败时立即中止并保持原监听不变。
+                self.send("proxy", ["on": false]) { [weak self] frame in
+                    guard let self else { return }
+                    if let errCode = frame["error"] as? String {
+                        self.setIssue("\(Message.text(errCode)) 已保留本地监听（127.0.0.1:\(targetPort)）防止断网，请稍后重试。", kind: .staleProxy)
+                        self.finishProxyAction()
+                        return
+                    }
+                    runCleaner()
+                }
+            } else {
+                runCleaner()
             }
         }
         #endif
@@ -217,34 +333,43 @@ extension Core {
     func setSystemProxy(_ enabled:Bool, recover:Bool = false) {
         guard ready, !proxyChanging, !tunChanging else { issue = Message.text("busy"); return }
         if !enabled && !recover {
-            if state.bool("sysProxy") {
-                proxyViaService = true
-                proxyChanging = true
-                send("sysProxy", ["on": false]) { [weak self] _ in
-                    self?.proxyViaService = false
-                    self?.proxyChanging = false
-                    self?.updated?()
-                }
+            if state.bool("sysProxy") || state.bool("sysProxyChanging") || state.bool("sysProxyRecovery") {
+                retryServiceProxyRestore()
                 return
             }
             releaseProxy()
             return
         }
+        if recover {
+            if state.bool("sysProxyRecovery") {
+                retryServiceProxyRestore()
+                return
+            }
+            guard proxyGuard == nil, !state.bool("sysProxy"), hasRecovery else { return }
+            startProxyViaGuard(recover: true)
+            return
+        }
         guard proxyGuard == nil, !state.bool("sysProxy") else {return}
-        if !recover && hasRecovery {issue = Message.text("proxy_recovery");return}
-        if recover && !hasRecovery {return}
+        if hasServiceProxyRecovery {
+            setIssue(proxyRecoveryMessage, kind: .proxyRecovery)
+            return
+        }
+        if hasRecovery {setIssue(proxyRecoveryMessage, kind: .proxyRecovery);return}
         // 系统代理不依赖后台网络服务：仅当服务已就绪时优先复用以实现免密切换；
         // 若服务因版本升级签名不匹配或无响应而失败，记录可修复状态并回退独立 ProxyGuard，同时明确提示并引导一键修复服务。
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         if !recover {
             inspectService()
+            if serviceState == "enabled" && NetworkSetup.repairable(tunnelFailure) {
+                clearMessages()
+                startProxyViaGuard(recover: false, degradedReason: tunnelFailure)
+                return
+            }
             if serviceState == "enabled", (try? Component.network.verifiedURL()) != nil {
                 clearMessages()
-                proxyViaService = true
                 proxyChanging = true
                 send("sysProxy", ["on": true, "digest": Component.network.digest]) { [weak self] frame in
                     guard let self else {return}
-                    self.proxyViaService = false
                     self.proxyChanging = false
                     if let code = frame["error"] as? String {
                         if NetworkSetup.repairable(code) {
@@ -258,9 +383,16 @@ extension Core {
                             self.startProxyViaGuard(recover: false)
                             return
                         }
-                        self.issue = Message.text(code)
+                        if code == "proxy_recovery" || code == "proxy_journal" {
+                            self.setIssue(self.proxyRecoveryMessage, kind: .proxyRecovery)
+                        } else {
+                            self.issue = Message.text(code)
+                        }
                     } else {
-                        if self.staleProxyPort != 0 { self.staleProxyPort = 0 }
+                        if self.staleProxyPort != 0 {
+                            self.clearIssue(of: .staleProxy)
+                            self.staleProxyPort = 0
+                        }
                         if NetworkSetup.repairable(self.tunnelFailure) {
                             self.clearTunnelFailure()
                         }
@@ -274,12 +406,155 @@ extension Core {
         startProxyViaGuard(recover: recover)
     }
 
+    /// 依据后台网络服务返回的真实恢复结果更新用户提示与残留入口，绝不将“无记录”或“未确认”误报为“已恢复”。
+    func applyServiceProxyRestoreResult(_ data: Fields, wasRecovering: Bool) {
+        let outcome = data.string("outcome")
+        let residualPort = data.number("port")
+        switch outcome {
+        case "restored":
+            clearIssue(of: .proxyRecovery)
+            if staleProxyPort != 0 {
+                clearIssue(of: .staleProxy)
+                staleProxyPort = 0
+            }
+            if !hasRecovery {
+                notice = "已恢复 Lanvia 接管前的系统代理设置。"
+            }
+        case "clean":
+            clearIssue(of: .proxyRecovery)
+            if staleProxyPort != 0 {
+                clearIssue(of: .staleProxy)
+                staleProxyPort = 0
+            }
+            if wasRecovering && !hasRecovery {
+                notice = "后台网络服务已无待恢复记录，当前系统代理未指向 Lanvia。"
+            }
+        case "external":
+            clearIssue(of: .proxyRecovery)
+            if staleProxyPort != 0 {
+                clearIssue(of: .staleProxy)
+                staleProxyPort = 0
+            }
+            notice = "系统代理已由其他应用或系统设置更改，Lanvia 未覆盖当前代理设置。"
+        case "residual":
+            if (1024...65535).contains(residualPort) {
+                staleProxyPort = residualPort
+                setIssue(
+                    Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: proxy, failureCode: "proxy_residual", residualPort: residualPort),
+                    kind: .staleProxy
+                )
+            } else {
+                setIssue(
+                    Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: proxy, failureCode: "proxy_residual"),
+                    kind: .proxyRecovery
+                )
+            }
+        default:
+            staleProxyPort = 0
+            setIssue(
+                Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: proxy, failureCode: "proxy_unconfirmed"),
+                kind: .proxyRecovery
+            )
+            detectStaleLocalProxy()
+        }
+    }
+
+    private func retryServiceProxyRestore(afterCleanPort: Int = 0, restoreKeepalive: Bool = false) {
+        let wasRecovering = hasServiceProxyRecovery || afterCleanPort > 0
+        proxyChanging = true
+        var args: Fields = ["on": false]
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        if !Component.network.digest.isEmpty {
+            args["digest"] = Component.network.digest
+        }
+        #endif
+        let handleRestoreResponse: (Fields) -> Void = { [weak self] frame in
+            guard let self else { return }
+            if afterCleanPort > 0 {
+                if let code = frame["error"] as? String {
+                    let base = (code == "proxy_recovery" || code == "proxy_journal") ? self.proxyRecoveryMessage : Message.text(code)
+                    let kind: IssueKind = (code == "proxy_recovery" || code == "proxy_journal") ? .proxyRecovery : .staleProxy
+                    let keepPort = kind == .staleProxy ? afterCleanPort : 0
+                    self.restoreKeepaliveIfNeeded(
+                        hadKeepalive: restoreKeepalive,
+                        port: afterCleanPort,
+                        keepResidualPort: keepPort,
+                        issueKind: kind,
+                        restoredIssue: "\(base) 已恢复本地监听（127.0.0.1:\(afterCleanPort)）防止断网，请点「重试恢复…」或检查系统代理设置。",
+                        unavailableIssue: "\(base) 且原监听端口 127.0.0.1:\(afterCleanPort) 已被占用无法恢复（可能影响当前联网），请检查系统代理设置后点「重试恢复…」。",
+                        noKeepaliveIssue: base
+                    )
+                    return
+                }
+                let data = frame.object("data")
+                let outcome = data.string("outcome")
+                switch outcome {
+                case "clean", "restored":
+                    self.clearIssue(of: .proxyRecovery)
+                    self.clearIssue(of: .staleProxy)
+                    self.staleProxyPort = 0
+                    if !self.hasRecovery {
+                        self.notice = "已清理失效的系统代理残留，网络已恢复。"
+                    }
+                    self.finishProxyAction()
+                case "external":
+                    self.clearIssue(of: .proxyRecovery)
+                    self.clearIssue(of: .staleProxy)
+                    self.staleProxyPort = 0
+                    self.notice = "系统代理已由其他应用或系统设置更改，Lanvia 未覆盖当前代理设置。"
+                    self.finishProxyAction()
+                case "residual":
+                    let reported = data.number("port")
+                    let residualPort = (1024...65535).contains(reported) ? reported : afterCleanPort
+                    self.restoreKeepaliveIfNeeded(
+                        hadKeepalive: restoreKeepalive,
+                        port: afterCleanPort,
+                        keepResidualPort: residualPort,
+                        issueKind: .staleProxy,
+                        restoredIssue: "系统代理运行态仍指向 127.0.0.1:\(residualPort)（未能自动清除），已恢复本地监听防止断网。请在「系统设置 → 网络 → 代理」手动关闭后点「重试恢复…」。",
+                        unavailableIssue: "系统代理运行态仍指向 127.0.0.1:\(residualPort)（未能自动清除），且原监听端口 127.0.0.1:\(afterCleanPort) 已被占用无法恢复（可能影响当前联网）。请在系统设置手动关闭代理后点「重试恢复…」。",
+                        noKeepaliveIssue: Self.proxyRecoveryText(serviceRecovery: true, hasJournal: self.hasRecovery, liveProxy: self.proxy, failureCode: "proxy_residual", residualPort: residualPort)
+                    )
+                default:
+                    self.restoreKeepaliveIfNeeded(
+                        hadKeepalive: restoreKeepalive,
+                        port: afterCleanPort,
+                        keepResidualPort: 0,
+                        issueKind: .proxyRecovery,
+                        restoredIssue: "清理后暂无法确认系统代理是否已解除，已恢复本地监听（127.0.0.1:\(afterCleanPort)）防止断网。请点「重试恢复…」再次核查或检查系统网络代理设置。",
+                        unavailableIssue: "清理后暂无法确认系统代理是否已解除，且原监听端口 127.0.0.1:\(afterCleanPort) 已被占用无法恢复（可能影响当前联网）。请点「重试恢复…」再次核查或检查系统网络代理设置。",
+                        noKeepaliveIssue: Self.proxyRecoveryText(serviceRecovery: true, hasJournal: self.hasRecovery, liveProxy: self.proxy, failureCode: "proxy_unconfirmed")
+                    )
+                }
+                return
+            }
+            self.proxyChanging = false
+            if let code = frame["error"] as? String {
+                if code == "proxy_recovery" || code == "proxy_journal" {
+                    self.setIssue(self.proxyRecoveryMessage, kind: .proxyRecovery)
+                } else {
+                    self.issue = Message.text(code)
+                }
+            } else {
+                self.applyServiceProxyRestoreResult(frame.object("data"), wasRecovering: wasRecovering)
+            }
+            self.updated?()
+        }
+        #if LANVIA_QA
+        if let override = qaServiceRestoreOverride {
+            override(args, handleRestoreResponse)
+            return
+        }
+        #endif
+        send("sysProxy", args, then: handleRestoreResponse)
+    }
+
     private func startProxyViaGuard(recover: Bool, degradedReason: String = "") {
         persist { [weak self] in
             guard let self, self.ready, self.proxyGuard == nil, !self.proxyChanging, !self.tunChanging else {return}
-            self.proxyViaService = false
             self.proxyChanging=true
-            if !recover && self.proxy.isEmpty {
+            if !recover {
+                // 始终向内核确认并获取当前真实活跃的本地代理端口，杜绝降级时把已关闭的过期端口写入系统代理。
                 self.send("proxy",["on":true]) { [weak self] frame in
                     guard let self else {return}
                     guard frame["error"]==nil else {self.proxyChanging=false;return}
@@ -287,13 +562,13 @@ extension Core {
                 }
             } else {
                 let port=Int(self.proxy.split(separator:":").last ?? "0") ?? 0
-                self.enableGuard(port:port,recover:recover,degradedReason:degradedReason)
+                self.enableGuard(port:port,recover:true,degradedReason:degradedReason)
             }
         }
     }
 
     private func stopListenerIfReleased() {
-        guard ready, !hasRecovery, proxyGuard==nil else {return}
+        guard ready, !hasRecovery, !hasServiceProxyRecovery, proxyGuard==nil else {return}
         send("proxy",["on":false])
     }
 
@@ -331,15 +606,23 @@ extension Core {
                 self.proxyGuard = nil
                 self.proxyGuardSawListener = false
                 self.stopListenerIfReleased()
-                if code != "off" {
+                if code == "none" {
+                    self.clearIssue(of: .proxyRecovery)
+                    self.notice = "未发现待恢复的系统代理日志，未改动系统代理设置。"
+                    self.detectStaleLocalProxy()
+                } else if code != "off" {
                     if NetworkSetup.repairable(degradedReason) {
                         self.tunnelFailure = degradedReason
                         self.issue = Message.text(degradedReason)
+                    } else if code == "recovery" || code == "journal" {
+                        self.setIssue(self.proxyRecoveryMessage, kind: .proxyRecovery)
                     } else {
                         self.issue = Message.text("proxy_"+code)
                     }
+                } else if recover {
+                    self.clearIssue(of: .proxyRecovery)
+                    self.notice = "已恢复 Lanvia 接管前的系统代理设置。"
                 }
-                if code == "off" && recover { self.notice = "已恢复 Lanvia 接管前的系统代理设置。" }
             }
             self.updated?()
             if done {
