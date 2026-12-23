@@ -1,6 +1,6 @@
 # Lanvia（岚渡）来源与复用记录
 
-基准日为 2026-12-23。版本 0.13.2。应用代码以 [GPL-3.0-only](LICENSE) 提供。第三方权利声明、上游协议名称和可识别的原始模块路径按实际用途保留。没有将他人实现署为自有代码。
+基准日为 2026-12-23。版本 0.13.3。应用代码以 [GPL-3.0-only](LICENSE) 提供。第三方权利声明、上游协议名称和可识别的原始模块路径按实际用途保留。没有将他人实现署为自有代码。
 
 ## 只读参考
 
@@ -36,11 +36,13 @@
 
 主程序与辅助程序使用 Apple SDK、标准 Swift 和 C 工具链。内核通过 macOS 的 CoreFoundation 与 CFNetwork 查询订阅域名适用的系统代理，不捆绑第三方代理客户端。未随包重分发 Apple SDK 或系统字体。额外的 PostgreSQL、Chrome、Node.js 与漏洞检查器只用于本地测试，未链接进应用。Go 工具链使用官方 arm64 归档，版本与校验见[开发说明](docs/DEVELOPMENT.md)。
 
-## 字体、图标和规则数据
+## 字体、图标和离线数据
 
 - [Google Sans](https://github.com/google/fonts/tree/d4eb04601981780781306966afb88e876652bab4/ofl/googlesans) 14.000，OFL-1.1。正体可变字体内容未修改，仅更名为 `GoogleSans.ttf`。[来源和散列](assets/Fonts/source.json)及[许可](assets/Fonts/OFL.txt)随包提供。以进程范围注册，不下载或安装系统字体。中文使用本机苹方。
 - B「叠岚」和菜单栏模板由用户提供。[B 原版 SVG](assets/App/B-Lanvia.svg)仅按比例导出 PNG 与 ICNS。[状态表](assets/Menu/states.csv)与 20 组 18 pt 模板的 1×、2× 和 SVG 直接取用。原始选定文件共 83 份，见[逐文件散列](assets/sources.json)。原始压缩包 SHA-256 分别是 `cca578aefc9e42366c51c26f9accc9c17188a76ab77ffb2165f0ff1999a22798`（Lanvia-SVG.zip）和 `c7821ce1d64d73d7835f69848bc4b84784b41a068f6af9a6ef3490e8006d913d`（Lanvia-MenuBar.zip）。未带入其他图稿。对外分发前核对图标再发行范围。
 - [domain-list-community](https://github.com/v2fly/domain-list-community/tree/a66d7331c93a0268eb9517b57ca288d1e05f9722) 与 [china-operator-ip](https://github.com/gaoyifan/china-operator-ip/tree/7d63891590b4c2547c00cdaacc9870c8f2f42599) 使用 MIT 许可。展开国内分类、处理引入属性、排除非目标项与不支持的表达式，整理出 8,690 条域名和 5,423 条双栈前缀。`internal/policy/region/sources.json` 记录输入提交、来源、日期、跳过数、加工内容与输入输出散列。两份原始许可保留在该目录并随产品声明分发。
+
+- IP Geolocation by [DB-IP](https://db-ip.com/)。[IP to Country Lite](https://db-ip.com/db/download/ip-to-country-lite) 2026-12 按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 分发。Lanvia 将 CSV 中 IPv4 与 IPv6 地址段转换为二进制区间终点和国家码，仅用于检测结果展示。[来源与散列](internal/engine/country/source.json)随源码提供。可将对应压缩文件保存在本地，运行 `python3 tools/countries.py dbip-country-lite-2026-12.csv.gz` 重建索引，再运行 `python3 tools/notices.py` 更新声明。
 
 ## 保留的引用
 

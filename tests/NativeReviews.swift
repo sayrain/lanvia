@@ -40,6 +40,82 @@ extension NativeChecks {
         return win
     }
 
+    // Sample addresses are documentation ranges. This fixture never invokes a network probe.
+    private static func checkLeakMetrics(_ c: Core) async throws {
+        let original = c.state
+        var frame = original, config = original.object("config"), preferences = config.object("preferences")
+        preferences["proxyIPv6"] = true
+        config["preferences"] = preferences
+        frame["config"] = config
+        frame["tun"] = "utunQA"
+        c.qaReceive(frame)
+        let hidden = c.hideLeakIP
+        defer { c.hideLeakIP = hidden; c.invalidateLeakCheck(); c.qaReceive(original) }
+        let result: Fields = [
+            "mode": c.mode, "routeOutcome": "proxy", "nodeID": c.leakCheckCurrentNodeID, "nodeName": "新加坡 02",
+            "elapsedMs": 1217, "tun": true, "proxyIPv6": true,
+            "exitIP": ["status":"safe", "label":"已连通", "latencyMs":335,
+                       "proxyIP":"198.51.100.24", "proxyLoc":"SG", "directIP":"203.0.113.8", "directLoc":"CN"],
+            "dns": ["status":"safe", "label":"未检测到泄漏", "method":"tcp", "provider":"Google DNS",
+                    "proxyDNS":"192.0.2.53", "proxyLoc":"JP", "directDNS":"203.0.113.53", "directLoc":"CN"],
+            "ipv6": ["status":"unverified", "label":"无法确认", "enabled":true,
+                     "proxyIPv6":"2001:db8:1::24", "proxyLoc":"SG"],
+            "webrtc": ["status":"leak", "label":"可能泄漏", "nodeUDP":true,
+                       "proxyStunIP":"203.0.113.8", "proxyLoc":"CN", "directStunIP":"203.0.113.8", "directLoc":"CN",
+                       "summary":"节点与直连的 UDP 地址相同，浏览器可能通过 WebRTC 暴露本机公网 IP。建议切换到其他支持 UDP 的节点后重新检测。"]
+        ]
+        let tiles = LeakCheckCard.liveTiles(result, hideIP:false, stale:false)
+        try check(tiles.map(\.flag) == ["🇸🇬", "🇯🇵", "🇸🇬", "🇨🇳"] &&
+                  tiles.prefix(3).map(\.country) == ["新加坡","日本","新加坡"] && tiles[3].country.hasPrefix("中国"),
+                  "metric-specific regions \(tiles.map(\.country))")
+        try check(tiles.map(\.value) == ["198.51.100.24","192.0.2.53","2001:db8:1::24","203.0.113.8"] &&
+                  tiles.map(\.subtitle) == ["335 ms","Google DNS","缺少直连对照","与直连 IP 相同"], "metric addresses and context")
+        try check(tiles.map(\.color) == [Ink.teal,Ink.teal,Ink.soft,Ink.amber] &&
+                  tiles[1].detail.contains("TCP 53") && tiles[1].detail.contains("203.0.113.53"), "metric status and DNS detail")
+        let masked = LeakCheckCard.liveTiles(result, hideIP:true, stale:false)
+        let text = masked.map { $0.value + $0.subtitle + $0.detail }.joined()
+        try check(masked.allSatisfy { $0.value.contains("•••") } &&
+                  (tiles.map(\.value) + ["203.0.113.53"]).allSatisfy { !text.contains($0) }, "masked card or detail exposed an IP")
+        let stale = LeakCheckCard.liveTiles(result, hideIP:false, stale:true)
+        try check(stale.allSatisfy { $0.badge == "已过期" && $0.color == Ink.soft && !$0.suggestTUN }, "stale results must not appear current")
+        var failed = result
+        failed["exitIP"] = ["status":"error","directIP":"203.0.113.8","directLoc":"CN"]
+        failed["dns"] = ["status":"unverified","proxyDNS":"192.0.2.53","proxyLoc":"ZZ","method":"doh","provider":"Cloudflare"]
+        failed["ipv6"] = ["status":"configured","label":"未实测","directIPv6":"2001:db8::1","directLoc":"JP"]
+        failed["webrtc"] = ["status":"warning","label":"可能泄漏","proxyStunIP":"198.51.100.1","proxyLoc":"SG",
+                            "directStunIP":"203.0.113.8","directLoc":"CN"]
+        let other = LeakCheckCard.liveTiles(failed, hideIP:false, stale:false)
+        try check(other[0].value == "代理不可达" && other[0].country.isEmpty && other[0].detail.contains("直连对照"), "no proxy fallback")
+        try check(other[1].country == "地区未知" && other[1].flag.isEmpty && other[1].detail.contains("DoH") &&
+                  other[1].subtitle == "Cloudflare", "unknown country and fallback service")
+        try check(other[2].country.isEmpty && other[2].badge == "未实测" && other[2].color == Ink.soft, "policy without IPv6 probe")
+        try check(other[3].value == "203.0.113.8" && other[3].country == tiles[3].country && other[3].subtitle.contains("直连"), "direct UDP warning")
+        var direct = result
+        direct["routeOutcome"] = "direct"
+        let local = LeakCheckCard.liveTiles(direct, hideIP:false, stale:false)
+        try check(local[1].country == tiles[3].country && local[1].value == "203.0.113.53" && !local[1].detail.contains("192.0.2.53"), "direct DNS origin")
+        try check(LeakCheckFormatter.regionLabel("KE").contains("🇰🇪") && LeakCheckFormatter.regionLabel("??").isEmpty, "ISO recognition")
+
+        c.hideLeakIP = false
+        c.leakCheckReportEpoch = c.leakCheckEpoch
+        c.leakCheck = result
+        try check(!c.leakCheckStale && c.leakHasVisibleIP, "simulated report must match the local UI state")
+        let view = LeakCheckCard().frame(width:928).padding(14).background(Ink.canvas)
+        let panel = try await reviewWindow(view, c, Navigation(), "leak-results")
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        guard let content = panel.contentView else { throw Failure.check("missing diagnostic card") }
+        let height = content.fittingSize.height
+        try pressReview(panel, panel.frame.width-110, 58)
+        try await wait("expand WebRTC result") { content.fittingSize.height > height + 15 }
+        try await settle(200)
+        panel.setContentSize(content.fittingSize)
+        try await paired(panel, "leak-detail")
+        try pressReview(panel, panel.frame.width-154, panel.frame.height-42)
+        try await wait("hide diagnostic addresses") { c.hideLeakIP }
+        try await settle()
+        try screenshot(panel, "leak-hidden")
+    }
+
     // Measure the actual scroll document with all cards present. Testing
     // only the window's fitting size misses overflow inside a ScrollView.
     private static func checkOverviewLayout(_ c:Core, empty:Fields) async throws {
@@ -52,6 +128,7 @@ extension NativeChecks {
         feeds[0]["usage"]=["total":268435456000,"download":36909875200,"expires":Int(Date().timeIntervalSince1970)+86400]
         config["feeds"]=feeds
         frame["config"]=config
+        frame["tun"]="utunQA"
         c.qaReceive(frame)
         defer {c.qaReceive(original);c.issue=issue}
         let nav=Navigation()
@@ -72,14 +149,15 @@ extension NativeChecks {
             for child in view.subviews {if let found=overview(child) {return found}}
             return nil
         }
-        let sizes=[WindowZoom.base,NSSize(width:1036,height:679),NSSize(width:912,height:705),NSSize(width:1152,height:754),WindowZoom.base,WindowZoom.base]
+        let sizes=[WindowZoom.base,NSSize(width:1036,height:679),NSSize(width:912,height:705),NSSize(width:1152,height:754),
+                   NSSize(width:912,height:735),WindowZoom.base,WindowZoom.base,WindowZoom.base]
         for (index,size) in sizes.enumerated() {
-            if index==sizes.count-2 {c.issue="系统代理需要恢复，请检查网络设置。"}
-            if index==sizes.count-1 {
-                c.issue=""
+            if index==sizes.count-3 {c.issue="系统代理需要恢复，请检查网络设置。"}
+            if index==sizes.count-2 {
                 c.qaReceive(empty)
                 try check(c.nodes.isEmpty && !c.networkActive && c.leakCheck.isEmpty,"empty overview fixture")
             }
+            if index==sizes.count-1 {c.issue=""}
             panel.setFrame(NSRect(origin:origin,size:size),display:false)
             try check(panel.frame.maxX<left && !panel.isKeyWindow,"overview fixture isolation")
             panel.orderBack(nil)
@@ -95,7 +173,7 @@ extension NativeChecks {
                       "overview overflow at \(size), visible \(clip), content \(content)")
             try check(!scroll.hasHorizontalScroller && scroll.horizontalScrollElasticity != .allowed &&
                       scroll.verticalScrollElasticity != .allowed,"unexpected overview bounce at \(size)")
-            if index==0 || index==sizes.count-1 {
+            do {
                 // Exercise the visible button in the minimum window both with
                 // nodes and with no subscription, without sending a real probe.
                 try check(!c.leakChecking && c.leakCheck.isEmpty,"unexpected initial check")
@@ -106,23 +184,30 @@ extension NativeChecks {
                     "mode":c.mode, "routeOutcome":route.wireValue, "nodeID":route.nodeID, "tun":c.tun,
                     "systemProxy":c.systemProxy, "proxyIPv6":c.preferences.bool("proxyIPv6"),
                     "elapsedMs":180, "nodeName":direct ? "" : c.name(route.nodeID),
-                    "exitIP":["status":direct ? "direct" : "ready","label":direct ? "直连出口" : "节点可达",
-                              "proxyIP":direct ? "" : "198.51.100.5","directIP":"203.0.113.8"],
-                    "dns":["status":direct ? "direct" : "ready","label":direct ? "本地解析" : "未接管本机",
-                           "directDNS":"203.0.113.53","proxyDNS":direct ? "" : "198.51.100.53","method":direct ? "" : "tcp"],
-                    "ipv6":["status":direct ? "direct" : "configured","label":direct ? "IPv6 不可达" : "已配置锁 IPv4"],
-                    "webrtc":["status":direct ? "direct" : "ready","label":direct ? "直连 UDP" : "节点可达",
-                              "directStunIP":"203.0.113.8","proxyStunIP":direct ? "" : "198.51.100.5"]
+                    "exitIP":["status":direct ? "direct" : "safe","label":direct ? "直连出口" : "已连通",
+                              "proxyIP":direct ? "" : "198.51.100.5","directIP":"203.0.113.8",
+                              "proxyLoc":"SG","directLoc":"CN","latencyMs":335],
+                    "dns":["status":direct ? "direct" : "safe","label":direct ? "本地解析" : "未检测到泄漏",
+                           "directDNS":"203.0.113.53","proxyDNS":direct ? "" : "198.51.100.53","method":direct ? "" : "tcp",
+                           "proxyLoc":"JP","directLoc":"CN","provider":direct ? "" : "Google DNS"],
+                    "ipv6":["status":direct ? "direct" : "configured","label":direct ? "IPv6 不可达" : "未实测"],
+                    "webrtc":["status":direct ? "direct" : "safe","label":direct ? "直连 UDP" : "未检测到泄漏",
+                              "directStunIP":"2001:db8:8::9","proxyStunIP":direct ? "" : "2001:db8:1234:abcd:5678:90ef:1234:babf",
+                              "proxyLoc":"SG","directLoc":"CN"]
                 ]
                 var requests = 0
                 c.qaLeakCheckOverride = { done in requests += 1; done(["data":result]) }
                 defer {c.qaLeakCheckOverride=nil;c.invalidateLeakCheck()}
-                for attempt in 1...2 {
-                    try pressReview(panel, size.width-67, size.height-(direct ? 326 : 362))
+                let manual = index == 0 || index == sizes.count-1
+                for attempt in 1...(manual ? 2 : 1) {
+                    if manual { try pressReview(panel, size.width-67, size.height-(direct ? 326 : 362)) }
+                    else { c.runLeakCheck() }
                     try await wait("manual exit check with \(c.nodes.count) nodes"){requests == attempt}
                     try await settle()
                     try check(!c.leakChecking && c.leakCopyableExitIP?.isDirect == direct,"unexpected exit result")
-                    try check(doc.frame.width<=clip.width+0.5 && doc.frame.height<=clip.height+0.5,"exit result overflow")
+                    try screenshot(panel,"overview-leak-\(index)")
+                    try check(doc.frame.width<=clip.width+0.5 && doc.frame.height<=clip.height+0.5,
+                              "exit result overflow at \(size), visible \(clip), content \(doc.frame.size)")
                 }
             }
         }
@@ -234,6 +319,7 @@ extension NativeChecks {
                   "gRPC and plain TLS nodes must remain distinguishable")
         let failure=ProbeReport.reason("probe_grpc")
         try check(failure.label=="gRPC 失败" && failure.advice.contains("服务名"),"gRPC troubleshooting")
+        try await checkLeakMetrics(c)
         try await checkOverviewLayout(c,empty:emptyOverview)
         let f=c.feeds[0], r=SubscriptionReview(f)
         try check(!r.strict && r.count==18 && r.certificate?.contains("18 个节点")==true && r.skipped==5 &&

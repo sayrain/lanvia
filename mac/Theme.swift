@@ -767,8 +767,14 @@ enum RegionFlag {
         let up = code.uppercased()
         let resolved = isoAliases[up] ?? up
         guard resolved.count == 2, validISO.contains(resolved) else { return nil }
+        return countryFlag(resolved)
+    }
+
+    /// 归属地来自明确的地区码，支持节点名称识别列表以外的国家和地区。
+    static func countryFlag(_ code: String) -> String? {
+        guard code.count == 2, Locale.Region(code).isISORegion else { return nil }
         var scalars = String.UnicodeScalarView()
-        for ch in resolved.unicodeScalars {
+        for ch in code.unicodeScalars {
             guard ch.value >= 65 && ch.value <= 90,
                   let indicator = UnicodeScalar(0x1F1E6 + (ch.value - 65)) else { return nil }
             scalars.append(indicator)

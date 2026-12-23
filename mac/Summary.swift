@@ -56,7 +56,7 @@ struct Overview:View {
             ScrollView(.vertical) {
                 VStack(alignment:.leading,spacing:gap) {
                     RouteSummary(compact:compact,pad:pad)
-                    LeakCheckCard(compact:compact)
+                    LeakCheckCard(compact:compact,tight:tight)
                     HStack(alignment:.top,spacing:12) {
                         VStack(alignment:.leading,spacing:compact ? 4 : 8) {
                             HStack {
@@ -77,7 +77,7 @@ struct Overview:View {
                                 LinkButton("管理",arrow:true){nav.page = .subscriptions}
                             }
                             if core.primaryFeed.isEmpty {
-                                VStack(alignment:.leading,spacing:8) {
+                                VStack(alignment:.leading,spacing:compact ? 4 : 8) {
                                     Text(core.feeds.isEmpty ? "尚未导入订阅":"订阅均未启用").font(TypeScale.name.font)
                                     Text("导入 Clash 订阅后，可在总览和节点页直接测速与切换出口。")
                                         .foregroundStyle(Ink.soft).font(TypeScale.note.font).fixedSize(horizontal:false,vertical:true)

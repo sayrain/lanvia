@@ -3,11 +3,12 @@ import SwiftUI
 /// 总览始终显示四项检测。只有用户发起时才按示例的首选出口探测。
 struct LeakCheckCard: View {
     var compact = false
+    var tight = false
     @EnvironmentObject var core: Core
     @EnvironmentObject var nav: Navigation
     @ViewState private var expandedKey = ""
 
-    private struct MetricTile: Identifiable {
+    struct MetricTile: Identifiable {
         let id: String
         let title: String
         let icon: String
@@ -17,7 +18,8 @@ struct LeakCheckCard: View {
         let detail: String
         let color: Color
         let suggestTUN: Bool
-        var compactMeta: String = ""
+        var flag = ""
+        var country = ""
     }
 
     var body: some View {
@@ -28,21 +30,21 @@ struct LeakCheckCard: View {
         let overallColor = headerAccent(tiles: tiles, hasReport: hasReport, stale: stale)
         let copyable = core.leakCopyableExitIP
 
-        VStack(alignment: .leading, spacing: compact ? 5 : 8) {
+        VStack(alignment: .leading, spacing: tight ? 4 : compact ? 5 : 8) {
             // 卡片头部：图标 + 标题 + 直连对照透明说明 + 隐私隐藏/复制 + 按需检测按钮
             HStack(spacing: 10) {
                 IconBadge(
-                    symbol: "checkmark.shield",
+                    symbol: overallColor == Ink.amber || overallColor == Ink.bad ? "exclamationmark.shield" : "checkmark.shield",
                     color: overallColor,
-                    size: compact ? 26 : 28,
-                    iconSize: compact ? 12 : 13,
+                    size: compact ? 26 : 32,
+                    iconSize: compact ? 12 : 16,
                     cornerRadius: 8,
                     active: hasReport && !stale
                 )
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(spacing: 7) {
                         Text("出口与防泄漏检测")
-                            .font(TypeScale.emphasis.font)
+                            .font(TypeScale.section.font)
                             .foregroundStyle(Ink.primary)
                             .lineLimit(1)
                         if stale {
@@ -87,8 +89,7 @@ struct LeakCheckCard: View {
                 }
             }
 
-            // The four summaries fit the minimum window. A shorter window
-            // keeps one row and exposes the extra context on hover or click.
+            // 实测结果在窄窗口里也保留地区和对照说明。
             LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)) {
                 ForEach(tiles) { tile in
                     tileView(tile, selected: expandedKey == tile.id)
@@ -98,11 +99,11 @@ struct LeakCheckCard: View {
             // 点选任意格后展开单行清晰解释与可操作建议（如引导开启 TUN）
             if let active = tiles.first(where: { $0.id == expandedKey }) {
                 HStack(alignment: .center, spacing: 10) {
-                    Image(systemName: "info.circle")
+                    Image(systemName: active.color == Ink.amber || active.color == Ink.bad ? "exclamationmark.triangle" : "info.circle")
                         .font(.system(size: 12))
                         .foregroundStyle(active.color)
                     Text(active.detail)
-                        .font(TypeScale.caption.font)
+                        .font(TypeScale.note.font)
                         .foregroundStyle(Ink.primary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
@@ -132,71 +133,82 @@ struct LeakCheckCard: View {
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(active.color.opacity(0.22), lineWidth: 0.75))
             }
         }
-        .cardSurface(fill: Ink.page, border: Ink.stroke, cornerRadius: 12, padding: compact ? 8 : 11, elevated: true)
+        .cardSurface(fill: Ink.page, border: Ink.stroke, cornerRadius: 12, padding: tight ? 5 : compact ? 8 : 11, elevated: true)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("leak-check-card")
     }
 
+    private func tileHeading(_ tile: MetricTile, icon: Bool) -> some View {
+        let narrow = compact || !icon
+        return HStack(spacing: narrow ? 3 : 5) {
+            if icon {
+                Image(systemName: tile.icon)
+                    .font(.system(size: compact ? 11 : 12, weight: .medium))
+                    .frame(width: compact ? 13 : 15)
+            }
+            Text(tile.title)
+                .font(narrow ? TypeScale.note.font : TypeScale.name.font)
+            Spacer(minLength: 2)
+            Text(tile.badge)
+                .font(TypeScale.badge.font)
+                .foregroundStyle(tile.color)
+                .padding(.horizontal, narrow ? 5 : 7)
+                .frame(height: compact ? 16 : 20)
+                .background(tile.color.opacity(0.10), in: Capsule())
+                .layoutPriority(1)
+        }
+        .foregroundStyle(Ink.soft)
+    }
+
     private func tileView(_ tile: MetricTile, selected: Bool) -> some View {
-        Button {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let measured = !tile.country.isEmpty
+        return Button {
             withAnimation(.easeInOut(duration: 0.14)) {
                 expandedKey = selected ? "" : tile.id
             }
         } label: {
-            VStack(alignment: .leading, spacing: compact ? 2 : 4) {
+            VStack(alignment: .leading, spacing: tight ? 1 : compact ? 2 : 4) {
+                ViewThatFits(in: .horizontal) {
+                    tileHeading(tile, icon: true)
+                    tileHeading(tile, icon: false)
+                }
                 HStack(spacing: 5) {
-                    Image(systemName: tile.icon)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(tile.color)
-                        .frame(width: 13)
-                    Text(tile.title)
-                        .font(TypeScale.caption.font)
-                        .foregroundStyle(Ink.soft)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(tile.badge)
-                        .font(TypeScale.badge.font)
-                        .foregroundStyle(tile.color)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(tile.color.opacity(0.11), in: Capsule())
-                        .lineLimit(1)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(tile.value)
-                        .font(TypeScale.name.font)
-                        .foregroundStyle(Ink.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if compact && !tile.compactMeta.isEmpty {
-                        Text(tile.compactMeta)
-                            .font(TypeScale.caption.font)
-                            .foregroundStyle(Ink.soft)
-                            .lineLimit(1)
-                            .layoutPriority(1)
+                    if !tile.flag.isEmpty {
+                        Text(tile.flag).font(.system(size: compact ? 14 : 16))
                     }
+                    Text(tile.value)
+                        .font(measured ? (compact ? TypeScale.emphasis.font : TypeScale.section.font) : TypeScale.name.font)
+                        .foregroundStyle(Ink.primary)
+                        .truncationMode(.middle)
                 }
-                if !compact {
-                    Text(tile.subtitle)
-                        .font(TypeScale.caption.font)
-                        .foregroundStyle(Ink.soft)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                .frame(height: compact ? 16 : 21)
+                .padding(.top, compact ? 0 : 3)
+                if !compact || !core.leakCheck.isEmpty {
+                    HStack(spacing: 0) {
+                        if measured {
+                            Text(tile.country)
+                            Spacer(minLength: 3)
+                        }
+                        Text(tile.subtitle)
+                    }
+                    .font(compact ? TypeScale.caption.font : TypeScale.note.font)
+                    .foregroundStyle(Ink.soft)
+                    .frame(height: compact ? 14 : 16)
                 }
             }
+            .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, compact ? 7 : 10)
-            .padding(.vertical, compact ? 5 : 8)
-            .background(selected ? tile.color.opacity(0.08) : Ink.subtle, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(selected ? tile.color.opacity(0.36) : Ink.stroke.opacity(0.75), lineWidth: selected ? 1 : 0.75)
-            )
+            .padding(.vertical, tight ? 3 : compact ? 4 : 9)
+            .background(selected ? tile.color.opacity(0.07) : Ink.subtle, in: shape)
+            .overlay(shape.strokeBorder(selected ? tile.color.opacity(0.55) : Ink.stroke.opacity(0.75), lineWidth: selected ? 1 : 0.75))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(compact ? tile.subtitle + "\n" + tile.detail : tile.detail)
-        .accessibilityHint(compact ? tile.subtitle : "")
+        .help([tile.country, tile.subtitle, tile.detail].filter { !$0.isEmpty }.joined(separator: "\n"))
+        .accessibilityHint(tile.detail)
+        .accessibilityIdentifier("leak-metric-" + tile.id)
     }
 
     private func headerSubtitle(report: Fields, hasReport: Bool, stale: Bool) -> String {
@@ -215,7 +227,8 @@ struct LeakCheckCard: View {
             case "unavailable": target = "当前无可用出口"
             default: target = node.isEmpty ? "首选代理节点" : "首选节点「\(RegionFlag.cleanTitle(node))」"
             }
-            let suffix = stale ? " · 配置已变化，请重新检测" : " · 耗时 \(ms) ms · 点击指标查看明细"
+            let duration = ms >= 1000 ? String(format: "%.1f 秒", Double(ms) / 1000) : "\(ms) ms"
+            let suffix = stale ? " · 请重新检测" : " · 耗时 \(duration) · 点击卡片查看详情"
             return "\(target)\(suffix)"
         }
         switch core.leakCheckCurrentRoute {
@@ -245,13 +258,7 @@ struct LeakCheckCard: View {
 
     private func buildTiles(report: Fields, hasReport: Bool) -> [MetricTile] {
         if hasReport {
-            let vpn = report.string("routeOutcome") == "vpn"
-            return [
-                liveExitTile(report.object("exitIP"), report: report),
-                vpn ? vpnMetric("dns", "DNS", "server.rack") : liveDNSTile(report.object("dns")),
-                vpn ? vpnMetric("ipv6", "IPv6", "network") : liveIPv6Tile(report.object("ipv6")),
-                vpn ? vpnMetric("webrtc", "WebRTC", "antenna.radiowaves.left.and.right") : liveWebRTCTile(report.object("webrtc"))
-            ]
+            return Self.liveTiles(report, hideIP: core.hideLeakIP, stale: core.leakCheckStale)
         }
         return [
             previewExitTile(),
@@ -305,7 +312,7 @@ struct LeakCheckCard: View {
         }
     }
 
-    private func vpnMetric(_ id: String, _ title: String, _ icon: String) -> MetricTile {
+    private static func vpnMetric(_ id: String, _ title: String, _ icon: String) -> MetricTile {
         MetricTile(
             id: id, title: title, icon: icon, badge: "企业 VPN",
             value: "未探测", subtitle: "测试目标首选企业 VPN",
@@ -331,7 +338,7 @@ struct LeakCheckCard: View {
                 color: Ink.amber, suggestTUN: false
             )
         case .vpn:
-            return vpnMetric("dns", "DNS", "server.rack")
+            return Self.vpnMetric("dns", "DNS", "server.rack")
         case .unavailable:
             return MetricTile(
                 id: "dns", title: "DNS", icon: "server.rack", badge: "未验证",
@@ -375,7 +382,7 @@ struct LeakCheckCard: View {
                 color: Ink.soft, suggestTUN: false
             )
         case .vpn:
-            return vpnMetric("ipv6", "IPv6", "network")
+            return Self.vpnMetric("ipv6", "IPv6", "network")
         case .reject, .unavailable:
             return MetricTile(
                 id: "ipv6", title: "IPv6", icon: "network", badge: "未探测",
@@ -419,7 +426,7 @@ struct LeakCheckCard: View {
                 color: Ink.amber, suggestTUN: false
             )
         case .vpn:
-            return vpnMetric("webrtc", "WebRTC", "antenna.radiowaves.left.and.right")
+            return Self.vpnMetric("webrtc", "WebRTC", "antenna.radiowaves.left.and.right")
         case .unavailable:
             return MetricTile(
                 id: "webrtc", title: "WebRTC", icon: "antenna.radiowaves.left.and.right", badge: "未验证",
@@ -458,211 +465,118 @@ struct LeakCheckCard: View {
 
     // MARK: - 实测结果渲染态
 
-    private func liveExitTile(_ obj: Fields, report: Fields) -> MetricTile {
+    /// 每一项都从同一侧取地址和地区，不从节点名称或其他检测项猜测。
+    static func liveTiles(_ report: Fields, hideIP: Bool, stale: Bool) -> [MetricTile] {
         let route = report.string("routeOutcome")
-        let status = obj.string("status")
-        let proxyIP = obj.string("proxyIP")
-        let directIP = obj.string("directIP")
-        let proxyLoc = obj.string("proxyLoc")
-        let directLoc = obj.string("directLoc")
-        let latency = obj.number("latencyMs")
+        let directOnly = route == "direct"
+        let exitTitle = directOnly ? "直连出口" : (route == "proxy" ? "代理出口" : "出口 IP")
+        func displayIP(_ ip: String) -> String {
+            hideIP ? LeakCheckFormatter.maskIP(ip) : ip
+        }
 
-        let title = route == "direct" ? "直连出口" : (route == "proxy" ? "代理出口" : "出口 IP")
-        let value: String
-        let sub: String
-        switch route {
-        case "reject":
-            value = "已阻断（REJECT）"
-            sub = "测试目标被规则拒绝"
-        case "unavailable":
-            value = "无可用出口"
-            sub = "请检查订阅与出口设置"
-        case "vpn":
-            value = "企业 VPN 隧道"
-            sub = "不经订阅代理节点"
-        case "direct":
-            value = directIP.isEmpty ? "检测失败" : formatIP(directIP)
-            let dLoc = regionText(directLoc)
-            sub = dLoc.isEmpty ? obj.string("summary") : "本机直连 · \(dLoc)"
-        default:
-            // 代理策略下：代理检测失败时绝不回落展示本机直连 IP！
-            if proxyIP.isEmpty {
-                value = "代理不可达"
-                sub = directIP.isEmpty ? "节点连接失败或超时" : "节点失败（直连对照见详情）"
-            } else {
-                value = formatIP(proxyIP)
-                let pLoc = regionText(proxyLoc)
-                if !pLoc.isEmpty && latency > 0 {
-                    sub = "\(pLoc) · \(latency) ms"
-                } else if !pLoc.isEmpty {
-                    sub = pLoc
+        func metric(_ id: String, _ title: String, _ icon: String, _ suffix: String) -> MetricTile {
+            if route == "vpn" && id != "ip" { return vpnMetric(id, title, icon) }
+            let section = report.object(id == "ip" ? "exitIP" : id)
+            let status = section.string("status")
+            let label = section.string("label")
+            let proxy = section.string("proxy" + suffix)
+            let direct = section.string("direct" + suffix)
+            // 仅系统代理的风险提示指向直连探测。代理失败时不把对照地址当成代理结果。
+            let directRisk = status == "warning" && (id == "webrtc" || (id == "ipv6" && !section.bool("enabled")))
+            let useDirect = directOnly || directRisk
+            let skipped = route == "vpn" || route == "reject" || route == "unavailable"
+            let ip = skipped ? "" : (useDirect ? direct : proxy)
+            let location = LeakCheckFormatter.region(section.string(useDirect ? "directLoc" : "proxyLoc"))
+            let method = section.string("method") == "doh" ? "DoH" : "TCP 53"
+            let provider = section.string("provider")
+            let value: String
+            let note: String
+            if !ip.isEmpty {
+                value = displayIP(ip)
+                if directRisk {
+                    note = id == "webrtc" ? "直连 UDP 可达" : "直连 IPv6 可达"
+                } else if directOnly {
+                    note = id == "dns" ? "本机 DNS" : "本机直连"
+                } else if id == "ip" {
+                    let ms = section.number("latencyMs")
+                    note = ms > 0 ? "\(ms) ms" : "代理出口"
+                } else if id == "dns" {
+                    note = provider.isEmpty ? method : provider
+                } else if status == "ready" {
+                    note = "仅测节点"
+                } else if direct.isEmpty {
+                    note = "缺少直连对照"
+                } else if ip == direct {
+                    note = "与直连 IP 相同"
+                } else if status == "unverified" {
+                    note = "无法直接比较"
                 } else {
-                    sub = obj.string("summary")
+                    note = "与直连 IP 不同"
+                }
+            } else if skipped {
+                value = route == "vpn" ? "企业 VPN 隧道" : (route == "reject" ? "已阻断" : "无可用出口")
+                note = "未发送探测"
+            } else if id == "ipv6" && !directOnly && !section.bool("enabled") {
+                value = "仅使用 IPv4"
+                note = "未启用代理 IPv6"
+            } else if id == "webrtc" && !directOnly && !section.bool("nodeUDP") {
+                value = "节点未开启 UDP"
+                note = "未测得 UDP 出口"
+            } else {
+                switch id {
+                case "dns": value = "DNS 未响应"
+                case "ipv6": value = "未测得 IPv6"
+                case "webrtc": value = "STUN 未响应"
+                default: value = directOnly ? "直连不可达" : "代理不可达"
+                }
+                note = !directOnly && !direct.isEmpty ? "仅有直连对照" : "请稍后重试"
+            }
+
+            var detail = stale ? "配置已变化，请重新检测。以下为上次检测记录。" : section.string("summary")
+            var addresses: [String] = []
+            func addAddress(_ side: String, _ address: String, _ code: String) {
+                let region = LeakCheckFormatter.regionLabel(code)
+                addresses.append("\(side) \(displayIP(address))" + (region.isEmpty ? "" : "（\(region)）"))
+            }
+            if !skipped && !directOnly && id == "dns" && !proxy.isEmpty {
+                detail += " 查询服务 \(provider.isEmpty ? method : "\(provider) · \(method)")。"
+            }
+            if !skipped && !directOnly && !proxy.isEmpty && proxy == direct {
+                // 相同的 IPv4 已完整呈现在卡片上，长 IPv6 在说明中展开一次。
+                if proxy.contains(":") { addAddress("代理与直连", proxy, section.string("proxyLoc")) }
+            } else if !skipped {
+                if !directOnly && !proxy.isEmpty { addAddress("代理", proxy, section.string("proxyLoc")) }
+                if !direct.isEmpty {
+                    addAddress(directOnly ? "直连" : "直连对照", direct, section.string("directLoc"))
                 }
             }
+            if !addresses.isEmpty { detail += "\n" + addresses.joined(separator: "    ") }
+            let recommendTUN = status == "ready" || status == "partial" || directRisk ||
+                (id == "webrtc" && status == "unverified" && report.bool("systemProxy"))
+            return MetricTile(
+                id: id, title: title, icon: icon,
+                badge: stale ? "已过期" : (label.isEmpty ? "无法确认" : label),
+                value: value, subtitle: note, detail: detail,
+                color: stale ? Ink.soft : statusColor(status), suggestTUN: !stale && recommendTUN,
+                flag: ip.isEmpty ? "" : location.flag,
+                country: ip.isEmpty ? "" : (location.name.isEmpty ? "地区未知" : location.name)
+            )
         }
-
-        var detail = obj.string("summary")
-        if !proxyIP.isEmpty {
-            let pLoc = regionText(proxyLoc)
-            detail += " 代理出口：\(formatIP(proxyIP))\(pLoc.isEmpty ? "" : "（\(pLoc)）")"
-        }
-        if !directIP.isEmpty {
-            let dLoc = regionText(directLoc)
-            detail += "；本机直连对照：\(formatIP(directIP))\(dLoc.isEmpty ? "" : "（\(dLoc)）")"
-        }
-        let compactMeta: String = {
-            switch route {
-            case "direct":
-                return directIP.isEmpty ? "" : regionText(directLoc)
-            case "proxy", "":
-                guard !proxyIP.isEmpty else { return "" }
-                let flag = RegionFlag.flag(region: proxyLoc, name: "") ?? ""
-                if !flag.isEmpty && latency > 0 { return "\(flag) \(latency)ms" }
-                if !flag.isEmpty { return regionText(proxyLoc) }
-                return latency > 0 ? "\(latency)ms" : ""
-            default:
-                return ""
-            }
-        }()
-        return MetricTile(
-            id: "ip",
-            title: title,
-            icon: route == "vpn" ? AppSymbol.vpn : AppSymbol.international,
-            badge: obj.string("label").isEmpty ? "已检测" : obj.string("label"),
-            value: value,
-            subtitle: sub,
-            detail: detail,
-            color: statusColor(status),
-            suggestTUN: status == "ready",
-            compactMeta: compactMeta
-        )
+        return [
+            metric("ip", exitTitle, route == "vpn" ? AppSymbol.vpn : AppSymbol.international, "IP"),
+            metric("dns", "DNS", "server.rack", "DNS"),
+            metric("ipv6", "IPv6", "network", "IPv6"),
+            metric("webrtc", "WebRTC", "antenna.radiowaves.left.and.right", "StunIP")
+        ]
     }
 
-    private func liveDNSTile(_ obj: Fields) -> MetricTile {
-        let status = obj.string("status")
-        let proxyDNS = obj.string("proxyDNS")
-        let directDNS = obj.string("directDNS")
-        let method = obj.string("method")
-        let mLabel = method == "doh" ? "经代理 DoH" : (method == "tcp" ? "经代理 TCP 53" : "代理反射未响应")
-        let value: String
-        switch status {
-        case "blocked": value = "已阻断（REJECT）"
-        case "error": value = "检测失败"
-        case "unverified": value = proxyDNS.isEmpty ? "出口 DNS 未响应" : formatIP(proxyDNS)
-        case "direct": value = directDNS.isEmpty ? "物理网络 DNS" : formatIP(directDNS)
-        default: value = proxyDNS.isEmpty ? mLabel : formatIP(proxyDNS)
-        }
-        let sub = proxyDNS.isEmpty ? obj.string("summary") : "\(mLabel)"
-        var detail = obj.string("summary")
-        if !proxyDNS.isEmpty { detail += " 代理出口 DNS：\(formatIP(proxyDNS))（\(mLabel)）" }
-        if !directDNS.isEmpty { detail += "；本地物理 DNS 出口：\(formatIP(directDNS))" }
-        return MetricTile(
-            id: "dns",
-            title: "DNS",
-            icon: "server.rack",
-            badge: obj.string("label").isEmpty ? "已检测" : obj.string("label"),
-            value: value,
-            subtitle: sub,
-            detail: detail,
-            color: statusColor(status),
-            suggestTUN: status == "partial" || status == "ready"
-        )
-    }
-
-    private func liveIPv6Tile(_ obj: Fields) -> MetricTile {
-        let status = obj.string("status")
-        let proxyV6 = obj.string("proxyIPv6")
-        let directV6 = obj.string("directIPv6")
-        let value: String
-        if status == "blocked" {
-            value = "已阻断（REJECT）"
-        } else if status == "error" {
-            value = "无可用出口"
-        } else if !proxyV6.isEmpty {
-            value = formatIP(proxyV6)
-        } else if status == "warning" && !directV6.isEmpty {
-            value = formatIP(directV6)
-        } else if status == "unverified" {
-            value = obj.bool("enabled") ? "IPv6 不可达" : "直连 IPv6 未连通"
-        } else if status == "direct" {
-            value = directV6.isEmpty ? "未连通 IPv6" : formatIP(directV6)
-        } else {
-            value = "策略锁定 IPv4"
-        }
-        var detail = obj.string("summary")
-        if !proxyV6.isEmpty { detail += " 代理 IPv6：\(formatIP(proxyV6))" }
-        if !directV6.isEmpty { detail += " 本机直连 IPv6：\(formatIP(directV6))" }
-        return MetricTile(
-            id: "ipv6",
-            title: "IPv6",
-            icon: "network",
-            badge: obj.string("label").isEmpty ? "已检测" : obj.string("label"),
-            value: value,
-            subtitle: obj.string("summary"),
-            detail: detail,
-            color: statusColor(status),
-            suggestTUN: status == "warning"
-        )
-    }
-
-    private func liveWebRTCTile(_ obj: Fields) -> MetricTile {
-        let status = obj.string("status")
-        let proxyStun = obj.string("proxyStunIP")
-        let directStun = obj.string("directStunIP")
-        let value: String
-        if status == "blocked" {
-            value = "已阻断（REJECT）"
-        } else if status == "error" {
-            value = "无可用出口"
-        } else if status == "warning" && !directStun.isEmpty {
-            value = "直连暴露 \(formatIP(directStun))"
-        } else if !proxyStun.isEmpty {
-            value = "UDP · \(formatIP(proxyStun))"
-        } else if status == "configured" {
-            value = "节点未开 UDP"
-        } else if status == "unverified" {
-            value = obj.bool("nodeUDP") ? "STUN 无响应" : "系统代理不管 UDP"
-        } else if status == "direct" {
-            value = directStun.isEmpty ? "直连网络" : formatIP(directStun)
-        } else {
-            value = obj.bool("nodeUDP") ? "STUN 未响应" : "节点未开 UDP"
-        }
-        var detail = obj.string("summary")
-        if !proxyStun.isEmpty { detail += " 代理 STUN 反射：\(formatIP(proxyStun))" }
-        if !directStun.isEmpty { detail += "；物理网卡直连 STUN：\(formatIP(directStun))" }
-        return MetricTile(
-            id: "webrtc",
-            title: "WebRTC",
-            icon: "antenna.radiowaves.left.and.right",
-            badge: obj.string("label").isEmpty ? "已检测" : obj.string("label"),
-            value: value,
-            subtitle: obj.string("summary"),
-            detail: detail,
-            color: statusColor(status),
-            suggestTUN: status == "warning" || status == "partial" || status == "ready" || (status == "unverified" && core.systemProxy && !core.tun)
-        )
-    }
-
-    // MARK: - 格式化辅助
-
-    private func statusColor(_ status: String) -> Color {
+    private static func statusColor(_ status: String) -> Color {
         switch status {
         case "safe": return Ink.teal
-        case "configured", "enabled", "ready": return Ink.blue
-        case "partial", "warning", "blocked": return Ink.amber
-        case "leak", "error": return Ink.bad
-        default: return Ink.soft // unverified / direct 使用中性色，不冒充绿色安全
+        case "partial", "warning", "blocked", "leak": return Ink.amber
+        case "error": return Ink.bad
+        default: return Ink.soft
         }
-    }
-
-    private func formatIP(_ raw: String) -> String {
-        guard core.hideLeakIP else { return raw }
-        return LeakCheckFormatter.maskIP(raw)
-    }
-
-    private func regionText(_ code: String) -> String {
-        LeakCheckFormatter.regionLabel(code)
     }
 
     private func decoratedNodeLabel(id: String, raw: String) -> String {
@@ -714,13 +628,16 @@ enum LeakCheckFormatter {
         return "\(octets[0]).\(octets[1]).•••.\(octets[3])"
     }
 
-    /// 将两位 ISO 国家/地区码映射为「国旗 + 中文地区名」。
-    static func regionLabel(_ isoCode: String) -> String {
+    static func region(_ isoCode: String) -> (flag: String, name: String) {
         let code = isoCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard code.count == 2 else { return "" }
-        let flag = RegionFlag.flag(region: code, name: "") ?? ""
+        guard code != "ZZ", code != "XX", let flag = RegionFlag.countryFlag(code) else { return ("", "") }
         let localized = Locale(identifier: "zh_Hans").localizedString(forRegionCode: code) ?? code
-        return flag.isEmpty ? localized : "\(flag) \(localized)"
+        return (flag, localized)
+    }
+
+    static func regionLabel(_ isoCode: String) -> String {
+        let result = region(isoCode)
+        return result.name.isEmpty ? "" : "\(result.flag) \(result.name)"
     }
 }
 

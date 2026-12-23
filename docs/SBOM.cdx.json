@@ -6,7 +6,7 @@
     "component": {
       "type": "application",
       "name": "Lanvia",
-      "version": "0.13.2",
+      "version": "0.13.3",
       "bom-ref": "lanvia",
       "licenses": [
         {
@@ -593,6 +593,31 @@
         {
           "type": "distribution",
           "url": "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/7d63891590b4c2547c00cdaacc9870c8f2f42599/china46.txt"
+        }
+      ]
+    },
+    {
+      "type": "data",
+      "name": "DB-IP IP to Country Lite",
+      "version": "2026-12",
+      "bom-ref": "diagnostic-countries",
+      "licenses": [
+        {
+          "license": {
+            "id": "CC-BY-4.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "eb2e5e1f54aea1d7c148e01ab5801488f78b1552514d82fdb09cacf85edde5e8"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "distribution",
+          "url": "https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz"
         }
       ]
     }

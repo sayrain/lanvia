@@ -1,4 +1,4 @@
-Lanvia（岚渡） · 0.13.2 · 第三方声明
+Lanvia（岚渡） · 0.13.3 · 第三方声明
 以下组件以各自许可提供。2026-12-18 以未修改源码链接，原始版权与条款如下。完整依赖源码与所用版本的构建材料随本地交付。
 Go runtime & standard library go1.27.5 · https://go.dev/
 
@@ -1654,3 +1654,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+DB-IP IP to Country Lite 2026-12
+IP Geolocation by DB-IP (https://db-ip.com/)
+https://download.db-ip.com/free/dbip-country-lite-2026-12.csv.gz
+CC-BY-4.0 · https://creativecommons.org/licenses/by/4.0/
+Converted CSV ranges to sorted binary end addresses and country codes for offline diagnostics.

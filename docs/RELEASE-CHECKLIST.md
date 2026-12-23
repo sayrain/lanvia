@@ -1,6 +1,12 @@
 # Lanvia（岚渡）发布前检查
 
-0.13.2 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本，改进更新与测试副本清理、分流与 DNS、系统代理恢复、TUN 启动和 Wi-Fi 登录确认。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.3 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本，改进出口与防泄漏检测、地区显示和窄窗口布局。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+
+## v0.13.3 本地验证
+
+- 对照[本机记录](TEST-REPORT.md)核对四项检测的地址、地区、DNS 查询服务、打码和直连对照。确认策略配置或缺少可比结果时不会误报检测通过。
+- 检查离线地区数据的来源、摘要、授权、应用内声明及源码包内容。核对最小窗口、有提示条和无订阅等场景的布局。
+- 用 0.13.2 与当前版本的更新校验器验证候选更新。检查旧版可升级、同版跳过，以及镜像与更新包中的文件和签名一致。
 
 ## v0.13.2 本地验证
 

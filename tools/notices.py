@@ -51,7 +51,8 @@ def generate(out):
     go=get('go','env','GOVERSION')
     comps=[{'type':'library','name':'Go runtime and standard library','version':go,'bom-ref':'golang','licenses':[{'license':{'id':'BSD-3-Clause'}}]}]
     notice=['Lanvia（岚渡） · '+BRAND['version']+' · 第三方声明','以下组件以各自许可提供。2026-12-18 以未修改源码链接，原始版权与条款如下。完整依赖源码与所用版本的构建材料随本地交付。','Go runtime & standard library '+go+' · https://go.dev/','\n'+(goroot/'LICENSE').read_text()]
-    for (mod,ver,base),folders in sorted(compiled().items()):
+    modules = compiled()
+    for (mod,ver,base),folders in sorted(modules.items()):
         kind=SPDX[mod]
         url='https://proxy.golang.org/'+mod+'/@v/'+ver+'.zip'
         zipfile=modcache/'cache/download'/mod/'@v'/(ver+'.zip')
@@ -83,10 +84,18 @@ def generate(out):
             'licenses':[{'license':{'id':rules['license']}}],'hashes':[{'alg':'SHA-256','content':rules['outputSha256']}],
             'externalReferences':[{'type':'distribution','url':rules['source']}]})
         notice.extend([rules['name']+' '+rules['version']+' · '+rules['processed'],rules['source'],rules['transformation'],(region/('LICENSE-'+tag)).read_text()])
+    country=ROOT/'internal/engine/country'
+    db=json.loads((country/'source.json').read_text())
+    assert hashlib.sha256((country/'ranges.bin').read_bytes()).hexdigest()==db['outputSha256']
+    comps.append({'type':'data','name':db['name'],'version':db['version'],'bom-ref':'diagnostic-countries',
+        'licenses':[{'license':{'id':db['license']}}],'hashes':[{'alg':'SHA-256','content':db['outputSha256']}],
+        'externalReferences':[{'type':'distribution','url':db['source']}]})
+    notice.extend([db['name']+' '+db['version'],db['attribution'],db['source'],
+                   db['license']+' · '+db['licenseUrl'],db['transformation']])
     meta={'component':root,'properties':[{'name':'build:swift','value':get('xcrun','swiftc','--version').splitlines()[0]},
                                         {'name':'build:macos_sdk','value':get('xcrun','--sdk','macosx','--show-sdk-version')}]}
     bom={'bomFormat':'CycloneDX','specVersion':'1.6','version':1,'metadata':meta,'components':comps}
     (out/'SBOM.cdx.json').write_text(json.dumps(bom,ensure_ascii=False,indent=2)+'\n')
     (out/'ThirdPartyNotices.txt').write_text('\n'.join(notice)+'\n')
-    print('依赖声明 · '+str(len(comps)-4)+' 个运行时 Go 模块、标准库、Google Sans 及两份离线数据')
+    print('依赖声明 · '+str(len(modules))+' 个运行时 Go 模块、标准库、Google Sans 及三份离线数据')
 if __name__=='__main__': generate(ROOT/'docs')
