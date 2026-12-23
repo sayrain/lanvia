@@ -85,7 +85,7 @@ final class Authentication: NSObject, NSWindowDelegate {
     }
 
     func start(_ profile:Fields,action:String="connect") {
-        guard !profile.isEmpty,core.ready else {return}
+        guard !profile.isEmpty,core.ready,core.wifiPause == nil else {return}
         if panel != nil {raise();return}
         guard loginStage == .idle,core.phase != .connecting,core.phase != .otp else {return}
         do {

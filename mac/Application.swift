@@ -150,9 +150,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self?.core.inspectService()
             self?.core.inspectCertificateTrust()
             self?.core.detectStaleLocalProxy()
-            self?.workspace.dns.refresh()
+            self?.workspace.dns.refresh(force: true)
             self?.watch(force:true)
-            self?.core.updates.launched()
+            if self?.core.wifiPause == nil { self?.core.updates.launched() }
         }
         sync()
         show()
@@ -190,7 +190,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             width = 28 + ceil(textWidth/6)*6 + 6
         }
         if item.length != width {item.length=width}
-        let described=core.key.label(for:core.phaseLabel)+(speeds ? " · 下载 "+Format.size(rate.number("down"))+"/s · 上传 "+Format.size(rate.number("up"))+"/s":"")
+        let described=core.wifiPause?.title ?? (core.key.label(for:core.phaseLabel)+(speeds ? " · 下载 "+Format.size(rate.number("down"))+"/s · 上传 "+Format.size(rate.number("up"))+"/s":""))
         if button.toolTip != described {
             button.toolTip=described
             button.setAccessibilityLabel(described)
@@ -199,7 +199,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func sync() {
         guard !closing else {return}
         let key=core.key
-        if key != lastKey {
+        if core.wifiPause?.phase == .waiting {
+            if lastKey != nil {
+                item.button?.image = NSImage(systemSymbolName:"wifi.exclamationmark",accessibilityDescription:"Lanvia 已暂停")
+                lastKey = nil
+            }
+        } else if key != lastKey {
             item.button?.image=images[key]
             lastKey=key
         }
@@ -213,7 +218,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         syncStatusInteraction()
         statusText()
         workspace.sync()
-        if !workspace.sleeping { auth.update() }
+        if core.wifiPause?.phase == .releasing { auth.suspend() }
+        else if !workspace.sleeping { auth.update() }
     }
     // Closing the main window temporarily overrides both visibility preferences.
     // Keep an entry point even if AppKit rejects a policy change.
@@ -322,6 +328,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         if closing { return .terminateLater }
         closing = true
+        core.wifiPause = nil
         statusPopover.close()
         statusMenu.menu.cancelTracking()
         core.updates.stop()

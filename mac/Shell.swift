@@ -74,7 +74,7 @@ struct Sidebar:View {
                 Image(nsImage:NSApp.applicationIconImage).resizable().interpolation(.high).frame(width:34,height:34)
                 VStack(alignment:.leading,spacing:1) {
                     Text(Brand.name).font(TypeScale.brand.font)
-                    Text(core.tun && core.systemProxy ? "TUN · 系统代理" : core.tun ? "TUN 接管中" : core.systemProxy ? "系统代理中" : "待命")
+                    Text(core.wifiPause?.status ?? (core.tun && core.systemProxy ? "TUN · 系统代理" : core.tun ? "TUN 接管中" : core.systemProxy ? "系统代理中" : "待命"))
                         .font(TypeScale.caption.font).foregroundStyle(core.networkActive ? Ink.teal:Ink.soft)
                 }
             }.padding(.leading,6).padding(.top,44).padding(.bottom,18).accessibilityElement(children:.combine)
@@ -108,6 +108,7 @@ struct Sidebar:View {
             }
     }
     var status:String {
+        if let pause = core.wifiPause {return pause.status}
         if !core.ready {return core.issue.isEmpty ? "正在启动":"内核不可用"}
         if core.recovery {return "待核对配置"}
         if !core.networkActive {return "未接管流量"}
@@ -124,12 +125,12 @@ struct RootView:View {
     @EnvironmentObject var nav:Navigation
     var body:some View {
         HStack(spacing:0) {
-            Sidebar()
+            Sidebar().disabled(core.wifiPause != nil)
             Separator()
             VStack(alignment:.leading,spacing:0) {
                 HStack(spacing:10) {
                     Text(nav.page.isActivity ? "网络活动" : nav.page.label).font(TypeScale.title.font).accessibilityAddTraits(.isHeader)
-                    if nav.page == .overview && core.ready {
+                    if nav.page == .overview && core.ready && core.wifiPause == nil {
                         Pill(core.networkActive ? "通路已接管" : "待命", core.networkActive ? Ink.teal : Ink.soft)
                     }
                     if nav.page.isActivity {
@@ -138,12 +139,15 @@ struct RootView:View {
                         }.pickerStyle(.segmented).labelsHidden().frame(width:248).padding(.leading,6)
                     }
                     Spacer()
-                    header.font(TypeScale.body.font).disabled(!core.ready)
+                    header.font(TypeScale.body.font).disabled(!core.ready || core.wifiPause != nil)
                 }.padding(.horizontal,24).frame(height:60).background(Ink.page)
                 Hairline()
                 VStack(alignment:.leading,spacing:14) {
                     IssueStrip()
-                    if !core.ready {
+                    if let pause = core.wifiPause {
+                        WiFiPauseView(pause: pause)
+                            .frame(maxWidth:.infinity,maxHeight:.infinity)
+                    } else if !core.ready {
                         if core.issue.isEmpty { ProgressView("正在启动内核").frame(maxWidth:.infinity,maxHeight:.infinity) }
                         else {EmptyState("exclamationmark.shield","未启动网络服务",core.issue)}
                     } else {
@@ -152,6 +156,13 @@ struct RootView:View {
                 }.padding(.horizontal,24).padding(.top,18).padding(.bottom,15)
             }.background(Ink.canvas).buttonStyle(ActionButtonStyle())
         }.font(TypeScale.body.font).foregroundStyle(Ink.primary).ignoresSafeArea()
+        .alert("暂停 Lanvia 并打开 Wi-Fi 登录页？", isPresented: $nav.confirmWiFiLogin) {
+            Button("取消", role: .cancel) {}
+            Button("暂停并登录") { core.pauseForWiFi(.manual) }
+                .disabled(!core.canPauseForWiFi)
+        } message: {
+            Text("将断开企业 VPN、系统代理和 TUN。暂停期间，其他应用可能直接联网。登录后请手动恢复，企业 VPN 需重新连接。")
+        }
         .sheet(item:$nav.editor,onDismiss:{
             if core.ready {core.send("discard")}
             nav.dismiss()
@@ -164,6 +175,8 @@ struct RootView:View {
         case .overview:
             ModePicker()
             NetworkSwitches()
+            IconButton("wifi.exclamationmark","登录 Wi-Fi…"){nav.requestWiFiLogin()}
+                .disabled(!core.canPauseForWiFi)
             IconButton("terminal","复制终端代理命令（⇧⌘C）"){core.copyShellProxy()}
         case .proxy:
             ModePicker()

@@ -6,6 +6,7 @@ final class Workspace: NSObject {
     let shortcut = HotKey()
     let alerts = LocalAlerts()
     let dns = LocalDNSMonitor()
+    private let wifi = WiFiMonitor()
     private let core: Core
     private let auth: Authentication
     private var enabled = false
@@ -23,6 +24,12 @@ final class Workspace: NSObject {
     func start() {
         guard !listening else { return }
         listening = true
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        dns.pathChanged = { [weak self] in
+            guard let self, !self.sleeping else { return }
+            self.wifi.sync(self.core, changed: true)
+        }
+        #endif
         dns.start(core)
         center.addObserver(self,selector:#selector(suspend),name:NSWorkspace.willSleepNotification,object:nil)
         center.addObserver(self,selector:#selector(wake),name:NSWorkspace.didWakeNotification,object:nil)
@@ -30,12 +37,14 @@ final class Workspace: NSObject {
     func stop() {
         if listening { center.removeObserver(self); listening = false }
         shortcut.stop()
+        wifi.stop()
         dns.stop()
         alerts.stop()
     }
     @objc private func suspend() {
         guard !sleeping else { return }
         sleeping = true
+        wifi.stop()
         auth.suspend()
         if core.ready { core.send("suspend") }
     }
@@ -57,7 +66,12 @@ final class Workspace: NSObject {
             } else { shortcut.stop() }
             core.hotkeyActive = shortcut.registered
         }
-        if !sleeping { alerts.sync(core) }
+        if !sleeping {
+            #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+            wifi.sync(core)
+            #endif
+            alerts.sync(core)
+        }
     }
 }
 

@@ -201,9 +201,21 @@ extension NativeChecks {
                   "reused code error must stay in this challenge")
         auth.qaSubmit(input.string("otp"))
         try await wait("mock tunnel"){c.phase == .connected && auth.qaPanel==nil}
-        _=try await reply(c,"disconnect")
-        try await wait("mock disconnect"){c.phase == .off}
-        let logs=try await reply(c,"logs").rows("data")
+        let logs: [Fields]
+        if delivered {
+            logs = try await reply(c,"logs").rows("data")
+            // The loopback gateway independently counts the logout and would
+            // reject any automatic authentication after the child relaunch.
+            c.pauseForWiFi(.portal)
+            try await wait("Wi-Fi pause with live VPN") { c.wifiPause?.phase == .waiting }
+            try check(c.wifiPause?.vpn == true && !c.ready && !c.isBusy, "VPN still connected during Wi-Fi login")
+            c.resumeAfterWiFi(restore: true)
+            try await wait("Wi-Fi resume without reauthentication") { c.ready && c.wifiPause == nil }
+        } else {
+            _=try await reply(c,"disconnect")
+            logs = try await reply(c,"logs").rows("data")
+        }
+        try await wait("mock disconnect"){c.phase == .off && auth.qaPanel == nil}
         let exported=LogItem.sanitized(logs)
         try check(exported.contains(delivered ? "等待验证码":"等待动态口令"),"log missed challenge")
         for value in [input.string("password"),input.string("otp"),"000000",input.string("gateway")] {

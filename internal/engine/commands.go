@@ -57,6 +57,8 @@ func (e *Engine) handle(c command) (any, error) {
 		return nil, vpn.Busy
 	}
 	switch c.Op {
+	case "wifiCheck":
+		return e.checkWiFi(c)
 	case "serviceCheck":
 		if e.session != nil || e.sysProxy != nil {
 			return nil, nil
@@ -640,7 +642,8 @@ func (e *Engine) handle(c command) (any, error) {
 			"hideDock": &p.HideDock, "hideMenu": &p.HideMenu, "showRate": &p.ShowRate,
 			"showVPN": &p.ShowVPN, "hotkey": &p.Hotkey, "appearance": &p.Appearance,
 			"probeMode": &p.ProbeMode, "autoTakeover": &p.AutoTakeover, "classicMenu": &p.ClassicMenu,
-			"popoverMenu": &p.PopoverMenu, "proxyIPv6": &p.ProxyIPv6,
+			"disableWiFiCheck": &p.DisableWiFiCheck,
+			"popoverMenu":      &p.PopoverMenu, "proxyIPv6": &p.ProxyIPv6,
 		}
 		dst, ok := fields[c.Name]
 		if !ok || bytes.Equal(bytes.TrimSpace(c.Value), []byte("null")) || json.Unmarshal(c.Value, dst) != nil {

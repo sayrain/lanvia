@@ -400,6 +400,9 @@ func TestSysProxyCrossLanguageRecoveryNotificationAndEngineSync(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("等待 PAC 场景断链超时")
 		}
+		if e.sysProxyFailure != "proxy_changed" {
+			t.Fatalf("已确认第三方接管，应说明设置变化而非组件故障: %q", e.sysProxyFailure)
+		}
 		if !bridge.SystemHasPAC() || e.proxy != nil || e.sysProxyPort != 0 || e.hasPendingSysProxyRecovery() {
 			t.Fatalf("第三方 PAC 场景应保留 PAC 并释放监听与待恢复态: hasPAC=%v proxy=%v port=%d pending=%v",
 				bridge.SystemHasPAC(), e.proxy != nil, e.sysProxyPort, e.hasPendingSysProxyRecovery())
@@ -416,11 +419,17 @@ func TestSysProxyCrossLanguageRecoveryNotificationAndEngineSync(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("等待 clean 场景断链超时")
 		}
+		if e.sysProxyFailure != "proxy_interrupted" {
+			t.Fatalf("已确认无残留的意外断链应可重试: %q", e.sysProxyFailure)
+		}
 		if e.proxy != nil || e.sysProxyPort != 0 || e.hasPendingSysProxyRecovery() {
 			t.Fatalf("重启后已清理场景应释放监听与状态: proxy=%v port=%d pending=%v", e.proxy != nil, e.sysProxyPort, e.hasPendingSysProxyRecovery())
 		}
 
 		portNormal := openSysProxy(t, "normal-restore")
+		if e.sysProxyFailure != "" {
+			t.Fatalf("重新连接成功仍保留旧错误: %q", e.sysProxyFailure)
+		}
 		valNorm, err := e.handle(command{Op: "sysProxy", On: false, Digest: digest})
 		if err != nil {
 			t.Fatal(err)

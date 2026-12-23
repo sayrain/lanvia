@@ -63,8 +63,14 @@ make GOPROXY=off release-check
 - `offline-auth-test` 在临时应用内运行签名内核，以本机回环 HTTPS 网关和虚拟凭据分别验证手机令牌及已发验证码。检查取消、错误后原窗重试、菜单提示、日志脱敏、隧道和注销。窗口仅离屏渲染，测试不激活应用，不注册网络服务。
 - `offline-routes-test` 需要已构建的应用和图形会话。在临时标识及独立 HOME 中驱动真实内核与 NSMenu，验证手选组、订阅 MATCH、局域网、未连接的公司范围、全局模式及服务提示。另在屏幕外的非激活面板用模拟订阅检查兼容明细、证书名单、确认启用、批量冲突预览、TCP 和 UDP 出口、例外移除和撤销。不开主窗口、不启用网络接管、不探测外网。`service-test` 另测动态配置快照、服务状态与匿名 XPC。
 - `native-test` 用临时标识和 `LANVIA_QA` 编译原生入口，复制刚构建的实际内核。模拟钥匙串、接管失败及睡眠通知，不安装或启动特权服务。需登录的图形会话。前台焦点检查要求屏幕未锁定。`make GOPROXY=off measure-test` 另测约两分钟的进程资源及持续传包。两者不要同时运行。`python3 tools/captures.py` 从 `.build/qa` 提取白名单内的模拟截图到本地文档，需先完整运行两种测试并在能容纳 150% 的屏幕上核对截图。
-- `make design-test` 通过真实无头 Chrome 操作原型和离线对照。`dmg` 生成仅本地临时签名的应用与只读镜像。`release-check` 校验实际二进制、独立性、本地文档链接、卷标志、挂载内容和签名。系统若提示 `hdiutil attach` 未来弃用，需按目标 SDK 验证迁移，当前测试环境命令仍可用。
+- `make design-test` 通过真实无头 Chrome 操作原型和离线对照。`dmg` 生成应用与只读镜像。默认使用临时签名。发布时通过 `LANVIA_SIGN_IDENTITY` 和 `LANVIA_SIGN_KEYCHAIN` 指定项目证书与专用钥匙串，并校验叶证书指纹。`release-check` 校验实际二进制、独立性、本地文档链接、卷标志、挂载内容和签名。系统若提示 `hdiutil attach` 未来弃用，需按目标 SDK 验证迁移，当前测试环境命令仍可用。
 - 大负载基准命令为 `go test -mod=readonly -run '^$' -bench=. -benchmem -benchtime=1s -count=3 -cpu=1 ./internal/policy ./internal/observe`。漏洞检查可使用 `govulncheck -db file:///path/to/verified-go-vulndb ./...`，将路径换成已核对的离线数据库。见 [Go 漏洞管理](https://go.dev/doc/security/vuln/)。
+
+### Wi-Fi 登录与断网
+
+`offline-routes-test` 模拟网络响应和主网卡变化，覆盖同一 Wi-Fi 上请求超时和登录重定向交替出现的情况。测试用真实子进程与回环端口检查暂停、保持断开、快速重启，以及恢复未确认时保留监听。`offline-auth-test` 还会在本地测试网关核对 VPN 注销次数。两项测试均不访问真实登录页。
+
+现场验收可在隔离的测试 Mac 上分别开启系统代理、TUN 和两者同时开启，连接需要认证的 Wi-Fi。确认菜单栏提示暂停、原代理端口已关闭、系统代理回到接管前的设置、Wi-Fi 仍保持连接。在系统弹窗中完成认证，若未弹出则点「打开 Wi-Fi 登录页」。确认登录期间未自动重连，点击恢复后只启用按钮列出的方式，企业 VPN 仍需手动连接。再验证一次「保持断开」，并检查短暂切网不会触发相同的暂停。
 
 ## 本地标识和版本
 

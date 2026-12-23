@@ -256,7 +256,7 @@ func (e *Engine) onSysProxyDone() {
 		e.book.Log("system", "error", "proxy_recovery")
 		return
 	}
-	reason := "proxy_failed"
+	reason := "proxy_interrupted"
 	if lease.Changed() {
 		reason = "proxy_changed"
 	}
@@ -483,10 +483,6 @@ func (e *Engine) drainStaleSysProxies() error {
 
 func (e *Engine) stopSysProxy(reason string) (capture.ProxyRecoverResult, error) {
 	e.sysProxyChanging = false
-	if reason != "" {
-		e.sysProxyFailure = reason
-		e.book.Log("system", "error", reason)
-	}
 	hadLease := e.sysProxy != nil || len(e.staleSysProxies) > 0
 	anyRestored := false
 	anyExternal := false
@@ -607,9 +603,15 @@ func (e *Engine) stopSysProxy(reason string) (capture.ProxyRecoverResult, error)
 		}
 	}
 
+	// 只有确认不再占用系统代理后，才报告中断。恢复失败和残留有各自的处理入口。
+	if reason != "" && result.Outcome == capture.ProxyRecoverExternalChanged {
+		reason = "proxy_changed"
+	}
+	e.sysProxyFailure = reason
 	if reason == "" {
-		e.sysProxyFailure = ""
 		e.book.Log("system", "info", "proxy_off")
+	} else {
+		e.book.Log("system", "error", reason)
 	}
 	return result, nil
 }

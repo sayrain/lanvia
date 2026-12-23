@@ -76,6 +76,43 @@ final class ProxyControl {
 
 @MainActor
 extension Core {
+    func reportProxyFailure(_ code: String) {
+        if code == "proxy_recovery" || code == "proxy_journal" || (hasRecovery && proxyGuard == nil) {
+            setIssue(proxyRecoveryMessage, kind: .proxyRecovery)
+        } else if ["proxy_interrupted", "proxy_transport", "proxy_failed", "proxy_inactive"].contains(code) {
+            setIssue(Message.text(code), kind: .proxyInterrupted)
+        } else {
+            issue = Message.text(code)
+        }
+    }
+
+    private var liveProxySettings: Fields? {
+        #if LANVIA_QA
+        return qaLiveProxies?()
+        #elseif LANVIA_UPDATE_TEST
+        return nil
+        #else
+        return SCDynamicStoreCopyProxies(nil) as? Fields
+        #endif
+    }
+
+    // clean 返回 off 也可能只是偏好设置里已没有匹配项。仍需确认实际生效的全局和分接口代理。
+    private func verifyHistoricalCleanup(port: Int) -> Bool {
+        guard let current = liveProxySettings else { return false }
+        var settings = [current]
+        if let scoped = current["__SCOPED__"] {
+            guard let interfaces = scoped as? [String: Fields] else { return false }
+            settings += interfaces.values
+        }
+        for entry in settings {
+            for mode in ["HTTP", "HTTPS", "SOCKS"] where entry.number(mode + "Enable") != 0 &&
+                entry.string(mode + "Proxy") == "127.0.0.1" && entry.number(mode + "Port") == port {
+                return false
+            }
+        }
+        return true
+    }
+
     var staleProxyMessage: String {
         staleProxyPort > 0
             ? "检测到本机残留的失效系统代理（127.0.0.1:\(staleProxyPort)，当前无人监听），可能导致系统断网。请点「清理代理残留…」恢复。"
@@ -94,12 +131,9 @@ extension Core {
             if staleProxyPort != 0 { staleProxyPort = 0 }
             return
         }
-        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
-        guard let raw = SCDynamicStoreCopyProxies(nil) as? Fields else {
-            if staleProxyPort != 0 { staleProxyPort = 0 }
-            return
-        }
+        guard let raw = liveProxySettings else { return }
         if raw.number("ProxyAutoConfigEnable") != 0 || raw.number("ProxyAutoDiscoveryEnable") != 0 {
+            clearIssue(of: .staleProxy)
             if staleProxyPort != 0 { staleProxyPort = 0 }
             return
         }
@@ -116,12 +150,16 @@ extension Core {
             }
         }
         guard foundPort > 0 else {
-            if staleProxyPort != 0 { staleProxyPort = 0 }
+            if staleProxyPort != 0 && verifyHistoricalCleanup(port: staleProxyPort) {
+                staleProxyPort = 0
+                clearIssue(of: .staleProxy)
+            }
             return
         }
+        let port = foundPort
         // 在后台检测端口是否 ECONNREFUSED，不阻塞主线程 UI。
         Task.detached(priority: .utility) {
-            let dead = Self.isLocalPortUnreachable(foundPort)
+            let dead = Self.isLocalPortUnreachable(port)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 let confirmed = self.serviceResidualPort
@@ -129,12 +167,11 @@ extension Core {
                     if self.staleProxyPort != confirmed { self.staleProxyPort = confirmed }
                     return
                 }
-                guard !self.systemProxy, !self.state.bool("sysProxy"), self.proxyGuard == nil, !self.needsProxyRecovery else {
-                    self.staleProxyPort = 0
-                    return
-                }
+                guard self.ready, self.wifiPause == nil, !self.systemProxy, !self.state.bool("sysProxy"),
+                      self.proxyGuard == nil, !self.proxyChanging, !self.needsProxyRecovery else { return }
                 if dead {
-                    self.staleProxyPort = foundPort
+                    guard !self.verifyHistoricalCleanup(port: port) else { return }
+                    self.staleProxyPort = port
                     if self.issue.isEmpty {
                         self.setIssue(self.staleProxyMessage, kind: .staleProxy)
                     }
@@ -143,12 +180,8 @@ extension Core {
                     self.staleProxyPort = 0
                 }
                 self.updated?()
-                let completion = self.proxyReleased
-                self.proxyReleased = nil
-                completion?()
             }
         }
-        #endif
     }
 
     private nonisolated static func isLocalPortUnreachable(_ port: Int) -> Bool {
@@ -221,13 +254,14 @@ extension Core {
         return
         #else
         let targetPort = staleProxyPort
-        guard ready, (1024...65535).contains(targetPort), !proxyChanging, !tunChanging, proxyGuard == nil, !state.bool("sysProxy") else {
+        guard ready, canCleanStaleProxy, (1024...65535).contains(targetPort), proxyGuard == nil, !state.bool("sysProxy") else {
             return
         }
         let wasServiceRecovery = hasServiceProxyRecovery
         let hadKeepalive = state.string("sysProxyFailure") == "proxy_residual" && proxyPort == targetPort
         persist { [weak self] in
-            guard let self, self.ready, self.proxyGuard == nil, !self.proxyChanging else { return }
+            guard let self, self.ready, self.proxyGuard == nil, self.canCleanStaleProxy,
+                  self.staleProxyPort == targetPort, self.hasServiceProxyRecovery == wasServiceRecovery else { return }
             self.proxyChanging = true
             self.notice = ""
             let token: String
@@ -255,10 +289,16 @@ extension Core {
                         self.retryServiceProxyRestore(afterCleanPort: targetPort, restoreKeepalive: hadKeepalive)
                         return
                     }
+                    guard self.verifyHistoricalCleanup(port: targetPort) else {
+                        self.staleProxyPort = targetPort
+                        self.setIssue("尚未确认系统代理已解除。请检查「系统设置 → 网络 → 代理」中指向 127.0.0.1:\(targetPort) 的设置，然后重试。", kind: .staleProxy)
+                        self.finishProxyAction()
+                        return
+                    }
                     self.clearIssue(of: .staleProxy)
                     self.clearIssue(of: .proxyRecovery)
                     self.staleProxyPort = 0
-                    self.notice = "已清理失效的系统代理残留，网络已恢复。"
+                    self.notice = "已清理失效的系统代理残留。"
                     self.finishProxyAction()
                     return
                 }
@@ -291,7 +331,7 @@ extension Core {
                     try cleaner.start(action: "clean", port: targetPort, authorization: token, masterKey: master)
                     self.proxyGuard = cleaner
                 } catch {
-                    let reason = Message.text(error is Vault.Issue ? "keychain" : "proxy_failed")
+                    let reason = Message.text(error is Vault.Issue ? "keychain" : "proxy_component")
                     self.restoreKeepaliveIfNeeded(
                         hadKeepalive: hadKeepalive,
                         port: targetPort,
@@ -351,10 +391,13 @@ extension Core {
         }
         guard proxyGuard == nil, !state.bool("sysProxy") else {return}
         if hasServiceProxyRecovery {
-            setIssue(proxyRecoveryMessage, kind: .proxyRecovery)
+            setIssue(proxyRecoveryMessage, kind: serviceResidualPort > 0 ? .staleProxy : .proxyRecovery)
             return
         }
         if hasRecovery {setIssue(proxyRecoveryMessage, kind: .proxyRecovery);return}
+        #if LANVIA_QA
+        if let qaStartProxy { qaStartProxy(); return }
+        #endif
         // 系统代理不依赖后台网络服务：仅当服务已就绪时优先复用以实现免密切换；
         // 若服务因版本升级签名不匹配或无响应而失败，记录可修复状态并回退独立 ProxyGuard，同时明确提示并引导一键修复服务。
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
@@ -383,11 +426,7 @@ extension Core {
                             self.startProxyViaGuard(recover: false)
                             return
                         }
-                        if code == "proxy_recovery" || code == "proxy_journal" {
-                            self.setIssue(self.proxyRecoveryMessage, kind: .proxyRecovery)
-                        } else {
-                            self.issue = Message.text(code)
-                        }
+                        self.reportProxyFailure(code)
                     } else {
                         if self.staleProxyPort != 0 {
                             self.clearIssue(of: .staleProxy)
@@ -455,7 +494,6 @@ extension Core {
                 Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: proxy, failureCode: "proxy_unconfirmed"),
                 kind: .proxyRecovery
             )
-            detectStaleLocalProxy()
         }
     }
 
@@ -472,17 +510,16 @@ extension Core {
             guard let self else { return }
             if afterCleanPort > 0 {
                 if let code = frame["error"] as? String {
-                    let base = (code == "proxy_recovery" || code == "proxy_journal") ? self.proxyRecoveryMessage : Message.text(code)
-                    let kind: IssueKind = (code == "proxy_recovery" || code == "proxy_journal") ? .proxyRecovery : .staleProxy
-                    let keepPort = kind == .staleProxy ? afterCleanPort : 0
+                    // 回复可能早于新状态帧。不能沿用上次残留端口或临时停监听时的文案。
+                    let base = "清理后未能确认系统代理状态。"
                     self.restoreKeepaliveIfNeeded(
                         hadKeepalive: restoreKeepalive,
                         port: afterCleanPort,
-                        keepResidualPort: keepPort,
-                        issueKind: kind,
+                        keepResidualPort: 0,
+                        issueKind: .proxyRecovery,
                         restoredIssue: "\(base) 已恢复本地监听（127.0.0.1:\(afterCleanPort)）防止断网，请点「重试恢复…」或检查系统代理设置。",
                         unavailableIssue: "\(base) 且原监听端口 127.0.0.1:\(afterCleanPort) 已被占用无法恢复（可能影响当前联网），请检查系统代理设置后点「重试恢复…」。",
-                        noKeepaliveIssue: base
+                        noKeepaliveIssue: "\(base) \(Message.text(code))"
                     )
                     return
                 }
@@ -494,7 +531,7 @@ extension Core {
                     self.clearIssue(of: .staleProxy)
                     self.staleProxyPort = 0
                     if !self.hasRecovery {
-                        self.notice = "已清理失效的系统代理残留，网络已恢复。"
+                        self.notice = "已清理失效的系统代理残留。"
                     }
                     self.finishProxyAction()
                 case "external":
@@ -530,11 +567,7 @@ extension Core {
             }
             self.proxyChanging = false
             if let code = frame["error"] as? String {
-                if code == "proxy_recovery" || code == "proxy_journal" {
-                    self.setIssue(self.proxyRecoveryMessage, kind: .proxyRecovery)
-                } else {
-                    self.issue = Message.text(code)
-                }
+                self.setIssue("\(Message.text(code)) 请重试恢复系统代理。", kind: .proxyRecovery)
             } else {
                 self.applyServiceProxyRestoreResult(frame.object("data"), wasRecovering: wasRecovering)
             }
@@ -596,6 +629,8 @@ extension Core {
             self.systemProxy = code == "on" && !done
             self.proxyChanging = false
             if code == "on" && !done {
+                self.clearIssue(of: .proxyInterrupted)
+                self.clearIssue(of: .staleProxy)
                 if self.staleProxyPort != 0 { self.staleProxyPort = 0 }
                 if NetworkSetup.repairable(degradedReason) {
                     self.tunnelFailure = degradedReason
@@ -614,10 +649,8 @@ extension Core {
                     if NetworkSetup.repairable(degradedReason) {
                         self.tunnelFailure = degradedReason
                         self.issue = Message.text(degradedReason)
-                    } else if code == "recovery" || code == "journal" {
-                        self.setIssue(self.proxyRecoveryMessage, kind: .proxyRecovery)
                     } else {
-                        self.issue = Message.text("proxy_"+code)
+                        self.reportProxyFailure("proxy_"+code)
                     }
                 } else if recover {
                     self.clearIssue(of: .proxyRecovery)
@@ -644,7 +677,7 @@ extension Core {
                 self.tunnelFailure = degradedReason
                 self.issue = Message.text(degradedReason)
             } else {
-                self.issue=Message.text(error is Vault.Issue ? "keychain":"proxy_failed")
+                self.reportProxyFailure(error is Vault.Issue ? "keychain":"proxy_component")
             }
         }
     }

@@ -123,6 +123,24 @@ struct ProxyChecks {
     }
 
     static func checkTransactionFaultInjection(dir: URL, key: Data) throws {
+        do {
+            let store = FaultStore()
+            let journal = try RecoveryJournal(directory: dir, key: key)
+            let ctl = ProxyTransactionController(store: store)
+            let lease = try ctl.enable(port: 41000, journal: journal)
+            store.primary = ""
+            require(ctl.stillActive(lease), "brief absence of a primary route must not drop an intact Wi-Fi lease")
+            store.enabledServices.remove("wifi")
+            require(!ctl.stillActive(lease), "disabled service must not keep the lease")
+            store.enabledServices.insert("wifi")
+            store.primary = "dock"
+            require(!ctl.stillActive(lease), "another primary service must still trigger migration")
+            store.primary = ""
+            store.committed["wifi"] = ["HTTPEnable": 1, "HTTPProxy": "other", "HTTPPort": 8888]
+            require(!ctl.stillActive(lease), "third party changes during DHCP must be respected")
+            _ = try ctl.restoreAll([lease], journal: journal)
+            require((store.committed["wifi"] ?? nil)?["HTTPProxy"] as? String == "other", "third party proxy overwritten")
+        }
         // 1. enable 时 Commit 失败：未落盘，恢复日志必须被清理，不留脏状态。
         do {
             let store = FaultStore()

@@ -4,9 +4,10 @@ import UserNotifications
 /// Notification content is a closed set. It cannot include a host, profile,
 /// account, quota, challenge, error text or another user-supplied value.
 enum AlertKind: String, CaseIterable {
-    case vpn, tunnel, quota, expires
+    case vpn, tunnel, quota, expires, wifi
     var title: String {
         switch self {
+        case .wifi: return "网络异常，Lanvia 已暂停"
         case .vpn: return "企业 VPN 连接异常"
         case .tunnel: return "TUN 已停止"
         case .quota: return "订阅流量不足"
@@ -15,6 +16,7 @@ enum AlertKind: String, CaseIterable {
     }
     var message: String {
         switch self {
+        case .wifi: return "请检查 Wi-Fi 是否需要登录。其他应用可能直接联网，请在登录后打开 Lanvia 恢复。"
         case .vpn: return "请打开 Lanvia 查看原因，需要时手动重新认证。"
         case .tunnel: return "请检查网络和辅助服务，确认需要接管的应用。"
         case .quota: return "服务商报告的剩余流量不超过套餐的 10%。"
@@ -57,6 +59,7 @@ final class LocalAlerts {
     private var sent: [AlertKind:Date] = [:]
     private var previousFailure = ""
     private var previousTunnel = ""
+    private var wifiPaused = false
     private var enabled = false
 
     func stop() {
@@ -68,12 +71,18 @@ final class LocalAlerts {
         let failure = core.phase == .error ? core.vpn.string("failure") : ""
         let tunnel = core.state.string("tunFailure")
         defer { previousFailure = failure; previousTunnel = tunnel }
-        guard core.ready, core.preferences.bool("alerts") else {
+        let paused = core.wifiPause?.phase == .waiting && core.wifiPause?.problem != .manual
+        defer { wifiPaused = paused }
+        guard (core.ready || paused), core.preferences.bool("alerts") else {
             if enabled { stop() }
             return
         }
         enabled = true
         let now = Date()
+        if paused {
+            if !wifiPaused { post(.wifi, now) }
+            return
+        }
         if !failure.isEmpty, failure != previousFailure { post(.vpn,now) }
         if !tunnel.isEmpty, tunnel != previousTunnel { post(.tunnel,now) }
         let plan = QuotaReview(feeds:core.feeds,now:now)

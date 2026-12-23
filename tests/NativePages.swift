@@ -182,8 +182,12 @@ extension NativeChecks {
                     try await settle(120)
                     try screenshot(popWindow, dark ? "popover-dark" : "popover-light")
                 }
+                let previous = d.statusPopover.popover.contentViewController?.view.window
                 d.statusPopover.close()
-                try await wait("popover closed") { !d.statusPopover.isOpen }
+                try await wait("popover closed") {
+                    !d.statusPopover.isOpen && !d.statusPopover.popover.isShown &&
+                    d.statusPopover.popover.contentViewController == nil && previous?.isVisible != true
+                }
                 try await settle(80)
             }
         }

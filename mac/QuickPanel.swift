@@ -11,7 +11,7 @@ import SwiftUI
     }
     var canRefresh:Bool { feeds.contains{$0.bool("remote") && $0.bool("enabled") && !busyJobs.bool($0.id)} }
     func setMode(_ value:String){ persist { [weak self] in self?.send("mode",["mode":value]) } }
-    var canToggleNetwork:Bool {ready && !proxyChanging && !tunChanging && !recovery && !networkServiceChanging}
+    var canToggleNetwork:Bool {ready && wifiPause == nil && !proxyChanging && !tunChanging && !recovery && !networkServiceChanging}
 }
 
 /// 菜单栏控制中心风格（macOS Control Center）磨砂弹出面板，支持与全应用同步 80%–150% 等比例缩放。
@@ -29,7 +29,9 @@ import SwiftUI
         self.navigation = navigation
         super.init()
         popover.behavior = .transient
-        popover.animates = true
+        // A Wi-Fi login action can move focus to the main window immediately.
+        // Finish dismissal before switching windows or reopening the panel.
+        popover.animates = false
         popover.delegate = self
     }
 
@@ -94,6 +96,14 @@ private struct StatusPopoverView: View {
     }
 
     var body: some View {
+        if let pause = core.wifiPause {
+            WiFiPauseView(pause: pause)
+        } else {
+            controls
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
         let rate = meter.snapshot.object("rate")
         let down = Format.value(rate.number("down"))
         let up = Format.value(rate.number("up"))
@@ -306,6 +316,10 @@ private struct StatusPopoverView: View {
                 Button { core.refreshFeeds() } label: {
                     Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .medium))
                 }.buttonStyle(GhostButtonStyle(compact: true)).help("更新全部订阅").disabled(!core.canRefresh)
+                Button { close(); nav.requestWiFiLogin() } label: {
+                    Image(systemName: "wifi.exclamationmark")
+                }.buttonStyle(GhostButtonStyle(compact: true)).help("登录 Wi-Fi…")
+                    .accessibilityLabel("登录 Wi-Fi…").disabled(!core.canPauseForWiFi)
                 Spacer(minLength: 4)
                 Button { close(); nav.show(nav.page) } label: {
                     Text("主窗口")
@@ -423,7 +437,7 @@ private struct StatusPopoverView: View {
         dot.layer?.backgroundColor=(active ? NSColor.systemTeal : vpnOn ? NSColor.systemIndigo : NSColor.tertiaryLabelColor).cgColor
         var stateText = active ? "已接管 · \(Format.kind(core.mode))" : "待命"
         if vpnOn { stateText += " · VPN" }
-        statusLabel.stringValue = stateText
+        statusLabel.stringValue = core.wifiPause?.status ?? stateText
 
         let downStr = "↓ \(Format.size(speeds.number("down")))/s"
         let upStr = "↑ \(Format.size(speeds.number("up")))/s"
@@ -539,6 +553,20 @@ private struct StatusPopoverView: View {
         menu.addItem(header)
         menu.addItem(.separator())
 
+        if let pause = c.wifiPause {
+            section(pause.title)
+            if pause.phase == .waiting {
+                add("打开 Wi-Fi 登录页",icon:"wifi.exclamationmark"){c.openWiFiLogin()}
+                add(pause.resumeTitle,icon:"arrow.clockwise"){c.resumeAfterWiFi(restore:true)}
+                if pause.tunnel || pause.systemProxy {
+                    add("保持断开，返回 Lanvia"){c.resumeAfterWiFi(restore:false)}
+                }
+            }
+            menu.addItem(.separator())
+            add("打开主窗口",icon:"macwindow"){nav.show(.overview)}
+            add("退出 Lanvia",icon:"power",key:"q"){nav.quit?()}
+            return
+        }
         section("代理与出口")
         if c.needsProxyRecovery && !c.systemProxy {
             add("重试恢复系统代理…",icon:"arrow.counterclockwise",enabled:c.canToggleNetwork){c.setSystemProxy(false,recover:true)}
@@ -575,6 +603,7 @@ private struct StatusPopoverView: View {
 
         menu.addItem(.separator())
         section("常用工具")
+        add("登录 Wi-Fi…",icon:"wifi.exclamationmark",enabled:c.canPauseForWiFi){nav.requestWiFiLogin()}
         add("复制终端代理命令",icon:"terminal",enabled:c.ready){c.copyShellProxy()}
         add("更新订阅",icon:"arrow.clockwise",enabled:c.canRefresh){c.refreshFeeds()}
         let probe=c.probeChoice

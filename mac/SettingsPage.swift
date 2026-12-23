@@ -206,7 +206,7 @@ struct SettingsPage:View {
         Setting("显示实时网速","在菜单栏显示每秒下载和上传，隐藏窗口后仍每秒采样。"){toggle("showRate").disabled(prefs.bool("hideMenu"))}
         Setting("显示 VPN 状态文字","在菜单栏图标旁显示连接状态。"){toggle("showVPN").disabled(prefs.bool("hideMenu"))}
         Setting("全局快捷键","⌃⌥⌘L 打开主窗口。"+(core.hotkeyActive ? "当前可用。":prefs.bool("hotkey") ? "注册失败，请检查冲突。":"默认关闭。")){toggle("hotkey")}
-        Setting("本机通知","VPN 或 TUN 中断、到期前 7 天或套餐剩余不超过 10% 时提醒。"+(prefs.bool("alerts") ? "通知权限"+Format.service(core.alertStatus)+"。":"通知已关闭。"),divider:false) {
+        Setting("本机通知","Wi-Fi 自动暂停、VPN 或 TUN 中断、到期前 7 天或套餐剩余不超过 10% 时提醒。"+(prefs.bool("alerts") ? "通知权限"+Format.service(core.alertStatus)+"。":"通知已关闭。"),divider:false) {
             Toggle("允许本机提醒",isOn:Binding(get:{prefs.bool("alerts")},set:{core.setAlerts($0)})).labelsHidden().selectStyle()
         }
     }
@@ -251,6 +251,9 @@ struct SettingsPage:View {
         }
         Setting("连接企业 VPN 时自动开启接管","VPN 连接成功后若未开启接管，优先免密启用已就绪的 TUN，否则启用系统代理。"){
             toggle("autoTakeover")
+        }
+        Setting("Wi-Fi 登录或断网时自动暂停","接管期间直连 Apple 检查网络，异常时再连接 Microsoft 核对。连续异常会断开 VPN 和代理，其他应用可能直接联网。"){
+            toggle("disableWiFiCheck",inverted:true)
         }
         Setting("代理启用 IPv6","默认关闭（锁定经代理节点固定 IPv4 出口），可防止机场 IPv6 随机池导致出口 IP 频繁漂移触发风控。不影响局域网、国内直连与企业 VPN。"){
             toggle("proxyIPv6")

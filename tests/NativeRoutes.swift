@@ -21,6 +21,7 @@ extension NativeChecks {
                     try await checkRouting(c)
                     try await checkReviews(c)
                     try await checkStaleProxyCleanAndSettingsEntry(c)
+                    try await checkWiFiPause(c)
                 }
                 try check(!c.tun && c.proxy.isEmpty && !c.systemProxy && !c.state.bool("persistent"),"fixture left isolation")
                 status=0
@@ -391,6 +392,200 @@ extension NativeChecks {
         try check(probeStatus.label=="响应异常" && probeStatus.advice.contains("204"),"probe_status guidance missing")
     }
 
+    // Real child processes and loopback listener. Only the link indications,
+    // privileged grants and probe responses are replaced; QA never opens a browser.
+    private static func checkWiFiPause(_ c: Core) async throws {
+        let monitor = WiFiMonitor()
+        defer {
+            monitor.stop()
+            c.qaOverlayState = nil
+            c.qaAfterResponse = nil
+            c.qaStartTunnel = nil
+            c.qaStartProxy = nil
+        }
+        let port = try allocateFreeLocalPort()
+        _ = try await reply(c, "proxy", ["on": true, "port": port])
+        try await wait("Wi-Fi original listener") { c.proxyPort == port && isLocalPortListening(port) }
+        let nav = Navigation(), menu = StatusMenu(core: c, navigation: nav)
+        menu.menuNeedsUpdate(menu.menu)
+        guard let login = menu.menu.item(withTitle: "登录 Wi-Fi…"), login.isEnabled else {
+            throw Failure.check("missing Wi-Fi login action")
+        }
+        menu.menu.performActionForItem(at: menu.menu.index(of: login))
+        try check(nav.confirmWiFiLogin && c.wifiPause == nil && isLocalPortListening(port),
+                  "menu must ask before disconnecting")
+        nav.confirmWiFiLogin = false
+        _ = try await reply(c, "preference", ["name":"alerts","value":true])
+        var observed = [String]()
+        c.qaAfterResponse = { observed.append($0.string("op")) }
+        var probes = 0
+        var response = "offline"
+        monitor.qaProbe = { callback in probes += 1; callback(["data": response]) }
+        _ = try await reply(c, "preference", ["name":"disableWiFiCheck","value":true])
+        _ = try await reply(c, "snapshot")
+        monitor.sync(c)
+        monitor.qaTick()
+        try check(probes == 0 && c.preferences.bool("disableWiFiCheck"), "opted-out Wi-Fi probe")
+        _ = try await reply(c, "preference", ["name":"disableWiFiCheck","value":false])
+        _ = try await reply(c, "snapshot")
+        monitor.qaLink = .other
+        monitor.sync(c)
+        monitor.qaTick()
+        try check(probes == 0, "Ethernet must not trigger Wi-Fi requests")
+        monitor.qaLink = .wifi
+        monitor.sync(c, changed: true)
+        monitor.qaTick()
+        response = "online"
+        monitor.qaTick()
+        try check(probes == 2 && c.wifiPause == nil && isLocalPortListening(port), "single missed probe disconnected traffic")
+        var oldReply: ((Fields) -> Void)?
+        monitor.qaProbe = { oldReply = $0 }
+        monitor.qaTick()
+        monitor.sync(c, changed: true)
+        oldReply?(["data":"portal"])
+        monitor.qaProbe = { $0(["data":"portal"]) }
+        monitor.qaTick()
+        try check(oldReply != nil && c.wifiPause == nil, "late response from prior network counted")
+        monitor.stop()
+        monitor.sync(c)
+        monitor.qaTick()
+        try check(c.wifiPause == nil, "first sample survived sleep")
+        let oldPID = c.qaChild
+        monitor.qaTick()
+        try await wait("Wi-Fi portal released core") { c.wifiPause?.phase == .waiting && !c.ready }
+        try check(c.wifiPause?.problem == .portal && c.proxy.isEmpty && !isLocalPortListening(port) &&
+                  kill(oldPID, 0) == -1 && errno == ESRCH, "Wi-Fi login left core or proxy running")
+        try check(observed.contains("disconnect") && observed.contains("proxy") && observed.contains("snapshot"),
+                  "Wi-Fi login did not verify release: \(observed)")
+        let alerts = LocalAlerts()
+        alerts.sync(c)
+        alerts.sync(c)
+        try check(alerts.requests.count == 1 && alerts.requests[0].identifier == AlertKind.wifi.request().identifier,
+                  "missing or duplicate Wi-Fi pause notification")
+        alerts.stop()
+        menu.menuNeedsUpdate(menu.menu)
+        let labels = menu.menu.items.map(\.title)
+        try check(labels.contains("打开 Wi-Fi 登录页") && labels.contains("返回 Lanvia") && !labels.contains("系统代理"),
+                  "paused menu must offer login and avoid normal toggles")
+        c.resumeAfterWiFi(restore: false)
+        try await wait("Wi-Fi clean relaunch") { c.ready && c.wifiPause == nil && c.qaChild != oldPID }
+        try check(!c.networkActive && c.proxy.isEmpty && !c.isBusy && c.issue.isEmpty, "restart activated traffic without consent")
+        _ = try await reply(c,"snapshot")
+
+        // A login gateway can drop one request and redirect the next while
+        // Wi-Fi stays associated. Both observations mean no Internet access.
+        for (first, second, expected) in [("offline", "portal", WiFiProblem.portal),
+                                         ("portal", "offline", .portal), ("offline", "offline", .offline)] {
+            _ = try await reply(c, "proxy", ["on": true, "port": port])
+            try await wait("Wi-Fi associated listener") { c.proxyPort == port && isLocalPortListening(port) }
+            monitor.sync(c, changed: true)
+            response = first
+            monitor.qaProbe = { $0(["data": response]) }
+            monitor.qaTick()
+            try check(c.wifiPause == nil, "single Wi-Fi response paused the core")
+            response = second
+            monitor.qaTick()
+            try check(c.wifiPause?.problem == expected, "missed Wi-Fi pause for \(first) then \(second)")
+            try await wait("Wi-Fi release while associated") { c.wifiPause?.phase == .waiting && !c.ready }
+            try check(!isLocalPortListening(port), "login gateway still behind the proxy")
+            c.resumeAfterWiFi(restore: false)
+            try await wait("Wi-Fi return while associated") { c.ready && c.wifiPause == nil }
+        }
+
+        // A pending recovery must never be dropped simply to make login possible.
+        _ = try await reply(c, "proxy", ["on": true, "port": port])
+        try await wait("Wi-Fi residual listener") { c.proxyPort == port }
+        c.qaOverlayState = { frame in
+            frame["sysProxyRecovery"] = true
+            frame["sysProxyFailure"] = "proxy_residual"
+            frame["sysProxyResidualPort"] = port
+        }
+        _ = try await reply(c, "snapshot")
+        c.qaServiceRestoreOverride = { _, done in
+            done(["data": ["outcome": "residual", "port": port] as Fields])
+        }
+        let heldPID = c.qaChild
+        c.pauseForWiFi(.manual)
+        try await wait("Wi-Fi residual checked") { c.wifiPause?.phase != .releasing }
+        try check(c.wifiPause == nil && c.ready && c.qaChild == heldPID && c.canCleanStaleProxy && c.issueKind == .staleProxy &&
+                  isLocalPortListening(port), "unresolved system proxy lost its safety listener")
+        c.qaServiceRestoreOverride = nil
+        c.qaOverlayState = nil
+        _ = try await reply(c, "proxy", ["on": false])
+        _ = try await reply(c, "snapshot")
+
+        var dropped = c.state
+        dropped["event"] = "state"
+        dropped["tun"] = "utun9"
+        c.qaReceive(dropped)
+        monitor.sync(c)
+        monitor.qaTick()
+        dropped["tun"] = ""
+        dropped["tunFailure"] = "tun_no_path"
+        c.qaReceive(dropped)
+        monitor.qaLink = .absent
+        monitor.sync(c, changed: true)
+        monitor.qaTick()
+        monitor.qaTick()
+        try await wait("Wi-Fi after TUN revoked its own route") { c.wifiPause?.phase == .waiting }
+        try check(c.wifiPause?.tunnel == true && c.wifiPause?.systemProxy == false, "lost original TUN mode")
+        c.resumeAfterWiFi(restore: false)
+        try await wait("Wi-Fi return without takeover") { c.ready && c.wifiPause == nil }
+        monitor.qaLink = .wifi
+
+        for (tun, proxy, interrupted, success, restore) in [
+            (true, true, false, true, true), (true, false, false, true, true),
+            (false, true, false, true, true), (true, false, true, true, true),
+            (true, true, false, false, true), (true, true, false, true, false)
+        ] {
+            observed = []
+            var frame = c.state
+            frame["event"] = "state"
+            frame["tun"] = tun ? "utun9" : ""
+            frame["sysProxy"] = proxy
+            frame["sysProxyFailure"] = interrupted ? "proxy_interrupted" : ""
+            frame["vpn"] = ["phase":"otp"]
+            c.qaReceive(frame)
+            var starts = [String]()
+            c.qaStartTunnel = { done in
+                starts.append("tun")
+                if success { c.qaOverlayState = { $0["tun"] = "utun9" } }
+                done(success)
+            }
+            c.qaStartProxy = { starts.append("proxy") }
+            monitor.sync(c)
+            monitor.qaTick()
+            monitor.qaLink = .absent
+            monitor.sync(c, changed: true)
+            monitor.qaTick()
+            try check(c.wifiPause == nil, "brief loss of physical route should be tolerated")
+            monitor.qaTick()
+            try await wait("Wi-Fi no path") { c.wifiPause?.phase == .waiting }
+            try check(c.wifiPause?.problem == .offline && c.wifiPause?.vpn == true &&
+                      !c.isBusy && !c.networkActive && !c.ready && starts.isEmpty &&
+                      observed.contains("disconnect") && observed.contains("tun") == tun &&
+                      observed.contains("sysProxy") == proxy, "incomplete network pause \(observed)")
+            c.resumeAfterWiFi(restore: restore)
+            try await wait("Wi-Fi resume") { c.ready && c.wifiPause == nil }
+            _ = try await reply(c, "snapshot")
+            var expected = [String]()
+            if restore && tun { expected.append("tun") }
+            if restore && (proxy || interrupted) && (!tun || success) { expected.append("proxy") }
+            try check(starts == expected && !observed.contains("connect") && !observed.contains("code"),
+                      "unexpected restore actions \(starts), want \(expected)")
+            c.qaOverlayState = nil
+            monitor.qaLink = .wifi
+            _ = try await reply(c, "snapshot")
+        }
+        // The prior process has a five-second shutdown watchdog. It must
+        // never terminate a subsequent child launched within the same window.
+        let resumedPID = c.qaChild
+        try await settle(5250)
+        try check(c.ready && c.qaChild == resumedPID && kill(resumedPID, 0) == 0, "old shutdown timer terminated a new core")
+        _ = try await reply(c, "snapshot")
+        print("Offline · Wi-Fi login, offline pause, listener ownership, process exit and explicit resume passed")
+    }
+
     // MARK: - 回归验证 T01 & T02（P1 清理失败防断网 + P2 进入设置页保留清理入口）
     private static func allocateFreeLocalPort() throws -> Int {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -462,6 +657,7 @@ extension NativeChecks {
         defer {
             c.qaAuthorizeClean = nil
             c.qaRunCleaner = nil
+            c.qaLiveProxies = nil
             c.qaServiceRestoreOverride = nil
             c.qaOverlayState = nil
             c.clearMessages()
@@ -517,14 +713,32 @@ extension NativeChecks {
         try check(c.staleProxyPort == 0 && !c.canCleanStaleProxy && !c.hasServiceProxyRecovery && c.issue.isEmpty && c.issueKind == .none,
                   "T02 recovery completion must clear warning and cleanup entry: port=\(c.staleProxyPort) issue=\(c.issue)")
 
-        // 普通历史无人监听残留：保留原有清理入口且弹窗准确描述为「无人监听」。
+        // 确认弹窗不能仅凭缺少本进程的监听，就断言端口一定空闲。
         let deadHistoryPort = try allocateFreeLocalPort()
         c.staleProxyPort = deadHistoryPort
         try check(!c.hasLiveResidualListener && c.canCleanStaleProxy &&
-                  c.cleanStaleProxyConfirmationText.contains("无人监听") &&
+                  c.cleanStaleProxyConfirmationText.contains("仅在确认端口无人监听") &&
                   c.cleanStaleProxyConfirmationText.contains("127.0.0.1:\(deadHistoryPort)"),
                   "T02 dead history residual must retain 无人监听 wording and cleanup entry")
         c.staleProxyPort = 0
+
+        var interrupted = makeStateFrame(proxy: "", recovery: false, failure: "proxy_interrupted", residualPort: 0)
+        interrupted["tun"] = "utun99"
+        c.qaReceive(interrupted)
+        try check(c.tun && !c.systemProxy && c.issueKind == .proxyInterrupted && !c.issue.contains("签名"),
+                  "T02 proxy interruption while TUN is running must be retryable")
+        var active = interrupted
+        active["sysProxy"] = true
+        active["sysProxyFailure"] = ""
+        c.qaReceive(active)
+        try check(c.issue.isEmpty && c.systemProxy, "T02 stale interruption after proxy reconnect")
+        c.qaReceive(interrupted)
+        c.issue = "其他操作错误"
+        c.qaReceive(active)
+        try check(c.issue == "其他操作错误", "T02 reconnect erased unrelated issue")
+        active["tun"] = ""
+        active["sysProxy"] = false
+        c.qaReceive(active)
 
         // ── T01：手动清理失败/无实际变更/复核异常后的真实联网保护（表驱动覆盖 A–G 及原端口被占） ──
         struct CleanCase {
@@ -549,7 +763,7 @@ extension NativeChecks {
             let expectIssueContains: String
         }
 
-        let cases: [CleanCase] = [
+        var cases: [CleanCase] = [
             // A：后台重启 residual + 保活监听，清理成功并确认持久化与运行态均清除。
             CleanCase(id: "A-clean-success", serviceRecovery: true, startListener: true,
                       initialCommitted: true, initialLive: true, authSucceeds: true,
@@ -624,6 +838,25 @@ extension NativeChecks {
                       expectIssueKind: .staleProxy, expectIssueContains: "已被占用"),
         ]
 
+        for id in ["global", "scoped", "unreadable"] {
+            cases.append(CleanCase(id: id, serviceRecovery: false, startListener: false,
+                      initialCommitted: false, initialLive: true, authSucceeds: true,
+                      cleanerCode: "off", cleanerClearsCommitted: false, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: false, expectLiveProxyAfter: true, expectRecoveryAfter: false,
+                      expectStalePortKept: true, expectCanCleanAfter: true, expectRecoveredNotice: false,
+                      expectIssueKind: .staleProxy, expectIssueContains: "尚未确认"))
+        }
+        let errors = ["proxy_recovery", "proxy_journal", "proxy_transport"]
+        for code in errors {
+            cases.append(CleanCase(id: code, serviceRecovery: true, startListener: true,
+                      initialCommitted: true, initialLive: true, authSucceeds: true,
+                      cleanerCode: "off", cleanerClearsCommitted: true, cleanerClearsLive: false,
+                      recheckUnconfirmed: false, occupyPortDuringClean: false,
+                      expectListeningAfter: true, expectLiveProxyAfter: true, expectRecoveryAfter: true,
+                      expectStalePortKept: false, expectCanCleanAfter: false, expectRecoveredNotice: false,
+                      expectIssueKind: .proxyRecovery, expectIssueContains: "本地监听"))
+        }
         for tc in cases {
             if !c.proxy.isEmpty {
                 _ = try await reply(c, "proxy", ["on": false])
@@ -673,6 +906,12 @@ extension NativeChecks {
                 if tc.authSucceeds { return "qa-auth-token" }
                 throw Vault.Issue.access
             }
+            c.qaLiveProxies = {
+                if tc.id == "unreadable" { return nil }
+                let record: Fields = ["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": port]
+                if tc.id == "scoped" { return ["__SCOPED__": ["en0": record]] }
+                return simLive ? record : [:]
+            }
             c.qaRunCleaner = { cleanPort, done in
                 cleanerCalls += 1
                 cleanerSawDeadPort = (cleanPort == port) && !isLocalPortListening(cleanPort)
@@ -687,6 +926,13 @@ extension NativeChecks {
                 recheckCalls += 1
                 // M03 关键断言点：复核刚触发、尚无权威结果时，绝不能已经提前写入「网络已恢复」等成功提示！
                 noticeBeforeRecheckDone = c.notice
+                if errors.contains(tc.id) {
+                    // 先收到失败回复，旧的 residual 仍在 Core.state。本地监听的恢复会触发下一帧。
+                    simFailure = tc.id
+                    simResidualPort = 0
+                    done(["event": "response", "op": "sysProxy", "error": tc.id])
+                    return
+                }
                 let outcome: String
                 var data: Fields = [:]
                 if tc.recheckUnconfirmed {
@@ -721,7 +967,8 @@ extension NativeChecks {
             }
 
             var finished = false
-            c.proxyReleased = { finished = true }
+            var completionIssue = ""
+            c.proxyReleased = { completionIssue = c.issue; finished = true }
             c.cleanStaleProxy()
             try await wait("\(tc.id) cleanStaleProxy completed") { finished && !c.proxyChanging }
 
@@ -738,6 +985,10 @@ extension NativeChecks {
             }
             if tc.occupyPortDuringClean {
                 try check(c.proxy.isEmpty, "T01(\(tc.id)): occupied original port must not open random port, got \(c.proxy)")
+                try check(occupiedFD >= 0 && isLocalPortListening(port) &&
+                          c.cleanStaleProxyConfirmationText.contains("仅在确认端口无人监听") &&
+                          !c.cleanStaleProxyConfirmationText.contains("指向无人监听端口"),
+                          "T01 occupied port must not be reported as dead")
             } else if tc.expectListeningAfter {
                 try check(c.proxyPort == port && isLocalPortListening(port),
                           "T01/M01/M02(\(tc.id)): expected exact original port \(port) listening, got proxy=\(c.proxy) tcp=\(isLocalPortListening(port))")
@@ -753,13 +1004,27 @@ extension NativeChecks {
             try check(c.canCleanStaleProxy == tc.expectCanCleanAfter,
                       "T01(\(tc.id)): canCleanStaleProxy mismatch: got=\(c.canCleanStaleProxy) want=\(tc.expectCanCleanAfter)")
             if tc.expectRecoveredNotice {
-                try check(c.notice.contains("网络已恢复") && c.issue.isEmpty && c.issueKind == .none,
+                try check(c.notice == "已清理失效的系统代理残留。" && c.issue.isEmpty && c.issueKind == .none,
                           "T01(\(tc.id)): expected clean recovery notice, got notice=\(c.notice) issue=\(c.issue)")
             } else {
-                try check(!c.notice.contains("网络已恢复") && !c.notice.contains("已恢复"),
+                try check(c.notice.isEmpty,
                           "T01/M03(\(tc.id)): must not claim recovery succeeded: notice=\(c.notice)")
                 try check(c.issueKind == tc.expectIssueKind && c.issue.contains(tc.expectIssueContains),
                           "T01(\(tc.id)): issue mismatch: kind=\(c.issueKind) issue=\(c.issue)")
+            }
+            if errors.contains(tc.id) {
+                try check(completionIssue.contains("已恢复本地监听") && !completionIssue.contains("监听已停止") &&
+                          !completionIssue.contains("清理代理残留"), "T01(\(tc.id)): contradictory completion \(completionIssue)")
+                try check(!c.issue.contains("监听已停止") && !c.issue.contains("清理代理残留") &&
+                          (c.issue.contains("已恢复本地监听") || c.issue.contains("已保留本地监听")) &&
+                          c.canRetryProxyRecovery, "T01(\(tc.id)): stale recheck message \(c.issue)")
+            }
+            if tc.id == "scoped" || tc.id == "unreadable" {
+                c.detectStaleLocalProxy()
+                try check(c.staleProxyPort == port && c.canCleanStaleProxy, "T01 historical entry lost on reactivation")
+                c.qaLiveProxies = { [:] }
+                c.detectStaleLocalProxy()
+                try check(c.staleProxyPort == 0 && c.issue.isEmpty, "T01 verified clean state did not remove the warning")
             }
 
             // 对场景 B 额外验证：连续重复执行恢复操作仍返回 residual 且原监听继续保活；待真正清掉运行态后再重试则彻底释放！

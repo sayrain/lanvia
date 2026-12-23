@@ -149,18 +149,25 @@ try{
  await send('Page.navigate',{url:pathToFileURL(resolve('docs/gallery/index.html')).href+'#otp-input'})
  await until('document.readyState==="complete" && document.querySelectorAll("figure img").length===2')
  await check('document.querySelector("#title").textContent.includes("正在输入")')
- await check(`[...document.querySelectorAll("figure img")].every(x=>x.naturalWidth===512&&x.naturalHeight===274)`)
+ // Native AuthenticationForm.swift sets the manual OTP content size at 100%.
+ const otpWidth=392, otpHeight=436
+ const checkOTPSize=async level=>{
+  const width=Math.ceil(otpWidth*level/100),height=Math.ceil(otpHeight*level/100)
+  await check(`(async()=>{const images=[...document.querySelectorAll("figure img")];await Promise.all(images.map(i=>i.decode()));return images.length===2&&images.every(i=>i.naturalWidth===${width}&&i.naturalHeight===${height})})()`)
+ }
+ await checkOTPSize(100)
  await shot('gallery')
  await click('#dark')
  await check('document.querySelectorAll("figure").length===1 && document.querySelector("figure img").src.endsWith("dark-otp-input.png")')
  await click('#both')
+ await checkOTPSize(100)
  await click('#next')
  await check('document.querySelector("#title").textContent.includes("重试")')
+ await checkOTPSize(100)
  for(const level of [90,80]){
-  const width=Math.ceil(512*level/100),height=Math.ceil(274*level/100)
   await click('#next')
   await check(`document.querySelector("#title").textContent.includes("${level}%")`)
-  await check(`(async()=>{const images=[...document.querySelectorAll("figure img")];await Promise.all(images.map(i=>i.decode()));return images.length===2&&images.every(i=>i.naturalWidth===${width}&&i.naturalHeight===${height})})()`)
+  await checkOTPSize(level)
  }
  await click('#actual')
  await check('document.querySelector("#figures").classList.contains("original")')

@@ -523,9 +523,11 @@ enum Message {
         case "proxy_recovery", "proxy_journal": return "系统代理恢复尚未完成。请再次关闭系统代理或在「设置」中点击「重试恢复…」。"
         case "proxy_residual": return "后台网络服务已无待恢复记录，但当前系统代理仍指向本机端口（未自动覆盖）。请点「清理代理残留…」或核对系统网络代理设置。"
         case "proxy_unconfirmed": return "后台网络服务已无待恢复记录，暂无法确认当前系统代理是否已恢复。请点「重试恢复…」再次核查或核对系统网络代理设置。"
-        case "proxy_changed": return "网络或系统代理已变化。Lanvia 已停止接管，保留其他应用的修改。"
+        case "proxy_changed": return "系统代理设置已变化。Lanvia 已停止管理系统代理，保留其他应用的修改。"
+        case "proxy_component": return "无法启动系统代理组件。请检查应用是否完整，必要时重新安装。"
         case "proxy_cancelled": return "本次系统代理开启请求已取消。"
-        case "proxy_failed", "proxy_transport": return "系统代理组件未正常完成。请检查签名和待恢复设置。"
+        case "proxy_interrupted": return "系统代理连接已中断。请先确认网络可用，再重新开启系统代理。"
+        case "proxy_failed", "proxy_transport": return "系统代理操作未完成。请检查网络连接后重试。"
         case "port": return "端口不可用，请更改监听端口。"
         case "loop": return "连接将形成代理回环，已阻止。"
         case "unavailable": return "出口或本地端口不可用，请检查选择及占用情况。"
@@ -613,6 +615,7 @@ final class Core: ObservableObject {
         case none
         case proxyRecovery
         case staleProxy
+        case proxyInterrupted
     }
     @Published var notice = ""
     @Published var issue = "" {
@@ -621,6 +624,7 @@ final class Core: ObservableObject {
     private(set) var issueKind: IssueKind = .none
     @Published var ready = false
     @Published var systemProxy = false
+    @Published var wifiPause: WiFiPause?
     @Published var proxyChanging = false
     @Published var staleProxyPort = 0
     @Published var certificateTrusted = true
@@ -679,8 +683,8 @@ final class Core: ObservableObject {
     // 单次会话复用系统网络偏好授权，供未安装系统级后台网络服务时的系统代理兜底路径使用。
     var networkGrant: TunnelGrant?
     private var cachedMaster: String?
-    private let wire = Wire()
-    private let process = Process()
+    private var wire = Wire()
+    private var process = Process()
     #if LANVIA_QA
     var qaChild:pid_t { process.processIdentifier }
     var qaDenyStorage=false
@@ -689,13 +693,17 @@ final class Core: ObservableObject {
     var qaAfterResponse: ((Fields) -> Void)?
     var qaAuthorizeClean: (() throws -> String)?
     var qaRunCleaner: ((Int, @escaping (String) -> Void) -> Void)?
+    var qaLiveProxies: (() -> Fields?)?
     var qaServiceRestoreOverride: ((Fields, @escaping (Fields) -> Void) -> Void)?
+    var qaStartProxy: (() -> Void)?
+    var qaStartTunnel: ((@escaping (Bool) -> Void) -> Void)?
     var qaOverlayState: ((inout Fields) -> Void)?
     func qaReceive(_ frame: Fields) { receive(frame) }
     #endif
     private var completions: [String: (Fields) -> Void] = [:]
     private var draining = false
     private var stopping = false
+    var shuttingDown: Bool { draining || stopping }
     private var completion: (() -> Void)?
     var updated: (() -> Void)?
     var changedTraffic: (() -> Void)?
@@ -747,7 +755,7 @@ final class Core: ObservableObject {
         if hasLiveResidualListener {
             return "系统代理仍指向 Lanvia 本地保活端口（127.0.0.1:\(staleProxyPort)）。继续清理将先暂停该本地监听，仅移除指向该端口的系统代理设置；若清理未完成将自动恢复该端口监听以防断网。"
         }
-        return "清理网卡上指向无人监听端口（127.0.0.1:\(staleProxyPort)）的系统代理残留？仅移除该失效端口的代理设置。"
+        return "检查指向 127.0.0.1:\(staleProxyPort) 的系统代理？仅在确认端口无人监听后才会清理，其他应用正在使用的端口会保留。"
     }
     var nodes: [Fields] { index.nodes }
     var groups: [Fields] { index.groups }
@@ -802,7 +810,7 @@ final class Core: ObservableObject {
         )
     }
     var readyToRestart:Bool {
-        ready && !stopping && !draining && !certificateInstalling && completions.isEmpty && !recovery && !needsProxyRecovery &&
+        ready && wifiPause == nil && !stopping && !draining && !certificateInstalling && completions.isEmpty && !recovery && !needsProxyRecovery &&
         !isBusy && busyJobs.isEmpty && !tun && !tunChanging && !systemProxy &&
         !proxyChanging && !state.bool("sysProxy") && !state.bool("sysProxyChanging") &&
         proxyGuard==nil && proxy.isEmpty && traffic.number("active")==0
@@ -820,7 +828,7 @@ final class Core: ObservableObject {
         }
     }
     func launch() {
-        guard let binary = try? Component.core.verifiedURL() else {issue=Message.text("core");updates.failedToStart();return}
+        guard let binary = try? Component.core.verifiedURL() else {launchFailed();return}
         process.executableURL = binary
         process.arguments = ["--stdio"]
         #if LANVIA_QA
@@ -831,25 +839,47 @@ final class Core: ObservableObject {
         process.standardInput = wire.input
         process.standardOutput = wire.output
         process.standardError = FileHandle.nullDevice
-        process.terminationHandler = { [weak self] _ in
-            Task { @MainActor in self?.ended() }
+        process.terminationHandler = { [weak self] child in
+            Task { @MainActor in
+                guard let self, self.process === child else { return }
+                self.ended()
+            }
         }
         do {
             try process.run()
-            wire.receive { [weak self] frame in
-                DispatchQueue.main.async { self?.receive(frame) }
+            wire.receive { [weak self, weak child = process] frame in
+                DispatchQueue.main.async {
+                    guard let self, self.process === child else { return }
+                    self.receive(frame)
+                }
             }
-        } catch {issue=Message.text("core");updates.failedToStart()}
+        } catch { launchFailed() }
+    }
+    private func launchFailed() {
+        issue = Message.text("core")
+        wifiPause?.phase = .waiting
+        updates.failedToStart()
+        updated?()
+    }
+    func relaunchAfterWiFi() {
+        guard wifiPause?.phase == .starting, !process.isRunning else { return }
+        stopping = false
+        process = Process()
+        wire = Wire()
+        launch()
     }
     private func ended() {
         if !ready && !stopping {updates.failedToStart()}
         releaseProxy()
         cachedMaster = nil
         ready = false
-        index = Directory()
+        let paused = stopping && wifiPause?.phase == .releasing
+        if !paused {
+            index = Directory()
+            state = [:]
+        }
         samples.removeAll()
         traffic = [:]
-        state = [:]
         completions.removeAll()
         requestingTunnel = false
         tunnelStep = ""
@@ -857,11 +887,27 @@ final class Core: ObservableObject {
         staleProxyPort = 0
         proxyChanging = false
         systemProxy = false
-        if !stopping { issue = Message.text("core"); updated?() }
-        completion?()
+        if !stopping {
+            if wifiPause?.phase == .starting {
+                wifiPause?.phase = .waiting
+                if issue.isEmpty { issue = Message.text("core") }
+            } else {
+                // An unexpected exit is not proof that the system proxy was released.
+                wifiPause = nil
+                issue = Message.text("core")
+            }
+            updated?()
+        }
+        let finished = completion
         completion = nil
+        finished?()
     }
     func stop(_ done: @escaping () -> Void) {
+        if stopping, process.isRunning {
+            let previous = completion
+            completion = { previous?(); done() }
+            return
+        }
         if proxyGuard != nil {
             releaseProxy { [weak self] in self?.stop(done) }
             return
@@ -899,8 +945,8 @@ final class Core: ObservableObject {
         completion = done
         send("quit")
         wire.finish()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            if let self, self.process.isRunning { self.process.terminate() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak child = process] in
+            if let child, child.isRunning { child.terminate() }
         }
     }
     func send(_ op: String, _ data: Fields = [:], then: ((Fields) -> Void)? = nil) {
@@ -973,7 +1019,10 @@ final class Core: ObservableObject {
                     args["key"] = key
                 }
                 send("initialize",args)
-            } catch { issue = Message.text("keychain") }
+            } catch {
+                issue = Message.text("keychain")
+                if wifiPause?.phase == .starting { wire.finish() }
+            }
             #endif
         case "state":
             #if LANVIA_QA
@@ -996,45 +1045,26 @@ final class Core: ObservableObject {
             let nextServiceRecovery = f.bool("sysProxyRecovery")
             let prevServiceRecovery = state.bool("sysProxyRecovery")
             let nextResidualPort = f.number("sysProxyResidualPort")
-            if nextServiceRecovery && nextProxyFailure == "proxy_residual" {
-                if (1024...65535).contains(nextResidualPort) {
-                    staleProxyPort = nextResidualPort
-                }
-                if nextProxyFailure != prevProxyFailure || !prevServiceRecovery {
-                    if (1024...65535).contains(nextResidualPort) {
-                        setIssue(
-                            Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure, residualPort: nextResidualPort),
-                            kind: .staleProxy
-                        )
-                    } else {
-                        setIssue(
-                            Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure),
-                            kind: .proxyRecovery
-                        )
-                    }
-                }
-            } else if nextServiceRecovery && nextProxyFailure == "proxy_unconfirmed" {
-                if staleProxyPort != 0 { staleProxyPort = 0 }
-                if nextProxyFailure != prevProxyFailure || !prevServiceRecovery {
+            if nextServiceRecovery {
+                let residual = nextProxyFailure == "proxy_residual" && (1024...65535).contains(nextResidualPort)
+                let port = residual ? nextResidualPort : 0
+                if staleProxyPort != port { staleProxyPort = port }
+                if !prevServiceRecovery || nextProxyFailure != prevProxyFailure || serviceResidualPort != staleProxyPort {
                     setIssue(
-                        Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure),
-                        kind: .proxyRecovery
+                        Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure, residualPort: staleProxyPort),
+                        kind: residual ? .staleProxy : .proxyRecovery
                     )
                 }
             } else if !nextProxyFailure.isEmpty && nextProxyFailure != prevProxyFailure {
-                if nextProxyFailure == "proxy_recovery" || nextProxyFailure == "proxy_journal" {
-                    setIssue(
-                        Self.proxyRecoveryText(serviceRecovery: true, hasJournal: hasRecovery, liveProxy: f.string("proxy"), failureCode: nextProxyFailure),
-                        kind: .proxyRecovery
-                    )
-                } else {
-                    issue = Message.text(nextProxyFailure)
-                }
+                reportProxyFailure(nextProxyFailure)
             }
             if proxyGuard == nil {
                 systemProxy = f.bool("sysProxy")
             }
             if !nextServiceRecovery && !hasRecovery {
+                if systemProxy || (nextProxyFailure.isEmpty && !prevProxyFailure.isEmpty) {
+                    clearIssue(of: .proxyInterrupted)
+                }
                 clearIssue(of: .proxyRecovery)
                 if prevServiceRecovery || prevProxyFailure == "proxy_residual" {
                     clearIssue(of: .staleProxy)
@@ -1046,10 +1076,11 @@ final class Core: ObservableObject {
             state = f
             if !ready { ready = true }
             if first {
-                if needsProxyRecovery { setIssue(proxyRecoveryMessage, kind: .proxyRecovery) }
+                if needsProxyRecovery && !nextServiceRecovery { setIssue(proxyRecoveryMessage, kind: .proxyRecovery) }
                 if f.bool("recovered") { issue = Message.text("review_recovery") }
                 inspectService(probeHealth: true)
                 firstState?()
+                if wifiPause?.phase == .starting { restoreAfterWiFi() }
             }
             if !proxy.isEmpty { proxyGuardSawListener = true }
             if proxy.isEmpty && proxyGuard != nil && !proxyChanging && proxyGuardSawListener { releaseProxy() }
@@ -1076,7 +1107,8 @@ final class Core: ObservableObject {
         case "response":
             // 验证码输入、重发、后台服务健康探测及系统代理自动降级类错误由各自回调处理，不覆盖主窗口全局错误条。
             let op = f.string("op")
-            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" {
+            if op == "initialize", !f.string("error").isEmpty, wifiPause?.phase == .starting { wire.finish() }
+            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" && op != "wifiCheck" {
                 issue = Message.text(f.string("error"))
             }
             let handler = completions.removeValue(forKey:f.string("ticket"))

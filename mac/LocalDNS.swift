@@ -41,6 +41,7 @@ struct LocalDNS:Equatable {
 
 @MainActor
 final class LocalDNSMonitor {
+    var pathChanged: (() -> Void)?
     private var store:SCDynamicStore?
     private var last=LocalDNS()
     private weak var core:Core?
@@ -50,7 +51,8 @@ final class LocalDNSMonitor {
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         var context=SCDynamicStoreContext(version:0,info:Unmanaged.passUnretained(self).toOpaque(),retain:nil,release:nil,copyDescription:nil)
         let keys=["State:/Network/Global/IPv4","State:/Network/Global/IPv6"]
-        let patterns=["State:/Network/Service/[^/]+/DNS","Setup:/Network/Service/[^/]+/DNS"]
+        let patterns=["State:/Network/Service/[^/]+/DNS","Setup:/Network/Service/[^/]+/DNS",
+                      "State:/Network/Interface/en[0-9]+/(IPv4|IPv6|Link)$"]
         guard let s=SCDynamicStoreCreate(nil,"Lanvia local DNS" as CFString,{_,_,raw in
             guard let raw else {return}
             MainActor.assumeIsolated {Unmanaged<LocalDNSMonitor>.fromOpaque(raw).takeUnretainedValue().refresh()}
@@ -59,11 +61,12 @@ final class LocalDNSMonitor {
         store=s
         #endif
     }
-    func refresh() {
+    func refresh(force: Bool = false) {
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         guard let core, core.ready else {return}
+        pathChanged?()
         let dns=LocalDNS.read { SCDynamicStoreCopyValue(nil,$0 as CFString) as? Fields ?? [:] }
-        guard dns != last else {return}
+        guard dns != last || force && dns != LocalDNS() else {return}
         last=dns
         core.send("localDNS",["localDNS":dns.fields])
         #endif
@@ -72,5 +75,6 @@ final class LocalDNSMonitor {
         if let store {SCDynamicStoreSetDispatchQueue(store,nil)}
         store=nil
         core=nil
+        last=LocalDNS()
     }
 }

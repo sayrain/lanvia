@@ -752,7 +752,7 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, root string) {
 			if err != deferred {
 				e.reply(c, err, value)
 			}
-			if !slices.Contains([]string{"snapshot", "watch", "view", "rules", "rulePage", "reviewTLS", "previewExceptions", "reviewExceptionChanges", "export", "match", "close", "logs", "restorePreview", "diagnose", "previewRules", "previewFile", "invalid"}, c.Op) {
+			if !slices.Contains([]string{"wifiCheck", "snapshot", "watch", "view", "rules", "rulePage", "reviewTLS", "previewExceptions", "reviewExceptionChanges", "export", "match", "close", "logs", "restorePreview", "diagnose", "previewRules", "previewFile", "invalid"}, c.Op) {
 				e.status()
 			}
 		case <-pathChanged:

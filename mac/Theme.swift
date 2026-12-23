@@ -432,6 +432,9 @@ struct IssueStrip:View {
                     Button("清理代理残留…"){confirmCleanStale = true}
                         .buttonStyle(PrimaryButtonStyle(compact:true))
                         .disabled(!core.canCleanStaleProxy)
+                } else if core.issueKind == .proxyInterrupted && !core.systemProxy && !core.needsProxyRecovery {
+                    Button("重试系统代理"){core.setSystemProxy(true)}
+                        .disabled(!core.canToggleNetwork)
                 } else if needsCertTrust {
                     Button("安装签名证书…"){core.installCodeSigningCertificate()}
                         .buttonStyle(PrimaryButtonStyle(compact:true))

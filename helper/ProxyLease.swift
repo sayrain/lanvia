@@ -359,9 +359,14 @@ struct ProxyTransactionController {
 
     func stillActive(_ lease: ProxyLease) -> Bool {
         store.synchronize()
-        guard let actual = try? store.primaryService(), actual == lease.service,
-              store.serviceEnabled(actual),
-              let cur = try? store.currentConfiguration(actual) else { return false }
+        do {
+            guard try store.primaryService() == lease.service else { return false }
+        } catch ProxyIssue.inactive {
+            // The primary service can disappear briefly during DHCP or a
+            // Wi-Fi handoff. Keep only an intact, enabled lease during that gap.
+        } catch { return false }
+        guard store.serviceEnabled(lease.service),
+              let cur = try? store.currentConfiguration(lease.service) else { return false }
         return lease.intact(cur)
     }
 }

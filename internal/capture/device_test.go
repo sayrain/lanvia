@@ -271,6 +271,17 @@ func TestOriginalDNSRouteFailure(t *testing.T) {
 			if !Synthetic(addr) || dns.Load() != 0 || other.Load() != 0 {
 				t.Fatal("DNS preview reached physical path")
 			}
+			if scenario == "unreachable" {
+				if _, err := s.ProbeNetwork().Lookup(context.Background(), "captive.apple.com"); err == nil || dns.Load() == 0 {
+					t.Fatal("probe did not use the failing physical DNS")
+				}
+				select {
+				case <-s.UplinkLost():
+					t.Fatal("one Wi-Fi probe tore down the tunnel before confirmation")
+				default:
+				}
+				dns.Store(0)
+			}
 			fail := scenario != "normal" && scenario != "one-bad-dns"
 			exercise(t, d.peer, "tcp", addr, 443, fail)
 			if dns.Load() == 0 || (other.Load() == 0) != fail {

@@ -1,6 +1,11 @@
 # Lanvia（岚渡）发布前检查
 
-0.12.0 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 正式证书签名版本。已升级至 0.10.3–0.10.9 的设备可直接自动更新至本版（更早版本请先手动下载 DMG 安装）。本版在 0.10.9 视觉重构基础上，重点完成系统代理五态恢复与手动清理防断网闭环、企业 VPN 无验证码与重新认证凭据保护加固、WireGuard 导入校验、分流防泄漏加固与跨语言回归测试体系建设，尚未完成 Apple Developer ID 公证。请将下载完整性、更新链验证与发布者身份分开核对。
+0.12.1（构建 24）是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 修复版。重点核对 Wi-Fi 登录与断网期间的代理释放、保留监听和手动恢复。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+
+## v0.12.1 本地验证
+
+- 对照[本机记录](TEST-REPORT.md)检查原生回归测试、应用签名、更新包与安装镜像。
+- 对照[Wi-Fi 现场验收步骤](DEVELOPMENT.md#wi-fi-登录与断网)核实真实认证网络和系统弹窗。隔离测试使用模拟网关，不覆盖实际网卡配置。
 
 ## v0.12.0 已核对的本地项目
 

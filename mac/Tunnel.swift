@@ -396,8 +396,11 @@ extension Core {
         #endif
     }
 
-    func toggleTunnel(_ enabled:Bool,navigation:Navigation?=nil) {
+    func toggleTunnel(_ enabled:Bool,navigation:Navigation?=nil, onStarted: ((Bool) -> Void)? = nil) {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
+        #if LANVIA_QA
+        if enabled, let qaStartTunnel, let onStarted { qaStartTunnel(onStarted); return }
+        #endif
         issue = Message.text("tun_unavailable")
         #else
         guard ready,!tunChanging,!proxyChanging,!networkServiceChanging else {issue=Message.text("busy");return}
@@ -439,6 +442,7 @@ extension Core {
             self.send("tun",["on":true,"digest":Component.network.digest]) { [weak self] r in
                 if let code=r["error"] as? String,code.hasPrefix("tun_"){self?.reportTunnelFailure(code)}
                 self?.finishTunnelRequest()
+                onStarted?(r["error"] == nil)
             }
         }
         #endif

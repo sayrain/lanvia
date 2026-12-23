@@ -24,25 +24,26 @@ var idPattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 const Schema = 2
 
 type Preferences struct {
-	Zoom       int    `json:"zoom,omitempty"`
-	Scope      string `json:"scope,omitempty"`
-	Space      int    `json:"space,omitempty"`
-	Days       int    `json:"days"`
-	Logs       int    `json:"logs"`
-	History    bool   `json:"history"`
-	Port       int    `json:"port"`
-	Alerts     bool   `json:"alerts"`
-	HideDock   bool   `json:"hideDock,omitempty"`
-	HideMenu   bool   `json:"hideMenu,omitempty"`
-	ShowRate   bool   `json:"showRate,omitempty"`
-	ShowVPN      bool   `json:"showVPN,omitempty"`
-	Hotkey       bool   `json:"hotkey,omitempty"`
-	Appearance   string `json:"appearance,omitempty"`
-	ProbeMode    string `json:"probeMode,omitempty"`
-	AutoTakeover bool   `json:"autoTakeover,omitempty"`
-	ClassicMenu  bool   `json:"classicMenu,omitempty"`
-	PopoverMenu  bool   `json:"popoverMenu,omitempty"`
-	ProxyIPv6    bool   `json:"proxyIPv6,omitempty"`
+	Zoom             int    `json:"zoom,omitempty"`
+	Scope            string `json:"scope,omitempty"`
+	Space            int    `json:"space,omitempty"`
+	Days             int    `json:"days"`
+	Logs             int    `json:"logs"`
+	History          bool   `json:"history"`
+	Port             int    `json:"port"`
+	Alerts           bool   `json:"alerts"`
+	HideDock         bool   `json:"hideDock,omitempty"`
+	HideMenu         bool   `json:"hideMenu,omitempty"`
+	ShowRate         bool   `json:"showRate,omitempty"`
+	ShowVPN          bool   `json:"showVPN,omitempty"`
+	Hotkey           bool   `json:"hotkey,omitempty"`
+	Appearance       string `json:"appearance,omitempty"`
+	ProbeMode        string `json:"probeMode,omitempty"`
+	AutoTakeover     bool   `json:"autoTakeover,omitempty"`
+	DisableWiFiCheck bool   `json:"disableWiFiCheck,omitempty"`
+	ClassicMenu      bool   `json:"classicMenu,omitempty"`
+	PopoverMenu      bool   `json:"popoverMenu,omitempty"`
+	ProxyIPv6        bool   `json:"proxyIPv6,omitempty"`
 }
 type Document struct {
 	Schema      int               `json:"schema"`

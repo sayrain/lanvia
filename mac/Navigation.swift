@@ -75,6 +75,11 @@ final class Navigation:ObservableObject {
         }
     }
     @Published var focusSignal = 0
+    @Published var confirmWiFiLogin = false
+    func requestWiFiLogin() {
+        show(.overview)
+        confirmWiFiLogin = true
+    }
     @Published var selectedFeed = ""
     @Published var selectedGroup = ""
     var pendingNode = ""

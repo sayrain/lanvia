@@ -169,7 +169,9 @@ final class NetworkSettings: ProxyConfigStore {
         guard Self.isDeadLocalPort(port) else { throw ProxyIssue.conflict }
         try lock()
         defer { SCPreferencesUnlock(prefs) }
-        guard let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService] else { return }
+        // Authorization can take time. The port may now belong to another app.
+        guard Self.isDeadLocalPort(port) else { throw ProxyIssue.conflict }
+        guard let services = SCNetworkServiceCopyAll(prefs) as? [SCNetworkService] else { throw ProxyIssue.failed }
         var dirty = false
         for svc in services where SCNetworkServiceGetEnabled(svc) {
             guard let proto = SCNetworkServiceCopyProtocol(svc, kSCNetworkProtocolTypeProxies),
@@ -197,9 +199,10 @@ final class NetworkSettings: ProxyConfigStore {
                 if let list = next["ExceptionsList"] as? [String], list == ProxyLease.defaultExceptions {
                     next.removeValue(forKey: "ExceptionsList")
                 }
-                if SCNetworkProtocolSetConfiguration(proto, next.isEmpty ? nil : next as CFDictionary) {
-                    dirty = true
+                guard SCNetworkProtocolSetConfiguration(proto, next.isEmpty ? nil : next as CFDictionary) else {
+                    throw ProxyIssue.permission
                 }
+                dirty = true
             }
         }
         if dirty {

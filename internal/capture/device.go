@@ -395,6 +395,11 @@ func Prepare(d Device, router *forward.Router, names *Names, owner LookupProcess
 }
 func (s *Session) Name() string                { return s.device.Name() }
 func (s *Session) UplinkLost() <-chan struct{} { return s.uplink }
+
+// ProbeNetwork uses the physical DNS and interface without notifying the
+// tunnel's failure handler. A single failed probe must not end the session.
+func (s *Session) ProbeNetwork() catalog.Network { return s.physical.network() }
+
 func (s *Session) Network() catalog.Network {
 	p, signal := s.physical, s.uplink
 	p.unreachable = func() {
