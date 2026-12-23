@@ -219,8 +219,14 @@ func (m *Manager) execute(ctx context.Context, a *attempt, p Profile, c Credenti
 	if err == nil && link != nil {
 		// Admit the exact resource set that will later become live.
 		info = link.Info()
-		info.Grants = make(map[Resource]bool, len(info.Resources))
-		for _, r := range info.Resources {
+		resources := info.Resources
+		info.Resources = make([]Resource, 0, len(resources))
+		info.Grants = make(map[Resource]bool, len(resources))
+		for _, r := range resources {
+			if info.Grants[r] {
+				continue
+			}
+			info.Resources = append(info.Resources, r)
 			info.Grants[r] = true
 		}
 		if m.BeforeConnect != nil {

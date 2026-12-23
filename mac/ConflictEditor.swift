@@ -86,22 +86,22 @@ struct ConflictEditor:View {
                 Text(removing ? "右侧为原策略的首选出口。移除前会结合其他例外重新预判。":"右侧为所选策略的首选出口。同条件的规则请手动判断。阻断、跨来源及非域名冲突仅供查看。")
                     .font(TypeScale.note.font).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
             }
-            if !core.issue.isEmpty && !changed {Hint(core.issue,true)}
+            if !core.sheetIssue.isEmpty && !changed {Hint(core.sheetIssue,true)}
             HStack {
-                if confirming {LinkButton("返回选择"){confirming=false}}
-                else if !selection.rows.isEmpty {LinkButton("清空选择"){selection=ConflictSelection()}}
+                if confirming {LinkButton("返回选择"){confirming=false}.disabled(pending)}
+                else if !selection.rows.isEmpty {LinkButton("清空选择"){selection=ConflictSelection()}.disabled(pending)}
                 Spacer()
                 Button("取消"){nav.dismiss()}.keyboardShortcut(.cancelAction)
                 Button(confirming ? "确认"+action : "预览变更…") {
                     if confirming {submit()} else {preview()}
-                }.buttonStyle(PrimaryButtonStyle()).disabled(changed || pending || selection.rows.isEmpty)
+                }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(changed || pending || selection.rows.isEmpty)
                     .accessibilityIdentifier("review-exceptions-next")
-            }.disabled(pending)
+            }
         }.formLayout().onAppear{restart()}
     }
 
     private func restart() {
-        core.issue=""
+        core.sheetIssue=""
         selection=ConflictSelection()
         generation=core.state.number("generation")
         confirming=false
@@ -130,7 +130,7 @@ struct ConflictEditor:View {
         core.persist(onFailure:{_ in pending=false}) {
             core.send(operation,request){reply in
                 pending=false
-                if reply.string("error")=="stale" {stale=true;core.issue="";return}
+                if reply.string("error")=="stale" {stale=true;core.sheetIssue="";return}
                 if reply["error"]==nil {
                     core.notice="已"+(removing ? "移除":"添加")+" \(reply.number("data")) 条本地例外。原订阅保持不变。"
                     nav.dismiss()
@@ -140,11 +140,11 @@ struct ConflictEditor:View {
     }
     private func preview() {
         guard !pending,!changed,!selection.rows.isEmpty else {return}
-        core.issue=""
+        core.sheetIssue=""
         pending=true
         core.send("reviewExceptionChanges",["name":operation,"ids":selection.ids,"generation":generation]) {reply in
             pending=false
-            if reply.string("error")=="stale" {stale=true;core.issue="";return}
+            if reply.string("error")=="stale" {stale=true;core.sheetIssue="";return}
             guard reply["error"]==nil else {return}
             let result=reply.object("data")
             guard result.number("generation")==generation, !result.string("digest").isEmpty,

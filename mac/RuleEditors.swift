@@ -16,13 +16,17 @@ struct ExitPicker:View {
             if let item { return isNode ? nodeDisplay(item) : item.label + " · " + core.name(item.string("feed")) }
             return core.name(selected)
         }()
-        ChoiceMenu("规则目标",selection:$selected,value:value) {
-            ForEach(["SELECTED","DIRECT","REJECT","VPN"],id:\.self){key in Text(core.name(key)).tag(key)}
+        Menu {
+            Picker("内置出口", selection: $selected) {
+                ForEach(["SELECTED","DIRECT","REJECT","VPN"],id:\.self){key in Text(core.name(key)).tag(key)}
+            }.pickerStyle(.inline).labelsHidden()
             if !core.groups.isEmpty {
                 Divider()
-                ForEach(core.groups,id:\.id){g in
-                    Text(g.label+" · "+core.name(g.string("feed"))).tag(g.id)
-                }
+                Picker("策略组", selection: $selected) {
+                    ForEach(core.groups,id:\.id){g in
+                        Text(g.label+" · "+core.name(g.string("feed"))).tag(g.id)
+                    }
+                }.pickerStyle(.inline).labelsHidden()
             }
             if !core.nodes.isEmpty {
                 Divider()
@@ -31,20 +35,27 @@ struct ExitPicker:View {
                         let feedNodes = core.index.enabledNodes[feed.id] ?? []
                         if !feedNodes.isEmpty {
                             Menu(feed.label + "（\(feedNodes.count)）") {
-                                ForEach(feedNodes, id: \.id) { n in
-                                    let f = RegionFlag.flag(region: n.string("region"), name: n.label)
-                                    Button(f.map { $0 + " " + RegionFlag.cleanTitle(n.label) } ?? n.label) { selected = n.id }
-                                }
+                                Picker(feed.label, selection: $selected) {
+                                    ForEach(feedNodes, id: \.id) { n in
+                                        let f = RegionFlag.flag(region: n.string("region"), name: n.label)
+                                        Text(f.map { $0 + " " + RegionFlag.cleanTitle(n.label) } ?? n.label).tag(n.id)
+                                    }
+                                }.pickerStyle(.inline).labelsHidden()
                             }
                         }
                     }
                 } else {
-                    ForEach(core.nodes,id:\.id){n in
-                        Text(nodeDisplay(n)).tag(n.id)
-                    }
+                    Picker("节点", selection: $selected) {
+                        ForEach(core.nodes,id:\.id){n in
+                            Text(nodeDisplay(n)).tag(n.id)
+                        }
+                    }.pickerStyle(.inline).labelsHidden()
                 }
             }
-        }
+        } label: { ChoiceLabel(value) }
+        .choiceStyle()
+        .accessibilityLabel("规则目标")
+        .accessibilityValue(value)
     }
 }
 struct RuleEditor:View {
@@ -124,14 +135,16 @@ struct RuleEditor:View {
             .padding(.horizontal,11).padding(.vertical,8)
             .background(Ink.blue.opacity(0.08),in:RoundedRectangle(cornerRadius:8,style:.continuous))
 
-            CollapsibleSection("优先级与高级选项",summary:"优先级 #\(position) · \(enabled ? "已启用" : "已停用")\(isIP && noResolve ? " · no-resolve" : "")",isExpanded:$showAdvanced) {
+            let parsedPos = Int(position.clean)
+            let validPos = parsedPos.map { (1...max(1,count)).contains($0) } ?? false
+            CollapsibleSection("优先级与高级选项",summary:(validPos ? "优先级 #\(position.clean)" : "优先级需为 1–\(max(1,count))") + " · \(enabled ? "已启用" : "已停用")\(isIP && noResolve ? " · no-resolve" : "")",isExpanded:$showAdvanced) {
                 Grid(alignment:.leading,horizontalSpacing:14,verticalSpacing:11) {
                     if isIP { GridRow { Text("域名解析").foregroundStyle(Ink.soft);Toggle("仅匹配已知 IP（no-resolve）",isOn:$noResolve) } }
                     GridRow {
                         Text("本地优先级").foregroundStyle(Ink.soft)
                         HStack {
                             TextField("1",text:$position).frame(width:76)
-                            Text("1 到 \(count) · 越小越优先").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                            Text("1 到 \(count) · 越小越优先").font(TypeScale.note.font).foregroundStyle(validPos ? Ink.soft : Ink.amber)
                             Spacer()
                             LinkButton("置顶"){position="1"}
                             LinkButton("置底"){position=String(count)}
@@ -140,13 +153,18 @@ struct RuleEditor:View {
                     GridRow {Text("规则状态").foregroundStyle(Ink.soft);Toggle("启用此规则",isOn:$enabled)}
                 }
             }
+            if !validPos {Hint("本地优先级请填写 1 到 \(max(1,count)) 之间的整数。",true)}
             if target=="VPN" {Hint("这条规则明确指定企业 VPN。断开时会阻断。希望断开后按原规则处理，请改在「公司网络范围」添加。",true)}
             if kind=="MATCH" {Hint("生效后，后面的普通规则将无法命中。",true)}
             if target=="SELECTED" && core.selected.isEmpty {Hint("还没有选择默认出口，命中后将阻断。",true)}
-            FormEnd("保存并生效",disabled:pending || !(1...max(1,count)).contains(Int(position) ?? 0) || (!geographic && kind != "MATCH" && kind != "NETWORK" && value.clean.isEmpty)) {save()}
+            FormEnd("保存并生效",disabled:pending || !validPos || (!geographic && kind != "MATCH" && kind != "NETWORK" && value.clean.isEmpty)) {save()}
         }.formLayout()
+        .onChange(of: kind) { oldKind, nextKind in
+            if oldKind == "NETWORK" && nextKind != "NETWORK" && (value == "tcp" || value == "udp") { value = "" }
+            else if (oldKind == "GEOSITE" || oldKind == "GEOIP") && nextKind != "GEOSITE" && nextKind != "GEOIP" && value == "CN" { value = "" }
+        }
         .onAppear {
-            core.issue=""
+            core.sheetIssue=""
             generation=core.state.number("generation")
             if !original.isEmpty {
                 kind=original.string("kind")
@@ -176,7 +194,7 @@ struct RuleEditor:View {
         let rule:Fields=["kind":kind,"value":normalizedValue,"target":target,"disabled":!enabled,"noResolve":isIP && noResolve]
         core.persist {
             pending=true
-            core.send("editRule",["generation":generation,"id":isNew ? "":original.id,"name":"save","position":Int(position) ?? 0,"rules":[rule]]){ r in
+            core.send("editRule",["generation":generation,"id":isNew ? "":original.id,"name":"save","position":Int(position.clean) ?? 0,"rules":[rule]]){ r in
                 pending=false
                 if r["error"]==nil {nav.dismiss();nav.rulesSource="local";core.notice="已保存本地规则。"}
             }
@@ -235,15 +253,16 @@ struct RoutingEditor:View {
                 if replace {confirm=true} else {apply()}
             }
         }.formLayout()
-        .onAppear{core.issue=""}
+        .onAppear{core.sheetIssue=""}
         .confirmationDialog("替换现有的 \(core.state.number("localCount")) 条本地规则？",isPresented:$confirm,titleVisibility:.visible) {
             Button("替换本地规则",role:.destructive){apply()}
+            Button("取消",role:.cancel){}
         }
     }
     func load(){
         do {
             guard let content=try LocalFile.read(limit:6*1024*1024) else {return}
-            preview=[:];mapping=[:];working=true;core.issue=""
+            preview=[:];mapping=[:];working=true;core.sheetIssue=""
             core.send("previewRules",["text":content]){ r in
                 working=false
                 preview=r.object("data")
@@ -252,7 +271,7 @@ struct RoutingEditor:View {
                     mapping[exit]=groups.count==1 ? groups[0].id:preview.object("defaults").string(exit)
                 }
             }
-        } catch {core.issue=Message.text("read")}
+        } catch {core.sheetIssue=Message.text("read")}
     }
     func apply(){
         core.persist {

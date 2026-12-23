@@ -7,6 +7,7 @@ import SwiftUI
 final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     let profile:Fields
     let action:String
+    let displayUsername:String
     var isToken:Bool { action=="code" }
     let delivered:Bool
     var codeLabel:String {delivered ? "验证码":"动态口令"}
@@ -37,9 +38,10 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     var cancel:(()->Void)?
     var resend:(()->Void)?
 
-    init(_ profile:Fields,action:String,password:String="",delivered:Bool=false) {
+    init(_ profile:Fields,action:String,password:String="",delivered:Bool=false,displayUsername:String="") {
         self.profile=profile
         self.action=action
+        self.displayUsername=displayUsername.clean
         self.delivered=delivered && action=="code"
         self.initialUsername=profile.string("username").clean
         self.prefilledSecret = (action != "code") && !password.isEmpty
@@ -141,6 +143,11 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
         message=reason
         validate()
     }
+    /// 验证码阶段展示当次实际提交的账号（不篡改保存的配置 profile），其余阶段展示网关上下文。
+    var tokenContextLabel: String {
+        let user = displayUsername.isEmpty ? profile.string("username") : displayUsername
+        return user.isEmpty ? profile.label : "\(profile.label) · \(user)"
+    }
     func clearSecrets() {
         prefilledSecret=false
         otpPreview=""
@@ -182,8 +189,7 @@ struct AuthenticationView:View {
     private var submitTitle:String {form.isToken ? "验证并连接":form.action=="test" ? "开始测试":"安全连接"}
     private var contextText:String {
         if form.isToken {
-            let user = form.profile.string("username")
-            return user.isEmpty ? form.profile.label : "\(form.profile.label) · \(user)"
+            return form.tokenContextLabel
         }
         let host = form.profile.string("gateway").replacingOccurrences(of: "https://", with: "")
         return host.isEmpty ? form.profile.label : "\(form.profile.label) · \(host)"
@@ -236,6 +242,10 @@ struct AuthenticationView:View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             form.secret.window?.makeFirstResponder(form.secret)
+                            if let editor = form.secret.currentEditor() {
+                                let end = form.secret.stringValue.utf16.count
+                                editor.selectedRange = NSRange(location: end, length: 0)
+                            }
                         }
                         Text("支持直接粘贴（⌘V），输入完成后按回车提交")
                             .font(TypeScale.caption.font).foregroundStyle(Ink.soft.opacity(0.85))
@@ -370,13 +380,26 @@ struct AuthenticationView:View {
                             .disabled(form.waiting || form.resending || form.resendCooldown > 0)
                     }
                     Text("·").foregroundStyle(Ink.soft.opacity(0.5))
+                    let cleanedCode = form.secret.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let fitsSixDigits = cleanedCode.count <= 6 && cleanedCode.allSatisfy(\.isNumber)
                     Button(form.freeformCode ? "切回 6 格输入" : "切换输入方式") {
+                        guard !form.freeformCode || fitsSixDigits else { return }
+                        if form.freeformCode {
+                            form.secret.stringValue = cleanedCode
+                            form.otpPreview = cleanedCode
+                        }
                         form.freeformCode.toggle()
                         form.secret.window?.makeFirstResponder(form.secret)
+                        if !form.freeformCode, let editor = form.secret.currentEditor() {
+                            let end = form.secret.stringValue.utf16.count
+                            editor.selectedRange = NSRange(location: end, length: 0)
+                        }
                     }
                     .buttonStyle(.plain)
                     .font(TypeScale.caption.font)
-                    .foregroundStyle(Ink.soft)
+                    .foregroundStyle((form.freeformCode && !fitsSixDigits) ? Ink.soft.opacity(0.45) : Ink.soft)
+                    .disabled(form.freeformCode && !fitsSixDigits)
+                    .help(form.freeformCode && !fitsSixDigits ? "当前输入超过 6 位或含非数字，清空或删减为 6 位数字后可切回 6 格输入" : "")
                 }
                 if !form.message.isEmpty {
                     HStack(spacing:5) {

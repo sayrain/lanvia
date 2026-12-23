@@ -123,7 +123,8 @@ enum QuickExitOptions {
 }
 
 struct RouteSummary:View {
-    var compact=false
+    let compact:Bool
+    let pad:CGFloat
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
     @ViewState private var exitSearchOpen=false
@@ -133,8 +134,7 @@ struct RouteSummary:View {
         let domestic = previews.dropFirst().first.map { RoutePreview($0, core: core) }
         let lan=previews.first{$0.string("example")=="lan"} ?? [:]
         let mode=Format.kind(core.mode)+"模式"
-        let pad:CGFloat = compact ? 11 : 14
-        VStack(alignment:.leading,spacing:compact ? 10 : 12) {
+        VStack(alignment:.leading,spacing:compact ? 7 : 10) {
             HStack(spacing:12) {
                 GroupTitle("四路网络协同",mode+(core.networkActive ? " · 正在接管流量":" · 尚未开启接管"))
                 Spacer(minLength:0)
@@ -143,7 +143,7 @@ struct RouteSummary:View {
                 LinkButton("实际连接",arrow:true){nav.connectionSearch="";nav.page = .connections}
             }
             // 2×2 四路 Bento 卡片矩阵：国外网站 / 国内网站 / 局域网 / 公司企业 VPN
-            LazyVGrid(columns:[GridItem(.flexible(),spacing:12),GridItem(.flexible(),spacing:12)],spacing:12) {
+            LazyVGrid(columns:[GridItem(.flexible(),spacing:12),GridItem(.flexible())],spacing:compact ? 8 : 10) {
                 if let international {
                     bentoRouteCard(international, pad: pad, allowQuickSwitch: true)
                 }
@@ -159,8 +159,9 @@ struct RouteSummary:View {
                 if !sameAsIntl {
                     HStack(spacing:10) {
                         Image(systemName:row.icon).font(.system(size:12,weight:.medium)).foregroundStyle(Ink.soft)
-                        Text("其余流量").font(TypeScale.name.font)
-                        Text(row.reason).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                        Text(row.title).font(TypeScale.name.font)
+                        Text(row.reason == row.title ? row.rule : row.reason)
+                            .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
                         Spacer(minLength:6)
                         if row.isNode && !row.candidate.isEmpty {
                             let nodeEntry = core.index.entries[row.candidate] ?? [:]
@@ -171,13 +172,11 @@ struct RouteSummary:View {
                             Text(row.output+" · "+row.detail).font(TypeScale.note.font).foregroundStyle(row.color).lineLimit(1).truncationMode(.middle)
                         }
                         LinkButton("查看规则"){nav.rulesSource="";nav.page = .rules}
-                    }.padding(.horizontal,14).padding(.vertical,9)
+                    }.padding(.horizontal,pad).padding(.vertical,compact ? 3 : 5)
                         .background(Ink.page,in:RoundedRectangle(cornerRadius:10,style:.continuous))
                         .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
                 }
             }
-            if !core.lastError.isEmpty && core.effectivePhase == .error {Hint(core.lastError,true)}
-            if core.phase == .connected && !core.networkActive {Hint(NetworkSetup.connectedHint,true)}
         }
     }
 
@@ -200,7 +199,7 @@ struct RouteSummary:View {
             }
             return row.detail
         }()
-        VStack(alignment:.leading,spacing:10) {
+        VStack(alignment:.leading,spacing:pad/2) {
             HStack(spacing:10) {
                 IconBadge(symbol: row.icon, color: badgeColor, size: 32, iconSize: 15, cornerRadius: 9, active: row.isNode || row.example == "domestic")
                 VStack(alignment:.leading,spacing:2) {
@@ -303,9 +302,9 @@ struct RouteSummary:View {
                     }.frame(maxWidth:.infinity,alignment:.leading)
                 }
                 action(row).fixedSize()
-            }
+            }.frame(minHeight:33)
         }
-        .frame(maxWidth:.infinity,minHeight:compact ? 88 : 98,alignment:.topLeading)
+        .frame(maxWidth:.infinity,alignment:.topLeading)
         .cardSurface(fill:Ink.page,border:row.isNode ? Ink.blue.opacity(0.30) : Ink.stroke,cornerRadius:12,padding:pad,elevated:true)
         .contextMenu {
             if !row.destination.isEmpty {
@@ -348,6 +347,7 @@ struct LANPreview:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
     @ViewState private var expanded=false
+    @ViewState private var hoverDNS=false
     var config:Fields {core.policy.object("lan")}
     var dns:Fields {row.object("localDNS")}
     var dnsSummary:String {
@@ -367,7 +367,7 @@ struct LANPreview:View {
         let label=enabled ? (blocked ? "阻断":"本地直连"):(covered ? "本地覆盖":"已停用")
         let networks=config.strings("networks").count
         let domains=config.strings("domains").count
-        VStack(alignment:.leading,spacing:10) {
+        VStack(alignment:.leading,spacing:pad/2) {
             HStack(spacing:10) {
                 IconBadge(symbol: AppSymbol.lan, color: enabled ? Ink.slateFill : Ink.soft, size: 32, iconSize: 15, cornerRadius: 9, active: enabled)
                 VStack(alignment:.leading,spacing:2) {
@@ -380,18 +380,26 @@ struct LANPreview:View {
             Hairline().opacity(0.6)
             HStack(spacing:8) {
                 Button { expanded = true } label: {
-                    Text(dnsSummary).font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
+                    HStack(spacing:4) {
+                        Text(dnsSummary).font(TypeScale.note.font).underline(hoverDNS)
+                            .foregroundStyle(hoverDNS ? Ink.blue : Ink.soft)
+                            .lineLimit(1).truncationMode(.middle)
+                        Image(systemName:"info.circle").font(.system(size:11))
+                            .foregroundStyle(hoverDNS ? Ink.blue : Ink.soft.opacity(0.75))
+                    }
                 }
                 .buttonStyle(.plain)
+                .onHover { hoverDNS = $0 }
+                .help("点击查看网卡 DNS、搜索域与内网匹配示例")
                 .popover(isPresented:$expanded,arrowEdge:.trailing) {
                     LANDetails(row:row,close:{expanded=false}).scaledInterface(core.zoom)
                         .environmentObject(core).environmentObject(nav)
                 }
                 Spacer(minLength:4)
                 LinkButton("配置", arrow: true){nav.edit(.lan)}
-            }
+            }.frame(minHeight:33)
         }
-        .frame(maxWidth:.infinity,minHeight:pad < 12 ? 88 : 98,alignment:.topLeading)
+        .frame(maxWidth:.infinity,alignment:.topLeading)
         .cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:pad,elevated:true)
     }
 }
@@ -430,7 +438,7 @@ struct CompanyPreview:View {
         let connected = core.phase == .connected
         let vpnIP = core.vpn.string("address")
         let totalScope = core.manualScopeCount + (connected ? core.state.number("activeGrants") : 0)
-        VStack(alignment:.leading,spacing:10) {
+        VStack(alignment:.leading,spacing:pad/2) {
             HStack(spacing:10) {
                 IconBadge(symbol: connected ? AppSymbol.vpnActive : AppSymbol.vpn, color: Ink.indigo, size: 32, iconSize: 15, cornerRadius: 9, active: connected)
                 VStack(alignment:.leading,spacing:2) {
@@ -449,9 +457,9 @@ struct CompanyPreview:View {
                 .help("编辑公司网络范围。VPN 未连接时，目标按当前的局域网配置与分流规则处理。")
                 Spacer(minLength:4)
                 VPNAction().fixedSize()
-            }
+            }.frame(minHeight:33)
         }
-        .frame(maxWidth:.infinity,minHeight:pad < 12 ? 88 : 98,alignment:.topLeading)
+        .frame(maxWidth:.infinity,alignment:.topLeading)
         .cardSurface(
             fill: connected ? Ink.indigo.opacity(0.05) : Ink.page,
             border: connected ? Ink.indigo.opacity(0.60) : Ink.stroke,
@@ -463,7 +471,7 @@ struct CompanyPreview:View {
         .contextMenu {
             Button("管理企业 VPN"){nav.page = .vpn}
             Button("编辑公司网络范围…"){nav.edit(.company)}
-            Button("查看网关授权"){nav.rulesSource="gateway";nav.page = .rules}
+            if connected {Button("查看本次网关授权"){nav.rulesSource="gateway";nav.page = .rules}}
             if core.phase == .connected {Button("重新认证…"){nav.signIn(core.activeProfile,"reconnect")}}
         }
     }

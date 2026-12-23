@@ -55,8 +55,14 @@ func TestLANPreviewAndNetworkChange(t *testing.T) {
 		rows[second.Order].Covered != second.Order {
 		t.Fatal(first, second, rows)
 	}
+	send(command{Op: "localDNS", LocalDNS: policy.LocalDNS{Search: []string{"guest.test"}, Servers: []string{"192.168.40.53"}}})
+	if dry("printer.office.test").Target != id || dry("printer.guest.test").Rule != "LAN" ||
+		len(e.localDNS.Servers) != 1 || e.localDNS.Servers[0] != "192.168.40.53" || e.generation != gen {
+		t.Fatal("changing physical networks must replace automatic domains and DNS servers")
+	}
 	send(command{Op: "localDNS"})
-	if dry("printer.office.test").Target != id || e.projections()[2]["byName"].(event)["destination"].(policy.Destination).Host != "printer.local" {
+	if dry("printer.office.test").Target != id || dry("printer.guest.test").Target != id || len(e.localDNS.Servers) != 0 ||
+		e.projections()[2]["byName"].(event)["destination"].(policy.Destination).Host != "printer.local" {
 		t.Fatal("old search domains survived")
 	}
 }

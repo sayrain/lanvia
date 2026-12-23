@@ -70,12 +70,12 @@ func Default() Document {
 	return d
 }
 func (d Document) Clone() Document {
+	d.Policy.Gateway = nil
 	d.Policy.LAN = d.Policy.LAN.Clone()
 	d.Policy.Domains = slices.Clone(d.Policy.Domains)
 	d.Policy.Networks = slices.Clone(d.Policy.Networks)
 	d.Policy.Local = slices.Clone(d.Policy.Local)
 	d.Policy.Exceptions = slices.Clone(d.Policy.Exceptions)
-	d.Policy.Learned = slices.Clone(d.Policy.Learned)
 	d.Profiles = slices.Clone(d.Profiles)
 	d.Feeds = slices.Clone(d.Feeds)
 	d.Choices = maps.Clone(d.Choices)
@@ -253,10 +253,9 @@ func (d Document) Compile(health map[string]catalog.Health) (*policy.Table, cata
 }
 
 // Export is deliberately unprivileged: portable routing and profile metadata,
-// no remembered identity, private CA, learned network ranges, URLs, keys or node data.
+// no remembered identity, private CA, session grants, URLs, keys or node data.
 func (d Document) Export() ([]byte, error) {
 	out := d.Clone()
-	out.Policy.Learned = nil
 	out.Policy.Exceptions = nil
 	out.Stars = nil
 	out.Choices = nil
@@ -296,27 +295,11 @@ func (d Document) Restore(raw []byte) (Document, error) {
 	imported.Policy.Exceptions = slices.Clone(d.Policy.Exceptions)
 	imported.Stars = maps.Clone(d.Stars)
 	imported.Choices = maps.Clone(d.Choices)
-	imported.Policy.Learned = nil
 	imported.protectLocal(d)
 	if _, _, _, err := imported.Compile(nil); err != nil {
 		return Document{}, err
 	}
 	return imported, nil
-}
-func (d *Document) Learn(resources []vpn.Resource) bool {
-	known := make(map[vpn.Resource]bool, len(d.Policy.Learned))
-	for _, r := range d.Policy.Learned {
-		known[r] = true
-	}
-	changed := false
-	for _, r := range resources {
-		if !known[r] {
-			d.Policy.Learned = append(d.Policy.Learned, r)
-			changed = true
-			known[r] = true
-		}
-	}
-	return changed
 }
 func (d *Document) SetInterval(id string, hours int) error {
 	i := d.Feed(id)

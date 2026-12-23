@@ -57,6 +57,17 @@ func (p Parsed) SealedSource() (string, error) {
 			}
 			row["ws-opts"] = ws
 		}
+		if n.GRPC {
+			row["network"] = "grpc"
+			opts := map[string]any{"grpc-service-name": n.GRPCService}
+			if n.GRPCUserAgent != "" {
+				opts["grpc-user-agent"] = n.GRPCUserAgent
+			}
+			if n.GRPCPing != 0 {
+				opts["ping-interval"] = n.GRPCPing
+			}
+			row["grpc-opts"] = opts
+		}
 		if n.TLS {
 			row["tls"] = true
 		}

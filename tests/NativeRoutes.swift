@@ -18,6 +18,7 @@ extension NativeChecks {
                 try await wait("offline core"){c.ready}
                 if authentication { try await checkVerification(c) }
                 else {
+                    try verifyPhysicalDNS()
                     try await checkRouting(c)
                     try await checkReviews(c)
                     try await checkStaleProxyCleanAndSettingsEntry(c)
@@ -1083,29 +1084,118 @@ extension NativeChecks {
         c.qaReceive(["event": "traffic", "data": ["active": 7, "at": Int(Date().timeIntervalSince1970), "rate": ["up": 0, "down": 0]]])
         try check(c.readyToRestart, "BUG-03: stale active count with no active transport must not block restart")
 
-        // 3. BUG-02：旧服务不兼容卡在 proxy_unconfirmed 恢复态时，自动重启保守阻塞但允许用户显式重启更新自救。
+        // 3. P2-01 全面验证：系统代理恢复未完成、监听仍在、存在活动连接或代理残留时绝不放行手动重启；
+        //    仅在旧服务不兼容且本地监听已停/无活动连接/无残留并经只读核查确认系统代理已解除时放行自救。
         let prevService = c.serviceState
         let prevTunnelFailure = c.tunnelFailure
+        let prevLiveProxies = c.qaLiveProxies
+        defer {
+            c.qaLiveProxies = prevLiveProxies
+            c.staleProxyPort = 0
+            c.serviceState = prevService
+            c.tunnelFailure = prevTunnelFailure
+        }
+
+        func stateFrameWith(proxy: String, recovery: Bool, failure: String, residualPort: Int = 0) -> Fields {
+            var frame = c.state
+            frame["event"] = "state"
+            frame["proxy"] = proxy
+            frame["sysProxy"] = false
+            frame["sysProxyChanging"] = false
+            frame["sysProxyRecovery"] = recovery
+            frame["sysProxyFailure"] = failure
+            frame["sysProxyResidualPort"] = residualPort
+            return frame
+        }
+
+        // 3a. 当前服务正常 + proxy_unconfirmed + 本地监听仍在 -> 常规与手动均拦截！
         c.serviceState = "enabled"
+        c.tunnelFailure = ""
+        c.qaLiveProxies = { [:] }
+        c.qaReceive(stateFrameWith(proxy: "127.0.0.1:7891", recovery: true, failure: "proxy_unconfirmed"))
+        c.qaReceive(["event": "traffic", "data": ["active": 4, "at": Int(Date().timeIntervalSince1970), "rate": ["up": 0, "down": 0]]])
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "P2-01: healthy service with unconfirmed recovery & live listener must block explicit restart")
+
+        // 3b. 当前服务正常 + 确认代理残留（proxy_residual）+ 监听仍在 -> 常规与手动均拦截！
+        c.qaReceive(stateFrameWith(proxy: "127.0.0.1:7891", recovery: true, failure: "proxy_residual", residualPort: 7891))
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "P2-01: healthy service with confirmed residual must block explicit restart")
+
+        // 3c. 旧服务（tun_outdated）+ 确认存在代理残留（proxy_residual）+ 监听仍在 -> 必须拦截！
         c.tunnelFailure = "tun_outdated"
-        c.qaReceive(stateFrame(recovery: true, failure: "proxy_unconfirmed"))
-        try check(!c.readyToRestart, "BUG-02: automatic restart should remain conservative during recovery")
-        try check(c.readyToRestartExplicit, "BUG-02: explicit restart must stay unblocked for outdated service recovery")
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "P2-01: outdated service with confirmed residual & live listener must block explicit restart")
+
+        // 3d. 旧服务 + proxy_unconfirmed + 本地监听仍在 -> 必须拦截，不得提前关闭本地监听！
+        c.staleProxyPort = 0
+        c.qaReceive(stateFrameWith(proxy: "127.0.0.1:7891", recovery: true, failure: "proxy_unconfirmed"))
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "P2-01: outdated service with active local listener must block explicit restart")
+
+        // 3e. 旧服务 + proxy_unconfirmed + 监听已停，但只读复核发现系统实际代理仍指向本机 127.0.0.1:7891 -> 必须拦截！
+        c.qaLiveProxies = { ["HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 7891] }
+        c.qaReceive(stateFrameWith(proxy: "", recovery: true, failure: "proxy_unconfirmed"))
+        c.qaReceive(["event": "traffic", "data": ["active": 0, "at": Int(Date().timeIntervalSince1970), "rate": ["up": 0, "down": 0]]])
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "P2-01: outdated service must block explicit restart if live system proxy still points to 127.0.0.1")
+
+        // 3f. 旧服务 + proxy_unconfirmed + 监听已停 + 只读复核确认系统代理已解除（或仅第三方外部 PAC）-> 放行显式重启自救！
+        c.qaLiveProxies = { ["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": "https://corp.example/proxy.pac"] }
+        try check(!c.readyToRestart, "P2-01: automatic restart stays conservative during recovery")
+        try check(c.readyToRestartExplicit, "P2-01: explicit restart must allow outdated service self-rescue once live proxy verified clear")
+
+        // 3g. 无恢复态但存在真实活动连接（本地监听活跃 + active = 4）-> 常规与手动均拦截！
+        c.qaReceive(stateFrameWith(proxy: "127.0.0.1:7891", recovery: false, failure: ""))
+        c.qaReceive(["event": "traffic", "data": ["active": 4, "at": Int(Date().timeIntervalSince1970), "rate": ["up": 0, "down": 0]]])
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "P2-01: live listener with active connections must block both restarts")
+
+        // 3h. 统一入口核验：handleSystemProxyControl 在服务待恢复态调用恢复而非开启代理；在确认残留态跳转设置页恢复清理。
+        let nav = Navigation()
+        c.qaReceive(stateFrameWith(proxy: "", recovery: true, failure: "proxy_residual", residualPort: 7891))
+        c.handleSystemProxyControl(enable: true, navigation: nav)
+        try check(nav.page == .settings && nav.settingsSearch == "恢复系统代理", "P2-01: residual control must route consistently to settings recovery")
+        var retryDispatched = false
+        let prevRestoreOverride = c.qaServiceRestoreOverride
+        c.qaServiceRestoreOverride = { _, done in
+            retryDispatched = true
+            done(["data": ["outcome": "clean"]])
+        }
+        c.qaReceive(stateFrameWith(proxy: "", recovery: true, failure: "proxy_unconfirmed"))
+        c.handleSystemProxyControl(enable: true, navigation: nav)
+        c.qaServiceRestoreOverride = prevRestoreOverride
+        try check(retryDispatched, "P2-01: pending recovery control must dispatch service restore rather than attempting proxy start")
 
         // 4. MED-03：代理待恢复或存在残留端口期间，不允许触发 Wi-Fi 暂停。
+        c.qaReceive(stateFrameWith(proxy: "", recovery: true, failure: "proxy_unconfirmed"))
         try check(!c.canPauseForWiFi, "MED-03: pending proxy recovery must block Wi-Fi pause")
         c.qaReceive(stateFrame(recovery: false, failure: ""))
         c.staleProxyPort = 7891
         try check(!c.canPauseForWiFi, "MED-03: stale proxy port must block Wi-Fi pause")
+        try check(!c.needsProxyRecovery && c.canCleanStaleProxy, "historical port without a recovery journal")
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "historical proxy port must block both restart paths")
+        let historicalNav = Navigation()
+        var starts = 0
+        let previousStart = c.qaStartProxy
+        c.qaStartProxy = { starts += 1 }
+        defer { c.qaStartProxy = previousStart }
+        let historicalMenu = StatusMenu(core: c, navigation: historicalNav)
+        historicalMenu.menuNeedsUpdate(historicalMenu.menu)
+        guard let proxyItem = historicalMenu.menu.item(withTitle: "系统代理（待清理）"), proxyItem.isEnabled else {
+            throw Failure.check("historical proxy cleanup missing from the menu")
+        }
+        historicalMenu.menu.performActionForItem(at: historicalMenu.menu.index(of: proxyItem))
+        try check(starts == 0 && historicalNav.page == .settings && historicalNav.settingsSearch == "恢复系统代理",
+                  "historical proxy must open cleanup, not start another listener")
+        c.setSystemProxy(true)
+        try check(starts == 0 && c.staleProxyPort == 7891, "auto takeover must not overwrite an unresolved historical proxy")
+        c.qaStartProxy = previousStart
 
         // 清理测试状态
         c.staleProxyPort = 0
         c.serviceState = prevService
         c.tunnelFailure = prevTunnelFailure
         c.qaReceive(["event": "traffic", "data": ["active": 0, "at": Int(Date().timeIntervalSince1970), "rate": ["up": 0, "down": 0]]])
+        try check(c.readyToRestart && c.readyToRestartExplicit, "clearing the residual port must release both guards")
         c.clearMessages()
 
-        // 5. 总览页「出口与防泄漏检测」零后台外联、隐私打码、过期状态派生与安全复制验证。
+        // 5. P1-01 总览页「出口与防泄漏检测」前端保护验证
+        //    零后台外联、严格按候选首位识别路由（不跳过 DIRECT/REJECT）、代理失败绝不复制直连 IP、切网清空旧结论、异步期间状态变更丢弃过期结果。
         try check(c.leakCheck.isEmpty && !c.leakChecking, "leakCheck must stay idle with zero background traffic")
         try check(LeakCheckFormatter.maskIP("198.51.100.42") == "198.51.•••.42", "IPv4 masking")
         try check(LeakCheckFormatter.maskIP("2001:db8:85a3::8a2e:370:7334") == "2001:db8:••••:7334", "IPv6 masking")
@@ -1120,25 +1210,170 @@ extension NativeChecks {
         }
         defer { c.leakCheck = [:]; c.hideLeakIP = false; c.clearMessages() }
 
+        let savedState = c.state
+        let someNodeID = c.nodes.first?.id ?? "fixture"
+        func injectInternationalCandidates(_ candidates: [String], mode: String = "rule") {
+            var frame = savedState
+            frame["event"] = "state"
+            var config = frame.object("config"), policy = config.object("policy")
+            policy["mode"] = mode
+            config["policy"] = policy
+            frame["config"] = config
+            if frame.rows("nodes").isEmpty { frame["nodes"] = [["id":someNodeID,"name":"Fixture"]] }
+            var projections = frame.rows("projections")
+            if let idx = projections.firstIndex(where: { $0.string("example") == "international" }) {
+                projections[idx]["candidates"] = candidates
+                frame["projections"] = projections
+            }
+            c.qaReceive(frame)
+        }
+        injectInternationalCandidates([someNodeID, "DIRECT"])
+        try check(c.leakCheckCurrentRoute == .proxy(someNodeID), "live proxy fixture")
+        // 5a. 代理路由且代理成功：可复制真实代理 IP（打码模式下剪贴板为原 IP、Toast 为脱敏 IP）
+        c.leakCheckReportEpoch = c.leakCheckEpoch
         c.leakCheck = [
             "mode": c.mode,
+            "routeOutcome": "proxy",
             "nodeID": c.leakCheckCurrentNodeID,
             "tun": c.tun,
             "systemProxy": c.systemProxy,
             "proxyIPv6": c.preferences.bool("proxyIPv6"),
-            "exitIP": ["proxyIP": "198.51.100.42", "proxyLoc": "JP", "status": "safe", "label": "代理已隔离"]
+            "exitIP": ["proxyIP": "198.51.100.42", "directIP": "203.0.113.9", "proxyLoc": "JP", "status": "safe", "label": "节点已隔离"]
         ]
-        try check(!c.leakCheckStale, "fresh leakCheck snapshot must not be stale")
+        try check(c.leakCopyableExitIP?.ip == "198.51.100.42" && c.leakCopyableExitIP?.isDirect == false, "proxy exit should be copyable as proxy IP")
         c.hideLeakIP = true
         c.copyLeakExitIP(using: CaptureClipboard { copiedText = $0 })
         try check(copiedText == "198.51.100.42", "copy must place raw exit IP into clipboard")
         try check(c.notice.contains("198.51.•••.42") && !c.notice.contains("198.51.100.42"), "masked notice must not expose full IP")
+        c.leakCheck["mode"] = "global"
+        try check(c.leakCheckStale && c.leakCopyableExitIP == nil, "a stale proxy IP must not be copyable")
+        c.leakCheck["mode"] = c.mode
 
-        // 切换模式或 IPv6 设置后，派生属性 leakCheckStale 自动变 true
+        // 5b. P1-01 核心：代理路由下代理探测失败但直连成功时，绝不可把直连 IP 暴露给复制或冒充代理出口！
+        copiedText = ""
+        c.clearMessages()
+        c.leakCheck["exitIP"] = ["proxyIP": "", "directIP": "203.0.113.9", "directLoc": "CN", "status": "error", "label": "代理不可达"]
+        try check(c.leakCopyableExitIP == nil, "P1-01: proxy failure must disable exit IP copy instead of falling back to directIP")
+        c.copyLeakExitIP(using: CaptureClipboard { copiedText = $0 })
+        try check(copiedText.isEmpty, "P1-01: copyLeakExitIP must not copy direct IP when proxy probe failed")
+
+        // 5c. 明确直连路由时，可复制直连 IP 并明确标注为直连出口
+        injectInternationalCandidates(["DIRECT", someNodeID])
+        c.leakCheckReportEpoch = c.leakCheckEpoch
+        c.leakCheck = [
+            "mode": c.mode, "routeOutcome": "direct", "nodeID": "",
+            "tun": c.tun, "systemProxy": c.systemProxy, "proxyIPv6": c.preferences.bool("proxyIPv6"),
+            "exitIP": ["directIP": "203.0.113.9", "status": "direct"]
+        ]
+        try check(c.leakCopyableExitIP?.ip == "203.0.113.9" && c.leakCopyableExitIP?.isDirect == true, "direct route should label copyable IP as direct")
+        c.hideLeakIP = false
+        c.copyLeakExitIP(using: CaptureClipboard { copiedText = $0 })
+        try check(copiedText == "203.0.113.9" && c.notice.contains("直连出口 IP"), "direct copy must clearly label direct IP")
+
+        // 5d. REJECT 路由不得复制任何 IP
+        copiedText = ""
+        injectInternationalCandidates(["REJECT", someNodeID])
+        c.leakCheckReportEpoch = c.leakCheckEpoch
+        c.leakCheck = ["mode": c.mode, "nodeID": "", "tun": c.tun, "systemProxy": c.systemProxy,
+                       "proxyIPv6": c.preferences.bool("proxyIPv6"), "exitIP": ["directIP": "203.0.113.9"]]
+        c.leakCheck["routeOutcome"] = "reject"
+        try check(!c.leakCheckStale && c.leakCopyableExitIP == nil, "reject route must not offer copyable IP")
+
+        // 5e. 候选顺序识别：DIRECT 优先、REJECT 优先时绝不跳过首位选取后面的代理节点！
+        injectInternationalCandidates(["VPN"], mode: "direct")
+        try check(c.mode=="direct" && c.leakCheckCurrentRoute == .vpn, "company grant must override direct mode in the UI")
+        injectInternationalCandidates(["DIRECT", someNodeID])
+        try check(c.leakCheckCurrentRoute == .direct && c.leakCheckCurrentNodeID.isEmpty, "P1-01 UI: DIRECT before proxy must resolve to .direct")
+        injectInternationalCandidates(["REJECT", someNodeID])
+        try check(c.leakCheckCurrentRoute == .reject && c.leakCheckCurrentNodeID.isEmpty, "P1-01 UI: REJECT before proxy must resolve to .reject")
+        if !c.nodes.isEmpty {
+            injectInternationalCandidates([someNodeID, "DIRECT"])
+            try check(c.leakCheckCurrentRoute == .proxy(someNodeID), "P1-01 UI: proxy before DIRECT must resolve to .proxy")
+        }
+        var restoredFrame = savedState
+        restoredFrame["event"] = "state"
+        c.qaReceive(restoredFrame)
+
+        // 5f. 切网后必须清空旧检测结果，且模式/IPv6 变更触发 leakCheckStale
+        c.leakCheckReportEpoch = c.leakCheckEpoch
+        c.leakCheck = [
+            "mode": c.mode,
+            "routeOutcome": c.leakCheckCurrentRoute.wireValue,
+            "nodeID": c.leakCheckCurrentNodeID,
+            "tun": c.tun,
+            "systemProxy": c.systemProxy,
+            "proxyIPv6": c.preferences.bool("proxyIPv6"),
+            "exitIP": ["proxyIP": "198.51.100.42", "status": "safe"]
+        ]
+        try check(!c.leakCheckStale, "fresh leakCheck snapshot must not be stale")
         c.leakCheck["mode"] = c.mode == "rule" ? "global" : "rule"
-        try check(c.leakCheckStale, "mode mismatch must mark leakCheck stale")
+        try check(c.leakCheckStale && c.leakCopyableExitIP == nil, "stale report must not be copyable")
         c.leakCheck["mode"] = c.mode
         c.leakCheck["proxyIPv6"] = !c.preferences.bool("proxyIPv6")
         try check(c.leakCheckStale, "IPv6 setting mismatch must mark leakCheck stale")
+        c.invalidateLeakCheck(clear: true)
+        try check(c.leakCheck.isEmpty, "P1-01: network change must clear stale leakCheck report")
+
+        // 5g. P1-01 异步防覆盖：检测请求在途期间切换网络/状态，迟到的旧结果必须被丢弃不得覆盖新状态！
+        var deferredCallback: ((Fields) -> Void)?
+        c.qaLeakCheckOverride = { done in deferredCallback = done }
+        defer { c.qaLeakCheckOverride = nil }
+        c.runLeakCheck()
+        try check(c.leakChecking && deferredCallback != nil, "runLeakCheck should start async request")
+        c.invalidateLeakCheck(clear: true) // 模拟检测在途切网
+        deferredCallback?(["data": [
+            "mode": c.mode,
+            "routeOutcome": "proxy",
+            "nodeID": c.leakCheckCurrentNodeID,
+            "exitIP": ["proxyIP": "198.51.100.99", "status": "safe"]
+        ]])
+        try check(!c.leakChecking && c.leakCheck.isEmpty, "P1-01: stale async leakCheck response after network change must be discarded")
+        // 正常未变更场景回包应正常落地
+        deferredCallback = nil
+        c.runLeakCheck()
+        deferredCallback?(["data": [
+            "mode": c.mode,
+            "routeOutcome": c.leakCheckCurrentRoute.wireValue,
+            "nodeID": c.leakCheckCurrentNodeID,
+            "tun": c.tun,
+            "systemProxy": c.systemProxy,
+            "proxyIPv6": c.preferences.bool("proxyIPv6"),
+            "exitIP": ["proxyIP": "198.51.100.88", "status": "safe"]
+        ]])
+        try check(!c.leakChecking && c.leakCheck.object("exitIP").string("proxyIP") == "198.51.100.88" && !c.leakCheckStale,
+                  "fresh async leakCheck response must populate cleanly")
+        c.qaLeakCheckOverride = nil
+
+        // 5h. 隐私打码按钮与复制解耦、表单错误隔离及页面快捷键/弹窗唤醒顺序
+        c.leakCheck["exitIP"] = ["proxyIP": "", "directIP": "203.0.113.9", "status": "error"]
+        c.leakCheck["mode"] = c.mode == "rule" ? "global" : "rule"
+        try check(c.leakCheckStale && c.leakCopyableExitIP == nil && c.leakHasVisibleIP,
+                  "stale or proxy-failed report with visible direct IP must still allow privacy masking")
+        // 表单错误与主窗口全局告警严格隔离
+        c.setIssue("系统代理恢复尚未完成", kind: .proxyRecovery)
+        c.sheetActive = true
+        c.qaReceive(["event": "response", "op": "editRule", "error": "invalid"])
+        try check(c.issue == "系统代理恢复尚未完成" && c.issueKind == .proxyRecovery && !c.sheetIssue.isEmpty,
+                  "sheet RPC failure must write to sheetIssue without overwriting main window global issue")
+        c.sheetActive = false
+        c.sheetIssue = ""
+        c.clearMessages()
+        // NoticeTone 自动区分负向提示
+        c.notice = "当前端口为自动分配，未开启系统代理前未复制终端命令。"
+        try check(c.noticeTone == .warning, "warning notice must use warning tone instead of green check")
+        c.notice = "已保存本地规则。"
+        try check(c.noticeTone == .success, "normal confirmation notice must use success tone")
+        // ⌘1–⌘6 顺序与侧边栏完全一致（⌘3 企业 VPN，⌘4 订阅）
+        try check(Array(Page.allCases.prefix(6)) == Page.primarySidebar,
+                  "Page.allCases shortcut order must match sidebar primary order")
+        // Navigation.present 必须先关闭菜单、拉起主窗口，再打开引导 Sheet
+        let testNav = Navigation()
+        var closedMenu = false
+        var broughtForward = false
+        testNav.closeMenu = { closedMenu = true }
+        testNav.bringForward = { broughtForward = true }
+        testNav.present(.tunSetup)
+        try check(closedMenu && broughtForward && testNav.editor == .tunSetup,
+                  "Navigation.present(.tunSetup) must close menu and bring window forward")
     }
 }

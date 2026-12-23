@@ -88,9 +88,9 @@ func (r *Router) Install(p *Plan) {
 	state, link := r.vpn.Snapshot()
 	// Revoke stale exits, but avoid disrupting ordinary traffic when a
 	// successful authentication adds unrelated company ranges.
-	r.Ledger.DropIf(func(e observe.Entry) bool {
+	r.Ledger.ReviewRoutes(func(e observe.Entry) (int, bool) {
 		if old != nil && old.BlockProxyIPv6 != p.BlockProxyIPv6 && e.Exit == "PROXY" {
-			return true
+			return 0, false
 		}
 		d := policy.Destination{Host: e.Host, Port: e.Port, Network: e.Network, Process: e.Process, ProcessPath: e.ProcessPath}
 		ip, _ := netip.ParseAddr(e.IP)
@@ -104,28 +104,33 @@ func (r *Router) Install(p *Plan) {
 			result = p.Table.MatchSession(d, link != nil, state.Grants)
 		}
 		if result.Target == policy.Block || result.Target != e.Group {
-			return true
+			return 0, false
 		}
 		if ip.IsValid() && e.Exit != policy.Enterprise {
 			d.Host = ""
 			d.IP = ip
 			guard := p.Table.MatchSession(d, link != nil, state.Grants)
 			if guard.Protected && guard.Target != policy.Direct {
-				return true
+				return 0, false
 			}
 		}
 		if e.Node != "" {
 			n, ok := p.Index.Nodes[e.Node]
 			if !ok || old.Index.Nodes[e.Node] != n {
-				return true
+				return 0, false
 			}
 		}
 		for _, target := range p.Index.CandidatesFor(result.Target, d.Network) {
 			if target == e.Node || target == e.Exit {
-				return false
+				// Session grants can move subsequent rows. Only link to
+				// a number if the original rule still matches.
+				if result.Source == e.Source && result.Rule == e.Rule {
+					return result.Order, true
+				}
+				return 0, true
 			}
 		}
-		return true
+		return 0, false
 	})
 }
 func (r *Router) Plan() *Plan { return r.plan.Load() }

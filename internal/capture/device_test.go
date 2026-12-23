@@ -124,7 +124,7 @@ func fakeDevice(t *testing.T) *memoryDevice {
 	}}}
 }
 func newRouter(t *testing.T) *forward.Router {
-	table, e := policy.Compile(policy.Config{Mode: "rule", Scene: policy.Away, Domains: []string{"company.test"}, Networks: []string{"10.8.0.0/16", "fd23::/48"}, Learned: []vpn.Resource{{Host: "172.16.0.4~172.16.254.99", Protocol: "all", From: 0, To: 65535}}}, nil)
+	table, e := policy.Compile(policy.Config{Mode: "rule", Scene: policy.Away, Domains: []string{"company.test"}, Networks: []string{"10.8.0.0/16", "fd23::/48"}, Gateway: []vpn.Resource{{Host: "172.16.0.4~172.16.254.99", Protocol: "all", From: 0, To: 65535}}}, nil)
 	if e != nil {
 		t.Fatal(e)
 	}

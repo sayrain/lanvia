@@ -128,6 +128,8 @@ func (e *Engine) stopTUN(reason error) {
 	plan := *e.router.Plan()
 	plan.Network.Dial = e.network.Dial
 	plan.Network.Lookup = e.network.Lookup
+	plan.Network.ExchangeDNS = e.network.ExchangeDNS
+	plan.Network.RootCAs = e.network.RootCAs
 	plan.Expand = nil
 	e.router.ReplaceNetwork(&plan)
 	if reason == nil {
@@ -672,7 +674,11 @@ func (e *Engine) refreshTUN(cause refreshCause) {
 			if err == nil {
 				state, link := e.vpn.Snapshot()
 				enforce := link != nil || state.Phase == "connecting" || state.Phase == "otp"
-				err = s.ApplyPath(p, e.router.Plan().Table.CaptureRanges(enforce, state.Grants))
+				grants := state.Grants
+				if link == nil && state.Phase == "connecting" && len(e.gateway.Grants) > 0 {
+					grants = e.gateway.Grants
+				}
+				err = s.ApplyPath(p, e.router.Plan().Table.CaptureRanges(enforce, grants))
 			}
 			if err != nil {
 				e.stopTUN(err)

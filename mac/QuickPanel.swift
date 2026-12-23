@@ -12,6 +12,10 @@ import SwiftUI
     var canRefresh:Bool { feeds.contains{$0.bool("remote") && $0.bool("enabled") && !busyJobs.bool($0.id)} }
     func setMode(_ value:String){ persist { [weak self] in self?.send("mode",["mode":value]) } }
     var canToggleNetwork:Bool {ready && wifiPause == nil && !proxyChanging && !tunChanging && !recovery && !networkServiceChanging}
+    var proxyRecoveryLabel: String? {
+        if canCleanStaleProxy { return "待清理" }
+        return needsProxyRecovery ? "待恢复" : nil
+    }
 }
 
 /// 菜单栏控制中心风格（macOS Control Center）磨砂弹出面板，支持全应用同步缩放与内容变动自适应高度。
@@ -102,7 +106,7 @@ private struct StatusPopoverView: View {
     }
 
     private var layoutFingerprint: String {
-        "\(core.mode)-\(core.wifiPause != nil)-\(core.canRepairService)-\(updates.hasReadyUpdate)-\(core.needsProxyRecovery)-\(core.staleProxyPort)-\(core.nodes.count)-\(primaryGroup.id)"
+        "\(core.mode)-\(core.wifiPause != nil)-\(core.canRepairService)-\(updates.hasReadyUpdate)-\(core.canCleanStaleProxy)-\(core.needsProxyRecovery)-\(core.staleProxyPort)-\(core.nodes.count)-\(primaryGroup.id)-\(!core.notice.isEmpty)"
     }
 
     var body: some View {
@@ -175,6 +179,33 @@ private struct StatusPopoverView: View {
                 .padding(.horizontal, 11).padding(.vertical, 8)
                 .background(Ink.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Ink.amber.opacity(0.26), lineWidth: 1))
+            } else if core.canCleanStaleProxy {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Ink.amber)
+                    Text("系统代理存在残留").font(TypeScale.note.font).foregroundStyle(Ink.amber).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("清理残留…") {
+                        close()
+                        nav.settingsSearch = "恢复系统代理"
+                        nav.show(.settings)
+                    }
+                    .buttonStyle(PrimaryButtonStyle(compact: true))
+                }
+                .padding(.horizontal, 11).padding(.vertical, 8)
+                .background(Ink.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Ink.amber.opacity(0.26), lineWidth: 1))
+            } else if core.needsProxyRecovery && !core.systemProxy {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.counterclockwise").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.amber)
+                    Text("系统代理恢复未完成").font(TypeScale.note.font).foregroundStyle(Ink.amber).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("重试恢复") { core.setSystemProxy(false, recover: true) }
+                        .buttonStyle(PrimaryButtonStyle(compact: true))
+                        .disabled(!core.canToggleNetwork)
+                }
+                .padding(.horizontal, 11).padding(.vertical, 8)
+                .background(Ink.amber.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Ink.amber.opacity(0.26), lineWidth: 1))
             }
 
             // 系统代理 & TUN 双控制中心磁贴（统一使用 AppSymbol + 柔浅通透底托）
@@ -182,13 +213,14 @@ private struct StatusPopoverView: View {
                 controlTile(
                     icon: AppSymbol.systemProxy,
                     title: "系统代理",
-                    subtitle: core.proxyChanging ? "切换中…" : (core.systemProxy ? "已开启" : (core.needsProxyRecovery ? "待恢复" : "未开启")),
+                    subtitle: core.proxyChanging ? "切换中…" : (core.proxyRecoveryLabel ?? (core.systemProxy ? "已开启" : "未开启")),
                     active: core.systemProxy,
                     accent: Ink.blue,
                     busy: core.proxyChanging,
                     disabled: !core.canToggleNetwork
                 ) {
-                    core.setSystemProxy(!core.systemProxy)
+                    if core.canCleanStaleProxy { close() }
+                    core.handleSystemProxyControl(enable: !core.systemProxy, navigation: nav)
                 }
                 controlTile(
                     icon: core.tun ? AppSymbol.tunActive : AppSymbol.tun,
@@ -276,6 +308,26 @@ private struct StatusPopoverView: View {
                 }.buttonStyle(.plain)
             }
 
+            // 主窗口关闭时的操作即时反馈（复制终端命令、更新订阅、测速等）
+            if !core.notice.isEmpty {
+                let warn = core.noticeTone == .warning
+                HStack(spacing: 6) {
+                    Image(systemName: warn ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(warn ? Ink.amber : Ink.teal)
+                    Text(core.notice)
+                        .font(TypeScale.caption.font)
+                        .foregroundStyle(Ink.primary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button { core.dismissNotice() } label: {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.soft)
+                    }.buttonStyle(.plain).accessibilityLabel("关闭提示")
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background((warn ? Ink.amber : Ink.teal).opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
             Hairline()
 
             // 底部极简通透工具栏（纯矢量 SF Symbols 与顶栏严格一致）
@@ -348,7 +400,8 @@ private struct StatusPopoverView: View {
                 }.buttonStyle(.plain)
             }
             if isSelect && !memberIDs.isEmpty {
-                let shown = Array(memberIDs.prefix(18))
+                let slice = QuickExitOptions.menuSlice(all: memberIDs, selected: selected, limit: 18)
+                let shown = slice.items
                 let rows = (shown.count + 1) / 2
                 let grid = LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
                     ForEach(shown, id: \.self) { id in
@@ -653,7 +706,7 @@ private struct StatusPopoverView: View {
             menu.addItem(.separator())
         } else if c.canCleanStaleProxy {
             let row = add("清理系统代理残留…",icon:"exclamationmark.triangle"){
-                nav.settingsSearch = ""
+                nav.settingsSearch = "恢复系统代理"
                 nav.show(.settings)
             }
             row.toolTip = c.cleanStaleProxyConfirmationText
@@ -667,9 +720,9 @@ private struct StatusPopoverView: View {
         }
 
         section("代理与出口")
-        add(c.hasServiceProxyRecovery ? "系统代理（待恢复）":"系统代理",icon:AppSymbol.systemProxy,check:c.systemProxy,enabled:c.canToggleNetwork){
-            if c.hasServiceProxyRecovery { c.setSystemProxy(false,recover:true) }
-            else { c.setSystemProxy(!c.systemProxy) }
+        let proxyTitle = c.proxyRecoveryLabel.map { "系统代理（\($0)）" } ?? "系统代理"
+        add(proxyTitle,icon:AppSymbol.systemProxy,check:c.systemProxy,enabled:c.canToggleNetwork){
+            c.handleSystemProxyControl(enable: !c.systemProxy, navigation: nav)
         }
         add(c.tunnelProgress.isEmpty ? "TUN 接管":"TUN · "+c.tunnelProgress,icon:AppSymbol.tun,check:c.tun,enabled:c.canToggleNetwork){
             c.toggleTunnel(!c.tun,navigation:nav)
@@ -716,14 +769,16 @@ private struct StatusPopoverView: View {
         if c.mode == "direct" { return }
         if c.mode == "global" || c.usesSelection {
             let choices=submenu(c.selectionLabel,icon:AppSymbol.international,detail:displayExit(c.selected))
-            for group in c.groups.prefix(24) {
-                add(group.label,to:choices,icon:AppSymbol.subscription,check:c.selected==group.id){c.choose(group.id)}
+            let groupSlice = QuickExitOptions.menuSlice(all: c.groups.map(\.id), selected: c.selected, limit: 24)
+            let nodeSlice = QuickExitOptions.menuSlice(all: c.nodes.map(\.id), selected: c.selected, limit: 24)
+            for gid in groupSlice.items {
+                add(c.name(gid),to:choices,icon:AppSymbol.subscription,check:c.selected==gid){c.choose(gid)}
             }
-            if !c.groups.isEmpty {choices.addItem(.separator())}
-            for node in c.nodes.prefix(24) {
-                let lat = c.latency(node.id)
+            if !groupSlice.items.isEmpty {choices.addItem(.separator())}
+            for nid in nodeSlice.items {
+                let lat = c.latency(nid)
                 let latBadge = (lat == "未测速" || lat == "测速中") ? nil : lat
-                add(displayExit(node.id),to:choices,check:c.selected==node.id,badge:latBadge){c.choose(node.id)}
+                add(displayExit(nid),to:choices,check:c.selected==nid,badge:latBadge){c.choose(nid)}
             }
             if c.mode == "global" { return }
         }
@@ -761,7 +816,8 @@ private struct StatusPopoverView: View {
             members.addItem(.separator())
         }
         if group.string("kind") == "select" {
-            for id in group.strings("members").prefix(36) {
+            let slice = QuickExitOptions.menuSlice(all: group.strings("members"), selected: selected, limit: 36)
+            for id in slice.items {
                 let isNode = c.index.entries[id] != nil && c.groupID(id).isEmpty
                 let lat = isNode ? c.latency(id) : ""
                 let latBadge = (isNode && lat != "未测速" && lat != "测速中") ? lat : nil

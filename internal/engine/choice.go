@@ -45,3 +45,37 @@ func (e *Engine) affected(next catalog.Feed) int {
 	}
 	return count
 }
+
+// A stable selection ID identifies a label, not the server whose certificate
+// check the user waived. Keep exceptions scoped to the original TLS endpoint.
+func (e *Engine) tlsDowngraded(next catalog.Feed) int {
+	i := e.doc.Feed(next.ID)
+	if i < 0 {
+		return 0
+	}
+	cur := e.doc.Feeds[i]
+	if cur.StrictTLS {
+		return 0
+	}
+	type scope struct {
+		id, kind, server, name string
+		port                   uint16
+		ws, grpc               bool
+	}
+	endpoint := func(n catalog.Node) scope {
+		return scope{n.ID, n.Kind, n.Server, n.TLSServerName(), n.Port, n.WS, n.GRPC}
+	}
+	accepted := make(map[scope]bool, cur.RequestedSkip)
+	for _, n := range cur.Parsed.Nodes {
+		if n.Insecure {
+			accepted[endpoint(n)] = true
+		}
+	}
+	count := 0
+	for _, n := range next.Parsed.Nodes {
+		if n.Insecure && !accepted[endpoint(n)] {
+			count++
+		}
+	}
+	return count
+}

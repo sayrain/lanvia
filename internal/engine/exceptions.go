@@ -184,7 +184,9 @@ func (e *Engine) reviewChanges(c command, d *store.Document) (event, error) {
 	if len(rows) != len(requested) {
 		return nil, vpn.Stale
 	}
-	t, index, _, err := d.Compile(e.health)
+	trial := *d
+	trial.Policy.Gateway = e.gateway.Resources
+	t, index, _, err := trial.Compile(e.health)
 	if err != nil {
 		return nil, err
 	}

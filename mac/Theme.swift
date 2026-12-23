@@ -534,8 +534,13 @@ struct NoticeToast: View {
     @EnvironmentObject var core: Core
     @Environment(\.colorScheme) private var scheme
     @ViewState private var visible = false
+    @ViewState private var hovered = false
 
     var body: some View {
+        let warn = core.noticeTone == .warning
+        let info = core.noticeTone == .info
+        let icon = warn ? "exclamationmark.triangle.fill" : (info ? "info.circle.fill" : "checkmark.circle.fill")
+        let iconColor = warn ? Ink.amber : (info ? Ink.blue : Ink.teal)
         Group {
             if visible && !core.notice.isEmpty {
                 Button {
@@ -543,23 +548,26 @@ struct NoticeToast: View {
                     core.dismissNotice()
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "checkmark.circle.fill")
+                        Image(systemName: icon)
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Ink.teal)
+                            .foregroundStyle(iconColor)
                         Text(core.notice)
                             .font(TypeScale.note.font)
                             .foregroundStyle(scheme == .dark ? Ink.primary : .white)
-                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .lineLimit(4)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 9)
+                    .frame(maxWidth: 520)
                     .background(
                         (scheme == .dark ? Color(nsColor: .windowBackgroundColor).opacity(0.95) : Color(red: 0.11, green: 0.15, blue: 0.21).opacity(0.92)),
-                        in: Capsule()
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(scheme == .dark ? 0.14 : 0.10), lineWidth: 0.8))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder((warn ? Ink.amber : Color.white).opacity(scheme == .dark ? 0.28 : 0.14), lineWidth: 0.8))
                     .shadow(color: Color.black.opacity(0.20), radius: 10, x: 0, y: 4)
                 }
                 .buttonStyle(.plain)
+                .onHover { hovered = $0 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -570,8 +578,12 @@ struct NoticeToast: View {
                 return
             }
             visible = true
+            let delay: Double = core.noticeTone == .warning ? 4.5 : 2.6
             Task { @MainActor in
-                try? await Task.sleep(for: .seconds(2.6))
+                try? await Task.sleep(for: .seconds(delay))
+                while hovered && core.noticeToken == token {
+                    try? await Task.sleep(for: .milliseconds(350))
+                }
                 guard core.noticeToken == token else { return }
                 withAnimation(.easeOut(duration: 0.2)) { visible = false }
                 try? await Task.sleep(for: .milliseconds(220))
@@ -591,7 +603,7 @@ struct FormEnd:View {
     var save:()->Void
     init(_ label:String,disabled:Bool=false,save:@escaping ()->Void) {self.label=label;self.disabled=disabled;self.save=save}
     var body:some View {
-        if !core.issue.isEmpty { Hint(core.issue,true) }
+        if !core.sheetIssue.isEmpty { Hint(core.sheetIssue,true) }
         HStack {
             Spacer()
             Button("取消"){nav.dismiss()}.keyboardShortcut(.cancelAction)

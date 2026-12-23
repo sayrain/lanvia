@@ -43,10 +43,11 @@ struct BackupEditor:View {
                 } else { save() }
             }
         }.formLayout()
-        .onAppear{core.issue=""}
+        .onAppear{core.sheetIssue=""}
         .onDisappear{active=false;password="";confirm="";buffer=""}
         .confirmationDialog("用所选备份替换当前配置？",isPresented:$replacing,titleVisibility:.visible){
             Button("确认恢复",role:.destructive){apply()}
+            Button("取消",role:.cancel){}
         } message:{Text("请先核对目标网关及企业 CA。原有的本机权限设置不会从文件导入。")}
     }
     var allowed:Bool {
@@ -67,7 +68,7 @@ struct BackupEditor:View {
             KeyValue("所选订阅",nav.original.label)
             Hint(encrypted ? "包含此订阅的地址、节点凭据、策略组和规则。恢复时不会覆盖已有订阅。" : "仅保存名称、节点总数和更新时间。摘要不能用于恢复订阅。",encrypted)
         } else {
-            Hint(encrypted ? "包含订阅地址、节点凭据、VPN 账号及配置、企业 CA、规则和网关资源。请妥善保管文件与密码。":"将保存网关地址、公司范围、规则、配置名称和偏好值。移除账号、私有 CA 和节点内容。恢复时沿用本机订阅。",true)
+            Hint(encrypted ? "包含订阅地址、节点凭据、VPN 账号及配置、企业 CA 和手动规则。网关下发的授权不备份。请妥善保管文件与密码。":"将保存网关地址、公司范围、规则、配置名称和偏好值。移除账号、私有 CA 和节点内容。恢复时沿用本机订阅。",true)
         }
     }
     @ViewBuilder var restoreFields:some View {
@@ -99,15 +100,15 @@ struct BackupEditor:View {
     func choose(){
         do {
             guard let text=try LocalFile.read(limit:56*1024*1024) else {return}
-            core.issue="";preview=[:];password="";buffer=text
+            core.sheetIssue="";preview=[:];password="";buffer=text
             encrypted=text.prefix(40).contains("LANVIA-")
-        } catch{core.issue=Message.text("read")}
+        } catch{core.sheetIssue=Message.text("read")}
     }
     func readPreview(){
         working=true
         core.send(encrypted ? "previewEncrypted":"restorePreview",["text":buffer,"password":password,"on":encrypted]){r in
             working=false
-            if active && r["error"]==nil {core.issue="";preview=r.object("data");buffer=""}
+            if active && r["error"]==nil {core.sheetIssue="";preview=r.object("data");buffer=""}
         }
         password=""
     }
@@ -124,7 +125,7 @@ struct BackupEditor:View {
         if single && !encrypted {
             let f=nav.original
             let summary:Fields=["name":f.label,"count":f.number("nodes"),"updated":f.number("updated")]
-            guard let data=try? JSONSerialization.data(withJSONObject:summary,options:[.prettyPrinted,.sortedKeys]),let raw=String(data:data,encoding:.utf8) else {core.issue=Message.text("save");return}
+            guard let data=try? JSONSerialization.data(withJSONObject:summary,options:[.prettyPrinted,.sortedKeys]),let raw=String(data:data,encoding:.utf8) else {core.sheetIssue=Message.text("save");return}
             write(raw)
             return
         }
@@ -134,13 +135,16 @@ struct BackupEditor:View {
             working=false
             if r["error"]==nil && active {write(r.string("data"))}
         }
-        password="";confirm=""
     }
     func write(_ text:String){
-        guard !text.isEmpty else {core.issue=Message.text("save");return}
+        guard !text.isEmpty else {core.sheetIssue=Message.text("save");return}
         do {
             let file=(single ? "Lanvia-Subscription":"Lanvia-Config")+(encrypted ? ".lvbackup":".json")
-            if try LocalFile.save(text,suggested:file){core.notice="已保存文件。";nav.dismiss()}
-        } catch {core.issue=Message.text("save")}
+            if try LocalFile.save(text,suggested:file){
+                password="";confirm=""
+                core.notice="已保存文件。"
+                nav.dismiss()
+            }
+        } catch {core.sheetIssue=Message.text("save")}
     }
 }

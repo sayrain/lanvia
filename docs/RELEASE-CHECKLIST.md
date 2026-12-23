@@ -1,8 +1,13 @@
 # Lanvia（岚渡）发布前检查
 
-0.13.0 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 正式版本，重点升级后台网络服务协议协商与受控自更新机制、修复特权安装 TOCTOU 隐患、消除升级阻塞，并全面精修原生 macOS 界面、菜单栏与统一矢量图标体系。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.1 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 正式版本，新增 VLESS / VMess / Trojan over gRPC 传输支持、彻底分离企业 VPN 网关临时授权资源、修复防泄漏检测与订阅 TLS 降级保护、完善代理残留与更新重查保护，并全面修补前后端交互与原生表单体验缺陷。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
 
-## v0.13.0 本地验证
+## v0.13.1 本地验证
+
+- 对照[本机记录](TEST-REPORT.md)检查原生回归测试、应用签名、gRPC/防泄漏/TLS 降级/网关交接/代理残留/更新手动交接（19 项场景）及安装镜像。
+- 对照[Wi-Fi 现场验收步骤](DEVELOPMENT.md#wi-fi-登录与断网)核实真实认证网络和系统弹窗。隔离测试使用模拟网关，不覆盖实际网卡配置。
+
+## v0.13.0 已完成本地验证
 
 - 对照[本机记录](TEST-REPORT.md)检查原生回归测试、应用签名、后台自更新安全校验、更新包与安装镜像。
 - 对照[Wi-Fi 现场验收步骤](DEVELOPMENT.md#wi-fi-登录与断网)核实真实认证网络和系统弹窗。隔离测试使用模拟网关，不覆盖实际网卡配置。

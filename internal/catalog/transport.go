@@ -26,7 +26,7 @@ import (
 // authentication request or additional DNS check is involved.
 func (n Node) Probe(ctx context.Context, netw Network, remote bool) Health {
 	start := time.Now()
-	c, reason := n.transport(ctx, netw, remote)
+	c, reason := n.handshake(ctx, netw, remote)
 	h := Health{Checked: start.Unix(), Error: reason}
 	if c != nil {
 		h.Latency = max(1, int(time.Since(start).Milliseconds()))
@@ -84,6 +84,9 @@ func probeError(ctx context.Context, err error) string {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return "probe_timeout"
 	}
+	if errors.Is(err, errGRPC) {
+		return "probe_grpc"
+	}
 	return "probe_connect"
 }
 
@@ -96,18 +99,41 @@ func (n Node) Reach(ctx context.Context, netw Network, remote bool) (net.Conn, e
 }
 
 func (n Node) transport(ctx context.Context, netw Network, remote bool) (net.Conn, string) {
+	c, reason := n.handshake(ctx, netw, remote)
+	if reason != "" || !n.GRPC {
+		return c, reason
+	}
+	stream, err := n.openGRPC(ctx, c)
+	if err != nil {
+		c.Close()
+		return nil, "probe_grpc"
+	}
+	return stream, ""
+}
+
+// TLSServerName returns the effective certificate name, including the implicit
+// server fallback. Both names have already been normalized while parsing.
+func (n Node) TLSServerName() string {
+	if n.SNI != "" {
+		return n.SNI
+	}
+	return n.Server
+}
+
+func (n Node) handshake(ctx context.Context, netw Network, remote bool) (net.Conn, string) {
+	if n.GRPC && (!n.TLS || n.WS) {
+		return nil, "probe_grpc"
+	}
 	c, reason := netw.dialNode(ctx, "tcp", n.Endpoint(), remote)
 	if reason != "" {
 		return nil, reason
 	}
 	if n.TLS {
-		host := n.SNI
-		if host == "" {
-			host = n.Server
-		}
-		cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: n.Insecure}
-		if alpn := n.alpnList(); len(alpn) > 0 {
-			cfg.NextProtos = alpn
+		cfg := &tls.Config{ServerName: n.TLSServerName(), MinVersion: tls.VersionTLS12, InsecureSkipVerify: n.Insecure}
+		if n.GRPC {
+			cfg.NextProtos = []string{"h2"}
+		} else {
+			cfg.NextProtos = n.alpnList()
 		}
 		tc := tls.Client(c, cfg)
 		if err := tc.HandshakeContext(ctx); err != nil {
@@ -117,6 +143,10 @@ func (n Node) transport(ctx context.Context, netw Network, remote bool) (net.Con
 				return nil, "probe_certificate"
 			}
 			return nil, "probe_tls"
+		}
+		if n.GRPC && tc.ConnectionState().NegotiatedProtocol != "h2" {
+			tc.Close()
+			return nil, "probe_grpc"
 		}
 		c = tc
 	}

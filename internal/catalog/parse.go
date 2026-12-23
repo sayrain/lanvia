@@ -28,8 +28,9 @@ var (
 	Invalid = errors.New("invalid_feed")
 	Empty   = errors.New("no_supported_nodes")
 	Unsafe  = errors.New("unsafe_feed")
-	Expired = errors.New("preview_expired")
-	Removed = errors.New("selected_removed")
+	Expired      = errors.New("preview_expired")
+	Removed      = errors.New("selected_removed")
+	TLSDowngrade = errors.New("tls_downgrade")
 )
 
 type Node struct {
@@ -51,6 +52,11 @@ type Node struct {
 	UDP      bool   `json:"udp"`
 	TLS      bool   `json:"tls"`
 	Insecure bool   `json:"insecure,omitempty"`
+
+	GRPC          bool   `json:"grpc,omitempty"`
+	GRPCService   string `json:"-"`
+	GRPCUserAgent string `json:"-"`
+	GRPCPing      uint32 `json:"-"`
 }
 
 func (n Node) Endpoint() string { return net.JoinHostPort(n.Server, strconv.Itoa(int(n.Port))) }
@@ -249,10 +255,11 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 		return node, false
 	}
 	kind := strings.ToLower(value(n, "type"))
+	network := strings.ToLower(value(n, "network"))
 	var alpn []string
 	for i := 0; i < len(n.Content); i += 2 {
 		k, v := n.Content[i].Value, n.Content[i+1]
-		if k == "ws-opts" && value(n, "network") == "ws" {
+		if k == "ws-opts" && network == "ws" || k == "grpc-opts" && network == "grpc" {
 			continue
 		}
 		if k == "alpn" {
@@ -325,7 +332,13 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 				return node, false
 			}
 		case "network":
-			if v.Value != "" && v.Value != "tcp" && v.Value != "ws" {
+			if network != "" && network != "tcp" && network != "ws" && network != "grpc" {
+				return node, false
+			}
+		case "flow", "encryption":
+			// Some VLESS exporters spell out the empty/default options.
+			empty := v.Value == "" || k == "encryption" && v.Value == "none"
+			if kind != "vless" || network != "grpc" || !empty {
 				return node, false
 			}
 		case "alterId", "alter-id":
@@ -424,7 +437,10 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 	if node.Insecure && !node.TLS {
 		return node, false
 	}
-	if value(n, "network") == "ws" && !node.parseWS(lookup(n, "ws-opts"), remote) {
+	if network == "ws" && !node.parseWS(lookup(n, "ws-opts"), remote) {
+		return node, false
+	}
+	if network == "grpc" && !node.parseGRPC(lookup(n, "grpc-opts")) {
 		return node, false
 	}
 	return node, true

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/netip"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"lanvia/internal/capture"
 	"lanvia/internal/forward"
 	"lanvia/internal/policy"
+	"lanvia/internal/store"
 	"lanvia/internal/vpn"
 )
 
@@ -86,10 +88,22 @@ func TestDormantAndActiveRoutesOnOfficeLAN(t *testing.T) {
 			switch scenario {
 			case "manual":
 				doc.Policy.Networks = []string{old.Host}
-			case "old-grant", "current-grant":
-				doc.Learn([]vpn.Resource{old})
-			case "old-interval":
-				doc.Learn([]vpn.Resource{{Host: "172.16.0.1~172.16.15.255", Protocol: "all", To: 65535}})
+			case "old-grant", "current-grant", "old-interval":
+				legacy := old
+				if scenario == "old-interval" {
+					legacy.Host = "172.16.0.1~172.16.15.255"
+				}
+				// Open an actual previous-version document, including its
+				// obsolete grants. New configurations cannot set this field.
+				raw, err := json.Marshal(event{"schema": doc.Schema, "preferences": doc.Preferences,
+					"policy": event{"mode": "rule", "scene": policy.Follow, "learned": []vpn.Resource{legacy}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				doc, err = store.Decode(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
 			case "pinned":
 				doc.Policy.Local = []policy.Rule{{ID: "manual", Kind: "IP-CIDR", Value: old.Host, Target: policy.Enterprise}}
 			}

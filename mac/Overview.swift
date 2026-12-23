@@ -9,9 +9,9 @@ struct NetworkSwitches:View {
             HStack(spacing:8) {
                 Text("系统代理")
                 if core.proxyChanging {ProgressView().controlSize(.small)}
-                Toggle("系统代理",isOn:Binding(get:{core.systemProxy},set:{ if !core.proxyChanging && !core.tunChanging {core.setSystemProxy($0)} }))
+                Toggle("系统代理",isOn:Binding(get:{core.systemProxy},set:{ if !core.proxyChanging && !core.tunChanging {core.handleSystemProxyControl(enable:$0,navigation:nav)} }))
                     .labelsHidden().selectStyle().disabled(!core.canToggleNetwork || core.proxyChanging || core.tunChanging)
-                    .help("接管遵循系统代理的 TCP/HTTP 应用，无需注册后台服务。如需连同浏览器 WebRTC/UDP 与终端一并防泄漏，请开启 TUN。")
+                    .help(core.canCleanStaleProxy ? "前往设置检查系统代理残留" : (core.needsProxyRecovery ? "重试恢复系统代理" : "接管遵循系统代理的应用。要接管 UDP 和终端流量，请开启 TUN。"))
             }
             HStack(spacing:8) {
                 Text("TUN")
@@ -69,7 +69,7 @@ struct RateReadout:View {
 }
 struct RateGraph:View {
     var samples:[SpeedSample]
-    var height:CGFloat=148
+    var height:CGFloat?=148
     @Environment(\.colorScheme) private var scheme
     var body:some View {
         let peak=max(1,samples.reduce(0){max($0,$1.up,$1.down)})
@@ -116,7 +116,7 @@ struct RateGraph:View {
                     draw(&context)
                     context.fill(Path(ellipseIn:CGRect(x:end.x-3,y:end.y-3,width:6,height:6)),with:.color(color))
                 }
-            }.padding(.vertical,6).frame(height:height)
+            }.padding(.vertical,6).frame(height:height).frame(minHeight:48)
             HStack {
                 Text("60 秒前");Spacer();Text("30 秒");Spacer();Text("现在 · 峰值 \(Format.decimal(maximum,0)) \(unit)/s")
             }.font(TypeScale.caption.font).foregroundStyle(Ink.soft)

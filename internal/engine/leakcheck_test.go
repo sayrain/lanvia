@@ -10,18 +10,23 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/net/dns/dnsmessage"
 	"lanvia/internal/catalog"
+	"lanvia/internal/forward"
+	"lanvia/internal/policy"
+	"lanvia/internal/vpn"
 )
 
 func TestLeakCheckSTUNCodec(t *testing.T) {
@@ -95,8 +100,9 @@ func TestLeakCheckEndToEndModesAndFallbacks(t *testing.T) {
 
 	// 4. 启动本地真实 SOCKS5（支持 TCP + UDP）代理节点，把目标映射到代理侧回环端点
 	socksAddr := startLoopbackSOCKS5(t, map[string]string{
-		directTraceAddr: proxyTraceAddr,
-		directSTUNAddr:  proxySTUNAddr,
+		directTraceAddr:      proxyTraceAddr,
+		directSTUNAddr:       proxySTUNAddr,
+		"www.google.com:443": proxyTraceAddr,
 	})
 	socksHost, socksPortStr, _ := net.SplitHostPort(socksAddr)
 	var socksPort int
@@ -156,15 +162,15 @@ func TestLeakCheckEndToEndModesAndFallbacks(t *testing.T) {
 		if dns["status"] != "partial" || dns["proxyDNS"] != "198.51.100.53" || dns["method"] != "tcp" || dns["directDNS"] != "203.0.113.53" {
 			t.Fatalf("unexpected dns: %#v", dns)
 		}
-		if ipv6["status"] != "safe" {
-			t.Fatalf("unexpected ipv6: %#v", ipv6)
+		if ipv6["status"] == "safe" {
+			t.Fatalf("system proxy with unreachable direct IPv6 must not claim safe: %#v", ipv6)
 		}
 		if webrtc["status"] != "warning" || webrtc["directStunIP"] != "203.0.113.9" || webrtc["proxyStunIP"] != "198.51.100.42" {
 			t.Fatalf("expected WebRTC warning under system proxy only, got %#v", webrtc)
 		}
 	})
 
-	t.Run("开启 TUN 且节点支持 UDP 时四项全部安全无泄漏", func(t *testing.T) {
+	t.Run("开启 TUN 且节点支持 UDP 时实测项隔离且 IPv6 诚实标注已配置", func(t *testing.T) {
 		snap := leakSnapshot{
 			mode:        "rule",
 			nodeID:      "node-jp-1",
@@ -185,8 +191,8 @@ func TestLeakCheckEndToEndModesAndFallbacks(t *testing.T) {
 		if report["dns"].(event)["status"] != "safe" {
 			t.Fatalf("unexpected dns: %#v", report["dns"])
 		}
-		if report["ipv6"].(event)["status"] != "safe" {
-			t.Fatalf("unexpected ipv6: %#v", report["ipv6"])
+		if report["ipv6"].(event)["status"] != "configured" {
+			t.Fatalf("TUN IPv4 lock without IPv6 leak probe proof should be configured, not safe: %#v", report["ipv6"])
 		}
 		webrtc := report["webrtc"].(event)
 		if webrtc["status"] != "safe" || webrtc["proxyStunIP"] != "198.51.100.42" {
@@ -239,7 +245,7 @@ func TestLeakCheckEndToEndModesAndFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("开启 TUN 但节点未开启 UDP 时判定无公网泄漏且不回退直连", func(t *testing.T) {
+	t.Run("开启 TUN 但节点未开启 UDP 时仅标注已配置阻断回退而非绿色实测安全", func(t *testing.T) {
 		snap := leakSnapshot{
 			mode:     "rule",
 			nodeID:   "node-jp-1",
@@ -252,8 +258,98 @@ func TestLeakCheckEndToEndModesAndFallbacks(t *testing.T) {
 		}
 		report := executeLeakCheck(context.Background(), snap)
 		webrtc := report["webrtc"].(event)
-		if webrtc["status"] != "safe" || webrtc["proxyStunIP"] != "" || webrtc["nodeUDP"] != false {
-			t.Fatalf("expected blocked UDP safe status under TUN, got %#v", webrtc)
+		if webrtc["status"] != "configured" || webrtc["proxyStunIP"] != "" || webrtc["nodeUDP"] != false {
+			t.Fatalf("expected configured (not safe) when node UDP disabled under TUN, got %#v", webrtc)
+		}
+	})
+
+	t.Run("无响应或缺少直连基准时不得给出绿色安全结论", func(t *testing.T) {
+		// 1. 代理成功但直连对照不可用（traceEndpoints 仅对代理有效，直连用不同不可达端口）
+		unreachable := "127.0.0.1:1"
+		unreachableV6 := "127.0.0.1:2"
+		proxyOnlySocks := startLoopbackSOCKS5(t, map[string]string{
+			unreachable: proxyTraceAddr,
+		})
+		pHost, pPortStr, _ := net.SplitHostPort(proxyOnlySocks)
+		var pPort int
+		_, _ = fmt.Sscanf(pPortStr, "%d", &pPort)
+		proxyOnlyNode := catalog.Node{ID: "n-only", Name: "仅代理可达", Kind: "socks5", Server: pHost, Port: uint16(pPort), UDP: true}
+		cfgNoDirect := leakCheckConfig{
+			traceEndpoints:   []traceEndpoint{{addr: unreachable, serverName: "127.0.0.1", hostHeader: "127.0.0.1", path: "/cdn-cgi/trace"}},
+			traceV6Endpoints: []traceEndpoint{{addr: unreachableV6, serverName: "127.0.0.1", hostHeader: "127.0.0.1", path: "/cdn-cgi/trace"}},
+			dnsProxyTCP:      []dnsQueryTarget{{server: unreachableV6, name: "o-o.myaddr.l.google.com.", class: dnsmessage.ClassINET}},
+			dnsProxyDoH:      nil,
+			dnsDirectServer:  unreachableV6,
+			dnsDirectTarget:  dnsQueryTarget{name: "o-o.myaddr.l.google.com.", class: dnsmessage.ClassINET},
+			stunEndpoints:    []string{unreachableV6},
+			insecureTLS:      true,
+			timeout:          1500 * time.Millisecond,
+		}
+		report := executeLeakCheck(context.Background(), leakSnapshot{
+			mode:        "rule",
+			nodeID:      proxyOnlyNode.ID,
+			nodeName:    proxyOnlyNode.Name,
+			node:        proxyOnlyNode,
+			hasNode:     true,
+			tun:         true,
+			systemProxy: false,
+			proxyIPv6:   true,
+			netw:        catalog.Network{},
+			cfg:         cfgNoDirect,
+		})
+		if st := report["exitIP"].(event)["status"]; st == "safe" {
+			t.Fatalf("missing direct baseline must not report exitIP safe: %#v", report["exitIP"])
+		}
+		if st := report["dns"].(event)["status"]; st != "unverified" {
+			t.Fatalf("DNS timeout/no response must report unverified, got %#v", report["dns"])
+		}
+		if st := report["ipv6"].(event)["status"]; st != "unverified" {
+			t.Fatalf("IPv6 unreachable/timeout with proxyIPv6 enabled must report unverified, got %#v", report["ipv6"])
+		}
+		if st := report["webrtc"].(event)["status"]; st != "unverified" {
+			t.Fatalf("STUN no response under TUN must report unverified, got %#v", report["webrtc"])
+		}
+	})
+
+	t.Run("代理失败但直连成功时出口 IP 必须报错且不伪造代理 IP", func(t *testing.T) {
+		deadNode := catalog.Node{ID: "dead", Name: "失效节点", Kind: "socks5", Server: "127.0.0.1", Port: 1, UDP: true}
+		report := executeLeakCheck(context.Background(), leakSnapshot{
+			mode:        "rule",
+			nodeID:      deadNode.ID,
+			nodeName:    deadNode.Name,
+			node:        deadNode,
+			hasNode:     true,
+			systemProxy: true,
+			netw:        catalog.Network{},
+			cfg:         baseCfg,
+		})
+		exitIP := report["exitIP"].(event)
+		if exitIP["status"] != "error" || exitIP["proxyIP"] != "" || exitIP["directIP"] != "203.0.113.9" {
+			t.Fatalf("proxy failure with working direct must report error with empty proxyIP: %#v", exitIP)
+		}
+	})
+
+	t.Run("代理与直连出口 IP 相同时必须告警而非安全", func(t *testing.T) {
+		sameSocks := startLoopbackSOCKS5(t, map[string]string{
+			directTraceAddr: directTraceAddr,
+			directSTUNAddr:  directSTUNAddr,
+		})
+		sHost, sPortStr, _ := net.SplitHostPort(sameSocks)
+		var sPort int
+		_, _ = fmt.Sscanf(sPortStr, "%d", &sPort)
+		sameNode := catalog.Node{ID: "same", Name: "同出口节点", Kind: "socks5", Server: sHost, Port: uint16(sPort), UDP: true}
+		report := executeLeakCheck(context.Background(), leakSnapshot{
+			mode:     "rule",
+			nodeID:   sameNode.ID,
+			nodeName: sameNode.Name,
+			node:     sameNode,
+			hasNode:  true,
+			tun:      true,
+			netw:     catalog.Network{},
+			cfg:      baseCfg,
+		})
+		if report["exitIP"].(event)["status"] != "warning" {
+			t.Fatalf("same proxy and direct exit IP must warn: %#v", report["exitIP"])
 		}
 	})
 
@@ -267,10 +363,319 @@ func TestLeakCheckEndToEndModesAndFallbacks(t *testing.T) {
 		if report["directOnly"] != true ||
 			report["exitIP"].(event)["status"] != "direct" ||
 			report["dns"].(event)["status"] != "direct" ||
+			report["ipv6"].(event)["status"] != "direct" ||
 			report["webrtc"].(event)["status"] != "direct" {
 			t.Fatalf("expected direct statuses, got %#v", report)
 		}
 	})
+}
+
+func TestLeakCheckReflectionEvidence(t *testing.T) {
+	const public, other = "198.51.100.26", "203.0.113.6"
+	s := leakSnapshot{tun: true, hasNode: true}
+	s.node.UDP = true
+	for _, tc := range []struct{ name, proxy, direct, reflected, want string }{
+		{"same public exit", public, public, public, "unverified"},
+		{"neither HTTP trace", "", "", public, "unverified"},
+		{"no direct trace", public, "", public, "unverified"},
+		{"no proxy trace", "", public, public, "unverified"},
+		{"same reflection with distinct exits", other, public, public, "leak"},
+		{"distinct reflections", other, public, other, "safe"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := traceResult{ip: tc.proxy}, traceResult{ip: tc.direct}
+			dns := evaluateDNS(s, "proxy", a, b, tc.reflected, "tcp", public)
+			stun := evaluateWebRTC(s, "proxy", a, b, tc.reflected, true, public)
+			for kind, report := range map[string]event{"DNS": dns, "STUN": stun} {
+				if report["status"] != tc.want || tc.reflected == public && strings.Contains(report["summary"].(string), "不同") {
+					t.Errorf("%s got %v, want %s", kind, report, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestLeakCheckDirectModeHonorsCompany(t *testing.T) {
+	var reply event
+	e := newEngine(t.TempDir(), func(v event) {
+		if v["event"] == "response" {
+			reply = v
+		}
+	})
+	if err := e.start(""); err != nil {
+		t.Fatal(err)
+	}
+	defer e.close()
+	if _, err := e.handle(command{Op: "mode", Mode: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	setupRouteVPN(e, []vpn.Resource{{Host: "www.google.com", Protocol: "tcp", From: 443, To: 443}})
+	startRouteVPN(t, e, "connected")
+	plan := *e.router.Plan()
+	plan.Network.Dial = func(_ context.Context, network, addr string) (net.Conn, error) {
+		t.Errorf("unexpected probe on an enterprise route: %s %s", network, addr)
+		return nil, catalog.Unsafe
+	}
+	e.router.Update(&plan)
+	e.leakConfig = &leakCheckConfig{
+		traceEndpoints:   []traceEndpoint{{addr: "127.0.0.1:443"}},
+		traceV6Endpoints: []traceEndpoint{{addr: "[::1]:443"}},
+		dnsDirectServer:  "127.0.0.1:53",
+		dnsDirectTarget:  dnsQueryTarget{name: "example.test.", class: dnsmessage.ClassINET},
+		stunEndpoints:    []string{"127.0.0.1:3478"},
+		timeout:          time.Second,
+	}
+	if got := e.router.Decide(policy.Destination{Host: "www.google.com", Port: 443, Network: "tcp"}); got.Target != policy.Enterprise {
+		t.Fatal("fixture must match the corporate tunnel", got)
+	}
+	if _, err := e.handle(command{Op: "leakCheck", Ticket: "vpn"}); err != deferred {
+		t.Fatal(err)
+	}
+	select {
+	case job := <-e.jobs:
+		job(e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("leak check hung")
+	}
+	report, _ := reply["data"].(event)
+	if report["routeOutcome"] != "vpn" || report["directOnly"] != false {
+		t.Fatalf("company route mislabeled in direct mode: %v", report)
+	}
+	for _, metric := range []string{"exitIP", "dns", "ipv6", "webrtc"} {
+		section := report[metric].(event)
+		if section["status"] != "configured" || !strings.Contains(section["summary"].(string), "未向公共诊断服务发送探测") {
+			t.Errorf("expected a skipped probe for %s: %v", metric, section)
+		}
+	}
+}
+
+// Probe the first candidate even when a real connection needs a fallback.
+func TestLeakCheckMatchesActualForwardingOrder(t *testing.T) {
+	tlsCert := makeSelfSignedLoopbackCert(t)
+	proxyTraceAddr := startLoopbackTraceServer(t, tlsCert, "198.51.100.42", "JP", "NRT")
+	directTraceAddr := startLoopbackTraceServer(t, tlsCert, "203.0.113.9", "CN", "SHA")
+	proxyDNSTCPAddr := startLoopbackDNSTCP(t, "198.51.100.53")
+	directDNSUDPAddr := startLoopbackDNSUDP(t, "203.0.113.53")
+	proxySTUNAddr := startLoopbackSTUN(t, netip.MustParseAddr("198.51.100.42"))
+	directSTUNAddr := startLoopbackSTUN(t, netip.MustParseAddr("203.0.113.9"))
+
+	socksAddr := startLoopbackSOCKS5(t, map[string]string{
+		directTraceAddr:      proxyTraceAddr,
+		directSTUNAddr:       proxySTUNAddr,
+		"www.google.com:443": proxyTraceAddr,
+	})
+	socksHost, socksPortStr, _ := net.SplitHostPort(socksAddr)
+
+	cases := []struct {
+		name           string
+		mode           string
+		members        string
+		wantFirstCand  string
+		wantRoute      string
+		wantExitStatus string
+		wantProxyIP    string
+		failDirect     bool
+	}{
+		{
+			name: "直连失败后走备用代理，检测仅报告首选",
+			mode: "rule", members: "[DIRECT, 测试代理]", failDirect: true,
+			wantFirstCand: "DIRECT", wantRoute: "direct", wantExitStatus: "direct",
+		},
+		{
+			name:           "DIRECT 优先于代理节点",
+			mode:           "rule",
+			members:        "[DIRECT, 测试代理]",
+			wantFirstCand:  "DIRECT",
+			wantRoute:      "direct",
+			wantExitStatus: "direct",
+			wantProxyIP:    "",
+		},
+		{
+			name:           "REJECT 优先于代理节点",
+			mode:           "rule",
+			members:        "[REJECT, 测试代理]",
+			wantFirstCand:  "REJECT",
+			wantRoute:      "reject",
+			wantExitStatus: "blocked",
+			wantProxyIP:    "",
+		},
+		{
+			name:           "代理节点优先于 DIRECT",
+			mode:           "rule",
+			members:        "[测试代理, DIRECT]",
+			wantFirstCand:  "node",
+			wantRoute:      "proxy",
+			wantExitStatus: "safe",
+			wantProxyIP:    "198.51.100.42",
+		},
+		{
+			name:           "全局模式 DIRECT 优先于代理节点",
+			mode:           "global",
+			members:        "[DIRECT, 测试代理]",
+			wantFirstCand:  "DIRECT",
+			wantRoute:      "direct",
+			wantExitStatus: "direct",
+			wantProxyIP:    "",
+		},
+		{
+			name:           "全局模式 REJECT 优先于代理节点",
+			mode:           "global",
+			members:        "[REJECT, 测试代理]",
+			wantFirstCand:  "REJECT",
+			wantRoute:      "reject",
+			wantExitStatus: "blocked",
+			wantProxyIP:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var replies []event
+			e := newEngine(t.TempDir(), func(ev event) {
+				if ev["event"] == "response" {
+					replies = append(replies, ev)
+				}
+			})
+			if err := e.start(""); err != nil {
+				t.Fatal(err)
+			}
+			defer e.close()
+
+			yamlText := fmt.Sprintf(`
+proxies:
+  - {name: 测试代理, type: socks5, server: %s, port: %s, udp: true}
+proxy-groups:
+  - {name: 出口组, type: fallback, proxies: %s}
+rules:
+  - MATCH,出口组
+`, socksHost, socksPortStr, tc.members)
+
+			prev, err := e.handle(command{Op: "previewFile", Name: "对照组", Text: yamlText})
+			if err != nil {
+				t.Fatal(err)
+			}
+			token := prev.(event)["token"].(string)
+			if _, err := e.handle(command{Op: "applyPreview", ID: token, Name: "对照组"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.handle(command{Op: "mode", Mode: tc.mode}); err != nil {
+				t.Fatal(err)
+			}
+			// 模拟系统代理已开启，确保不因未接管掩盖错误隔离判断
+			e.sysProxy = &stubSysProxyLease{done: make(chan struct{}), recoveryCh: make(chan struct{})}
+			e.leakConfig = &leakCheckConfig{
+				traceEndpoints:  []traceEndpoint{{addr: directTraceAddr, serverName: "127.0.0.1", hostHeader: "127.0.0.1", path: "/cdn-cgi/trace"}},
+				dnsProxyTCP:     []dnsQueryTarget{{server: proxyDNSTCPAddr, name: "o-o.myaddr.l.google.com.", class: dnsmessage.ClassINET}},
+				dnsDirectServer: directDNSUDPAddr,
+				dnsDirectTarget: dnsQueryTarget{name: "o-o.myaddr.l.google.com.", class: dnsmessage.ClassINET},
+				stunEndpoints:   []string{directSTUNAddr},
+				insecureTLS:     true,
+				timeout:         3 * time.Second,
+			}
+
+			// 注入离线受控转发网络，用真实 e.router.Dial 实测实际转发流向（零外网连接）
+			pCopy := *e.router.Plan()
+			pCopy.BlockProxyIPv6 = false
+			pCopy.Network.Lookup = func(_ context.Context, host string) ([]netip.Addr, error) {
+				if host == "www.google.com" {
+					return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+				}
+				return nil, catalog.Unsafe
+			}
+			pCopy.Network.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr == "93.184.216.34:443" {
+					if tc.failDirect {
+						return nil, errors.New("direct fixture offline")
+					}
+					return (&net.Dialer{}).DialContext(ctx, network, directTraceAddr)
+				}
+				if addr == socksAddr || addr == directTraceAddr || addr == directDNSUDPAddr || addr == directSTUNAddr {
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				}
+				return nil, catalog.Unsafe
+			}
+			e.router.Update(&pCopy)
+
+			// 真实调用 Router.Dial 验证实际转发结果并与检测报告逐项一致
+			dialConn, dialErr := e.router.Dial(t.Context(), policy.Destination{Host: "www.google.com", Port: 443, Network: "tcp"})
+			switch tc.wantRoute {
+			case "reject":
+				if dialConn != nil {
+					dialConn.Close()
+				}
+				if !errors.Is(dialErr, forward.Blocked) {
+					t.Fatalf("expected actual router.Dial to return forward.Blocked, got err=%v", dialErr)
+				}
+			case "direct":
+				if dialErr != nil {
+					t.Fatalf("actual direct router.Dial failed: %v", dialErr)
+				}
+				res := fetchTraceOverConn(t.Context(), dialConn, traceEndpoint{serverName: "127.0.0.1", hostHeader: "127.0.0.1", path: "/cdn-cgi/trace"}, time.Now(), true)
+				dialConn.Close()
+				want := "203.0.113.9"
+				if tc.failDirect {
+					want = "198.51.100.42"
+				}
+				if res.ip != want {
+					t.Fatalf("expected actual forwarding to hit %s, got %q err=%v", want, res.ip, res.err)
+				}
+			case "proxy":
+				if dialErr != nil {
+					t.Fatalf("actual proxy router.Dial failed: %v", dialErr)
+				}
+				res := fetchTraceOverConn(t.Context(), dialConn, traceEndpoint{serverName: "127.0.0.1", hostHeader: "127.0.0.1", path: "/cdn-cgi/trace"}, time.Now(), true)
+				dialConn.Close()
+				if res.ip != "198.51.100.42" {
+					t.Fatalf("expected actual proxy forwarding to hit 198.51.100.42, got %q err=%v", res.ip, res.err)
+				}
+			}
+
+			// 对照真实转发器决策的候选首位
+			plan := e.router.Plan()
+			dec := e.router.Decide(policy.Destination{Host: "www.google.com", Port: 443, Network: "tcp"})
+			cands, _ := plan.Index.Inspect(dec.Target, "tcp")
+			if len(cands) == 0 {
+				t.Fatalf("expected non-empty forwarding candidates")
+			}
+			if tc.wantFirstCand == "node" {
+				if _, ok := plan.Index.Nodes[cands[0]]; !ok {
+					t.Fatalf("expected first candidate to be node, got %v", cands)
+				}
+			} else if cands[0] != tc.wantFirstCand {
+				t.Fatalf("expected first candidate %s, got %v", tc.wantFirstCand, cands)
+			}
+
+			if _, err := e.handle(command{Op: "leakCheck", Ticket: "lc"}); err != deferred {
+				t.Fatalf("expected deferred leakCheck, got %v", err)
+			}
+			select {
+			case job := <-e.jobs:
+				job(e)
+			case <-time.After(5 * time.Second):
+				t.Fatalf("leakCheck timed out")
+			}
+			if len(replies) == 0 {
+				t.Fatalf("missing leakCheck reply")
+			}
+			report := replies[len(replies)-1]["data"].(event)
+			if gotRoute := report["routeOutcome"]; gotRoute != tc.wantRoute {
+				t.Fatalf("routeOutcome=%v, want %s (report=%#v)", gotRoute, tc.wantRoute, report)
+			}
+			exitIP := report["exitIP"].(event)
+			if tc.failDirect {
+				detail := exitIP["summary"].(string)
+				if exitIP["directIP"] != "203.0.113.9" || !strings.Contains(detail, "首选") || strings.Contains(detail, "不走后续") {
+					t.Fatalf("misleading fallback description: %s", detail)
+				}
+			}
+			if exitIP["status"] != tc.wantExitStatus {
+				t.Fatalf("exitIP.status=%v, want %s (exitIP=%#v)", exitIP["status"], tc.wantExitStatus, exitIP)
+			}
+			if exitIP["proxyIP"] != tc.wantProxyIP {
+				t.Fatalf("exitIP.proxyIP=%v, want %q (exitIP=%#v)", exitIP["proxyIP"], tc.wantProxyIP, exitIP)
+			}
+		})
+	}
 }
 
 func TestLeakCheckCommandRejectsConcurrentRuns(t *testing.T) {
@@ -301,6 +706,131 @@ func TestLeakCheckCommandRejectsConcurrentRuns(t *testing.T) {
 	}
 	if e.leakChecking {
 		t.Fatalf("expected leakChecking reset after completion")
+	}
+}
+
+func TestLeakCheckStandaloneProxyGuardAndExchangeDNS(t *testing.T) {
+	cert := makeSelfSignedLoopbackCert(t)
+	proxyTrace := startLoopbackTraceServer(t, cert, "198.51.100.42", "JP", "NRT")
+	directTrace := startLoopbackTraceServer(t, cert, "203.0.113.9", "CN", "SJC")
+	proxyDNS := startLoopbackDNSTCP(t, "198.51.100.53")
+	directSTUN := startLoopbackSTUN(t, netip.MustParseAddr("203.0.113.9"))
+
+	socksAddr := startLoopbackSOCKS5(t, map[string]string{
+		directTrace: proxyTrace,
+		proxyDNS:    proxyDNS,
+	})
+	host, portStr, _ := net.SplitHostPort(socksAddr)
+	var port uint16
+	fmt.Sscanf(portStr, "%d", &port)
+
+	var replies []event
+	e := newEngine(t.TempDir(), func(ev event) {
+		if ev["event"] == "response" {
+			replies = append(replies, ev)
+		}
+	})
+	if err := e.start(""); err != nil {
+		t.Fatal(err)
+	}
+	defer e.close()
+
+	proxyNode := catalog.Node{
+		ID:     "proxy-standalone-id",
+		Name:   "独立代理测试节点",
+		Kind:   "socks5",
+		Server: host,
+		Port:   port,
+		UDP:    true,
+		Feed:   "f1",
+	}
+
+	e.doc.Policy.Mode = "rule"
+	e.doc.Policy.Selected = proxyNode.ID
+	e.doc.Feeds = []catalog.Feed{{
+		ID:      "f1",
+		Name:    "test",
+		Enabled: true,
+		Parsed: catalog.Parsed{
+			Nodes: []catalog.Node{proxyNode},
+			Rules: []policy.Rule{{Kind: "MATCH", Target: proxyNode.ID, Source: "f1"}},
+		},
+	}}
+	p, err := e.compile(e.doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Network.Dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == socksAddr || addr == directTrace || addr == directSTUN {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		return nil, catalog.Unsafe
+	}
+	e.router.Update(p)
+
+	// 场景 A：免安装独立 ProxyGuard 模式（e.sysProxy == nil，但本地监听 e.proxy != nil）
+	e.leakConfig = &leakCheckConfig{
+		traceEndpoints:  []traceEndpoint{{addr: directTrace, serverName: "127.0.0.1", hostHeader: "127.0.0.1", path: "/cdn-cgi/trace"}},
+		dnsProxyTCP:     []dnsQueryTarget{{server: proxyDNS, name: "o-o.myaddr.l.google.com.", class: dnsmessage.ClassINET}},
+		dnsDirectTarget: dnsQueryTarget{name: "o-o.myaddr.l.google.com.", class: dnsmessage.ClassINET},
+		stunEndpoints:   []string{directSTUN},
+		timeout:         3 * time.Second,
+		insecureTLS:     true,
+	}
+
+	// 未启动本地监听时，即使传入 On=true 也绝不伪报 systemProxy=true
+	if _, err := e.handle(command{Op: "leakCheck", Ticket: "no-listener", On: true}); err != deferred {
+		t.Fatalf("expected deferred, got %v", err)
+	}
+	select {
+	case job := <-e.jobs:
+		job(e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for no-listener leakCheck")
+	}
+	if len(replies) == 0 {
+		t.Fatal("missing leakCheck response")
+	}
+	if got := replies[len(replies)-1]["data"].(event)["systemProxy"].(bool); got {
+		t.Fatalf("must not report systemProxy=true without active local listener")
+	}
+
+	// 启动真实本地监听（模拟 ProxyGuard 独立系统代理），传入 On=true 后必须识别为 systemProxy=true 并正确报告 WebRTC 泄漏风险
+	if _, err := e.handle(command{Op: "proxy", On: true}); err != nil {
+		t.Fatalf("start local proxy listener: %v", err)
+	}
+	defer func() { _, _ = e.handle(command{Op: "proxy", On: false}) }()
+
+	// 同时注入自定义 ExchangeDNS 验证 TUN/链路本地 IPv6 DNS 走 ExchangeDNS 对照
+	exchangeCalled := false
+	plan := *e.router.Plan()
+	plan.Network.ExchangeDNS = func(ctx context.Context, req []byte) ([]byte, error) {
+		exchangeCalled = true
+		return buildTXTReply(req, "203.0.113.53"), nil
+	}
+	e.router.ReplaceNetwork(&plan)
+
+	if _, err := e.handle(command{Op: "leakCheck", Ticket: "guard-active", On: true}); err != deferred {
+		t.Fatalf("expected deferred, got %v", err)
+	}
+	select {
+	case job := <-e.jobs:
+		job(e)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for guard-active leakCheck")
+	}
+	data := replies[len(replies)-1]["data"].(event)
+	if !data["systemProxy"].(bool) {
+		t.Fatalf("standalone ProxyGuard mode must report systemProxy=true, got %#v", data)
+	}
+	if !exchangeCalled {
+		t.Fatalf("probeDirectDNS must prefer Network.ExchangeDNS when dnsDirectServer is empty")
+	}
+	if dnsRes := data["dns"].(event); dnsRes["directDNS"] != "203.0.113.53" {
+		t.Fatalf("expected directDNS from ExchangeDNS, got %#v", dnsRes)
+	}
+	if webrtc := data["webrtc"].(event); webrtc["status"] != "warning" || webrtc["directStunIP"] != "203.0.113.9" {
+		t.Fatalf("standalone ProxyGuard must report WebRTC warning with directStunIP, got %#v", webrtc)
 	}
 }
 
@@ -575,10 +1105,13 @@ func handleTestSOCKS5(c net.Conn, rewrite map[string]string) {
 		return
 	}
 	switch req[1] {
-	case 1: // CONNECT
+	case 1: // CONNECT（严格限定仅允许本机回环或白名单映射目标，禁止任何外部出网连接）
 		target := dstAddr
 		if mapped, ok := rewrite[dstAddr]; ok {
 			target = mapped
+		} else if host, _, err := net.SplitHostPort(dstAddr); err != nil || host != "127.0.0.1" {
+			_, _ = c.Write([]byte{5, 2, 0, 1, 0, 0, 0, 0, 0, 0})
+			return
 		}
 		up, err := net.DialTimeout("tcp", target, 2*time.Second)
 		if err != nil {
@@ -633,6 +1166,8 @@ func handleTestSOCKS5(c net.Conn, rewrite map[string]string) {
 			dialTarget := target
 			if mapped, ok := rewrite[target]; ok {
 				dialTarget = mapped
+			} else if host, _, err := net.SplitHostPort(target); err != nil || host != "127.0.0.1" {
+				continue
 			}
 			up, err := net.DialTimeout("udp", dialTarget, 2*time.Second)
 			if err != nil {

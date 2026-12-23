@@ -39,6 +39,7 @@ struct ProbeReport {
         case "probe_certificate":return ("证书异常","证书验证失败。请核对系统时间，并请服务商检查证书有效期、域名和信任链。")
         case "probe_tls":return ("TLS 失败","未完成 TLS 握手。请核对节点端口及 TLS 设置。")
         case "probe_websocket":return ("WS 失败","WebSocket 握手失败，请核对路径和主机名。")
+        case "probe_grpc":return ("gRPC 失败","请核对节点是否支持 HTTP/2，以及 gRPC 服务名是否正确。")
         case "probe_status":return ("响应异常","目标未返回预期 HTTP 204（可能被跳转、劫持或要求认证），请检查节点或切换其他节点。")
         case "invalid_node":return ("节点已变更","请刷新节点列表后重试。")
         default:return ("不可达","请检查网络或更换节点后重试。")
@@ -135,6 +136,7 @@ enum Format {
     static func transport(_ n:Fields) -> String {
         let kind=n.string("kind")
         if kind=="http" && n.bool("tls") {return "HTTPS"}
+        if n.bool("grpc") {return Format.kind(kind)+" · gRPC"}
         return Format.kind(kind)+(n.bool("ws") ? " · WSS" : n.bool("tls") && kind != "trojan" ? " · TLS" : "")
     }
     static func auth(_ p:Fields) -> String {
@@ -253,7 +255,6 @@ struct Quota {
     }
     var networkActive:Bool { systemProxy || tun }
     var manualScopeCount:Int {policy.strings("domains").count + policy.strings("networks").count}
-    var protectedCount:Int {manualScopeCount + state.number("learnedCount")}
     var recovery:Bool {state.bool("recovered")}
     var busyJobs:Fields {state.object("running")}
     func latency(_ id:String) -> String {

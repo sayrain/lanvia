@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 enum Page:String, CaseIterable, Identifiable {
-    case overview, proxy, subscriptions, vpn, rules, connections, stats, logs, settings
+    case overview, proxy, vpn, subscriptions, rules, connections, stats, logs, settings
     var id:String { rawValue }
     /// 侧栏主导航保留 6 个核心入口，网络连接 / 流量统计 / 日志诊断整合在「网络活动」内以原生分段切换。
     static let primarySidebar:[Page] = [.overview, .proxy, .vpn, .subscriptions, .rules, .connections]
@@ -57,11 +57,15 @@ final class Navigation:ObservableObject {
     // SwiftUI can retain a dismissed sheet. Release transient input when
     // the selection changes, independently of the view's eventual teardown.
     weak var subscriptionInput:SubscriptionAddressField?
+    var sheetChanged: ((Bool) -> Void)?
     @Published var editor:Editor? {
         didSet {
             if oldValue == .feed && editor != .feed {
                 subscriptionInput?.clear()
                 subscriptionInput=nil
+            }
+            if (oldValue != nil) != (editor != nil) {
+                sheetChanged?(editor != nil)
             }
         }
     }
@@ -77,8 +81,14 @@ final class Navigation:ObservableObject {
     @Published var focusSignal = 0
     @Published var confirmWiFiLogin = false
     func requestWiFiLogin() {
+        let hadSheet = editor != nil
+        if hadSheet { dismiss() }
         show(.overview)
-        confirmWiFiLogin = true
+        if hadSheet {
+            DispatchQueue.main.async { [weak self] in self?.confirmWiFiLogin = true }
+        } else {
+            confirmWiFiLogin = true
+        }
     }
     @Published var selectedFeed = ""
     @Published var selectedGroup = ""
@@ -142,6 +152,12 @@ final class Navigation:ObservableObject {
         original = values
         editor = next
     }
+    /// 从菜单栏或全局入口弹出模态引导/编辑页时，先关闭菜单并拉起主窗口，避免弹窗隐藏在后台窗口上。
+    func present(_ next:Editor,_ values:Fields=[:]) {
+        closeMenu?()
+        bringForward?()
+        edit(next, values)
+    }
     func dismiss() {
         editor = nil
         original = [:]
@@ -164,7 +180,12 @@ final class Navigation:ObservableObject {
         edit(.rule,["kind":kind,"value":value,"target":target,"disabled":false,"index":1,"quick":true])
     }
     func search() {
-        if page == .overview { page = .settings }
-        focusSignal &+= 1
+        guard editor == nil else { return }
+        if page == .overview {
+            page = .settings
+            DispatchQueue.main.async { [weak self] in self?.focusSignal &+= 1 }
+        } else {
+            focusSignal &+= 1
+        }
     }
 }

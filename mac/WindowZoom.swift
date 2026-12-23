@@ -42,7 +42,7 @@ extension View {
     static let steps=[80,90,100,110,125,150]
     static let base=NSSize(width:912,height:614)
     @Published private(set) var factor:CGFloat=1
-    private(set) var percent=100
+    @Published private(set) var percent=100
     private var reference:NSSize?
     private var lastApplied:NSSize?
     private var applying=false

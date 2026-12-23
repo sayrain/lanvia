@@ -38,6 +38,9 @@ func (e *Engine) beginFetch(c command) error {
 		if c.ID != "" && f.URL == "" {
 			old := e.doc.Feeds[e.doc.Feed(c.ID)]
 			f.URL = old.URL
+			// Re-previewing the saved URL keeps its existing permission.
+			// A different, explicitly supplied URL never inherits it.
+			f.ViaSystem = old.ViaSystem
 			if f.Name == "" {
 				f.Name = old.Name
 			}
@@ -56,7 +59,7 @@ func (e *Engine) beginFetch(c command) error {
 	// A provider cannot grant access to a local proxy. Only the user's
 	// explicit URL or that exact approved subscription may use this path.
 	var proxy func(string) uint16
-	if e.session == nil && e.proxy == nil && ((!update && c.Link != "") || (update && f.ViaSystem)) {
+	if e.session == nil && e.proxy == nil && ((!update && c.Link != "") || f.ViaSystem) {
 		proxy = systemFeedProxy
 		transport.Self = e.router.IsListener
 	}
@@ -73,7 +76,7 @@ func (e *Engine) beginFetch(c command) error {
 		defer cancel()
 		text, usage, proxied, err := transport.Fetch(ctx, f.URL, proxy)
 		if !update {
-			f.ViaSystem = proxied
+			f.ViaSystem = f.ViaSystem || proxied
 		}
 		if err == nil {
 			err = parseDownload(&f, text, usage, update)
@@ -92,6 +95,9 @@ func (e *Engine) beginFetch(c command) error {
 					// user may have changed groups during an update.
 					if err == nil && e.affected(f) > 0 {
 						err = catalog.Removed
+					}
+					if err == nil && e.tlsDowngraded(f) > 0 {
+						err = catalog.TLSDowngrade
 					}
 					if err == nil {
 						// 合并下载结果时保留本地最新的启用开关、名称、刷新周期与证书策略，

@@ -1,5 +1,15 @@
 # Lanvia（岚渡）验收记录
 
+## 0.13.1 发布验收记录
+
+2026-12-23 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书
+
+- **定向缺陷修复与全量隔离副本反向验证**：针对 0.13.0 独立复审提出的 2 项 P1、4 项 P2 及更新测试有效性缺口完成逐项复现、最小修复与 10 项隔离副本反向验证（含令 `installNow()` 直接返回验证手动更新测试精准拦截）。
+- **新增 gRPC 传输、网关隔离与 16 项最新前后端缺陷回归**：通过 `TestGRPC*`（含 `null` 标量与 443 默认端口 `:authority`）、`TestLeakCheck*`（含实际 `Router.Dial` 转发顺序对照、无响应禁标安全、独立 `ProxyGuard` 状态同步及 `ExchangeDNS`）、`TestSubscriptionRefreshBlocksTLSDowngrade`（真实自签 TLS 节点握手验证）、`TestGlobalModeReimportAfterDeletingLastFeed` 及 `gateway_test.go` 交接期序号对齐验证。
+- **全套原生、构建与更新链验收**：通过 `make test`（含 `-race` 全部 8 个 Go 包、`proxy-test`、`guard.py`、`contract` 1632 用例、`physical-test`、`proxy-txn-test`、`upgrade-test`、`xpc-test`、`file-test`、`update-checks`）、`offline-routes-test`（含最小窗口 `912×614` 零溢出护栏、表单告警隔离、打码解耦、快捷键与菜单拉起主窗）、`offline-auth-test`（无验证码/动态口令/短信验证码/跨内核重启与临时换号）、`components-test`、`uninstall-test`、`update-test`（19 项正式手动交接与重查保包演练）、`make release-check`、固定证书签名 DMG、7 个公开 Release 附件及 Ed25519 本地与线上 `--online` 验签。
+
+---
+
 ## 0.13.0 发布验收记录
 
 2026-12-23 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书

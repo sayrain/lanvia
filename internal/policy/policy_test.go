@@ -11,7 +11,7 @@ func TestIntranetWins(t *testing.T) {
 	for _, scene := range []string{Personal, Away, Office} {
 		for _, mode := range []string{"direct", "rule", "global"} {
 			c := Config{Scene: scene, Mode: mode, Selected: "external", Domains: []string{"corp.test"}, Networks: []string{"10.42.0.0/16", "fd00:8::/32"},
-				Learned: []vpn.Resource{{Host: "172.22.2.1~172.22.2.9", From: 22, To: 22, Protocol: "tcp"}},
+				Gateway: []vpn.Resource{{Host: "172.22.2.1~172.22.2.9", From: 22, To: 22, Protocol: "tcp"}},
 				Local:   []Rule{{Kind: "DOMAIN", Value: "git.corp.test", Target: Direct}}}
 			table, err := Compile(c, []Rule{{Kind: "MATCH", Target: "external", Source: "feed"}})
 			if err != nil {
@@ -135,7 +135,7 @@ func TestIndexPreservesFirstHit(t *testing.T) {
 }
 func TestPriorGatewayDoesNotAuthorizeCurrentSession(t *testing.T) {
 	r := vpn.Resource{Host: "old.example", Protocol: "tcp", From: 22, To: 22}
-	table, e := Compile(Config{Scene: Away, Mode: "rule", Learned: []vpn.Resource{r}}, nil)
+	table, e := Compile(Config{Scene: Away, Mode: "rule", Gateway: []vpn.Resource{r}}, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -155,7 +155,7 @@ func TestPriorGatewayDoesNotAuthorizeCurrentSession(t *testing.T) {
 func TestManualBoundaryDoesNotGrantAnotherResource(t *testing.T) {
 	for _, host := range []string{"build.corp.test", "10.23.1.2"} {
 		r := vpn.Resource{Host: host, From: 22, To: 22, Protocol: "tcp"}
-		table, err := Compile(Config{Mode: "global", Scene: Away, Selected: "node", Domains: []string{"corp.test"}, Networks: []string{"10.23.0.0/16"}, Learned: []vpn.Resource{r}}, nil)
+		table, err := Compile(Config{Mode: "global", Scene: Away, Selected: "node", Domains: []string{"corp.test"}, Networks: []string{"10.23.0.0/16"}, Gateway: []vpn.Resource{r}}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -177,7 +177,7 @@ func TestManualBoundaryDoesNotGrantAnotherResource(t *testing.T) {
 func BenchmarkProtectedSuffix(b *testing.B) {
 	c := Config{Mode: "rule", Scene: Follow}
 	for i := 0; i < 30000; i++ {
-		c.Learned = append(c.Learned, vpn.Resource{Host: fmt.Sprintf("internal%d.corp.test", i), Protocol: "all", To: 65535})
+		c.Gateway = append(c.Gateway, vpn.Resource{Host: fmt.Sprintf("internal%d.corp.test", i), Protocol: "all", To: 65535})
 	}
 	table, err := Compile(c, nil)
 	if err != nil {
@@ -192,7 +192,7 @@ func BenchmarkProtectedSuffix(b *testing.B) {
 // must not imply DIRECT or REJECT. Existing local and provider rules decide.
 func TestSessionOverlayDoesNotReplaceOrdinaryPolicy(t *testing.T) {
 	resource := vpn.Resource{Host: "db.private.test", Protocol: "tcp", From: 5432, To: 5432}
-	table, err := Compile(Config{Scene: "connection", Mode: "rule", Domains: []string{"corp.test"}, Networks: []string{"10.52.0.0/16"}, Learned: []vpn.Resource{resource},
+	table, err := Compile(Config{Scene: "connection", Mode: "rule", Domains: []string{"corp.test"}, Networks: []string{"10.52.0.0/16"}, Gateway: []vpn.Resource{resource},
 		Local: []Rule{{ID: "block", Kind: "DOMAIN", Value: "blocked.corp.test", Target: Block}, {ID: "direct", Kind: "DOMAIN", Value: "local.corp.test", Target: Direct}},
 	}, []Rule{
 		{Source: "sub", ID: "private", Kind: "IP-CIDR", Value: "10.0.0.0/8", NoResolve: true, Target: Direct},

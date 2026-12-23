@@ -82,6 +82,7 @@ type Engine struct {
 	lock                 *os.File
 	doc                  store.Document
 	localDNS             policy.LocalDNS
+	gateway              vpn.Info // current admission only, never part of e.doc
 	undo                 *store.Document
 	undoKind             string
 	undoFeedID           string
@@ -135,6 +136,7 @@ type Engine struct {
 	inspectLiveProxy       func(uint16) capture.ProxyRecoverResult
 	wifiChecking           bool
 	leakChecking           bool
+	exitRevision           uint64
 	leakConfig             *leakCheckConfig
 	lastSaved              uint64
 	historySize            int
@@ -145,6 +147,11 @@ func newEngine(root string, emit func(event)) *Engine {
 	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, recoverSysProxy: capture.RecoverSystemProxy, identifyService: capture.IdentifyService, upgradeService: capture.UpgradeService, inspectLiveProxy: capture.InspectLiveSystemProxy, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
 }
 func (e *Engine) compile(doc store.Document) (*forward.Plan, error) {
+	return e.compileFor(doc, e.gateway)
+}
+
+func (e *Engine) compileFor(doc store.Document, gateway vpn.Info) (*forward.Plan, error) {
+	doc.Policy.Gateway = gateway.Resources
 	table, index, remote, err := doc.Compile(e.health)
 	if err != nil {
 		return nil, err
@@ -156,7 +163,7 @@ func (e *Engine) compile(doc store.Document) (*forward.Plan, error) {
 		state, link := e.vpn.Snapshot()
 		// Protect manual ranges during the entire admission hand-off.
 		enforce := link != nil || state.Phase == "connecting" || state.Phase == "otp"
-		if err := e.session.Check(table.CaptureRanges(enforce, state.Grants)); err != nil {
+		if err := e.session.Check(table.CaptureRanges(enforce, gateway.Grants)); err != nil {
 			return nil, err
 		}
 		n = e.session.Network()
@@ -274,30 +281,26 @@ func (e *Engine) admit(ctx context.Context, info vpn.Info) error {
 			ack <- ctx.Err()
 			return
 		}
-		// Always check this login, even if the complete grant set had been
-		// learned on another physical network. History alone cannot reserve IPs.
-		if e.session != nil {
-			candidate, err := policy.Compile(policy.Config{Mode: "rule", Scene: policy.Follow,
-				Networks: e.doc.Policy.Networks, Learned: info.Resources}, nil)
-			if err != nil {
-				ack <- vpn.Denied
-				return
-			}
-			if err = e.session.Check(candidate.CaptureRanges(true, info.Grants)); err != nil {
+		// Install the checked table before the manager publishes its link.
+		// MatchSession additionally requires that live link and its exact
+		// grant set. A test login must never change the running plan.
+		next, err := e.compileFor(e.doc, info)
+		if err != nil {
+			if errors.Is(err, capture.Conflict) {
 				ack <- vpn.RouteConflict
-				return
+			} else {
+				ack <- vpn.Denied
 			}
-		}
-		next := e.doc.Clone()
-		if !next.Learn(info.Resources) {
-			ack <- nil
 			return
 		}
-		err := e.apply(next, false, true)
-		if err != nil {
-			err = vpn.Denied
+		state, _ := e.vpn.Snapshot()
+		if !state.Test && ctx.Err() == nil && len(info.Resources) > 0 {
+			e.gateway = vpn.Info{Resources: info.Resources, Grants: info.Grants}
+			// Stage the new routing epoch. Review live connections only
+			// when the manager publishes the authenticated link.
+			e.router.ReplaceNetwork(next)
 		}
-		ack <- err
+		ack <- ctx.Err()
 	}:
 	}
 	select {
@@ -307,6 +310,25 @@ func (e *Engine) admit(ctx context.Context, info vpn.Info) error {
 		return ctx.Err()
 	}
 }
+
+// Terminal events can arrive after a disconnect command or be coalesced
+// during reconnect. Retire the old table before the next operation.
+func (e *Engine) releaseGateway() {
+	if len(e.gateway.Resources) == 0 {
+		return
+	}
+	e.gateway = vpn.Info{}
+	next, err := e.compile(e.doc)
+	if err != nil {
+		// Never continue using a TUN path that failed revalidation.
+		e.stopTUN(err)
+		next, err = e.compile(e.doc)
+	}
+	if err == nil {
+		e.router.Install(next)
+	}
+}
+
 func (e *Engine) apply(d store.Document, remember, reset bool) error {
 	next, err := e.compile(d)
 	if err != nil {
@@ -340,6 +362,15 @@ func (e *Engine) apply(d store.Document, remember, reset bool) error {
 				delete(e.health, id)
 				delete(next.Index.Health, id)
 			}
+		}
+	}
+	if reset {
+		// Provider refreshes can change the endpoint or transport without
+		// changing its public ID. Only export a counter, never node secrets.
+		old := e.router.Plan()
+		id := e.preferredExit()
+		if n, ok := old.Index.Nodes[id]; ok && (next.Index.Nodes[id] != n || next.Remote[n.Feed] != old.Remote[n.Feed]) {
+			e.exitRevision++
 		}
 	}
 	e.doc = d
@@ -376,14 +407,6 @@ func (e *Engine) status() {
 		return
 	}
 	state, link := e.vpn.Snapshot()
-	grants := 0
-	if link != nil {
-		for _, active := range state.Grants {
-			if active {
-				grants++
-			}
-		}
-	}
 	p := e.router.Plan()
 	addr := ""
 	if e.proxy != nil {
@@ -406,7 +429,6 @@ func (e *Engine) status() {
 	}
 	view.Policy.Local = nil
 	view.Policy.Exceptions = nil
-	view.Policy.Learned = nil
 	fallback := e.inspectDecision(p.Table.Fallback(link != nil), policy.Destination{Network: "tcp"})
 	residualPort := 0
 	if e.sysProxyFailure == "proxy_residual" {
@@ -414,12 +436,12 @@ func (e *Engine) status() {
 	}
 	e.emit(event{
 		"event": "state", "generation": e.generation, "vpn": state, "config": view, "proxy": addr,
-		"localCount": len(e.doc.Policy.Local), "exceptionCount": len(e.doc.Policy.Exceptions), "learnedCount": len(e.doc.Policy.Learned), "activeGrants": grants,
+		"localCount": len(e.doc.Policy.Local), "exceptionCount": len(e.doc.Policy.Exceptions), "activeGrants": len(state.Grants),
 		"tun": e.tunName(), "tunChanging": e.tunChanging, "tunRefreshing": e.tunRefreshing, "tunFailure": e.tunFailure,
 		"sysProxy": e.sysProxy != nil, "sysProxyChanging": e.sysProxyChanging, "sysProxyRecovery": e.hasPendingSysProxyRecovery(), "sysProxyFailure": e.sysProxyFailure, "sysProxyResidualPort": residualPort,
 		"nodes": nodes, "groups": groups, "groupPaths": p.Index.GroupPaths(), "health": e.health, "running": e.running,
 		"fallback": fallback, "candidates": fallback["candidates"], "usesSelection": p.Table.UsesSelection(),
-		"lanDefaults": policy.DefaultLAN(), "projections": e.projections(),
+		"lanDefaults": policy.DefaultLAN(), "projections": e.projections(), "exitRevision": e.exitRevision,
 		"persistent": e.vault != nil, "recovered": e.recovered, "canUndo": e.undo != nil, "undoStrict": e.undoStrictFeed(),
 	})
 }
@@ -483,6 +505,17 @@ func (e *Engine) traffic() {
 }
 func (e *Engine) vpnEvent() {
 	state, _ := e.vpn.Snapshot()
+	wasConnected := e.lastVPN.Phase == "connected"
+	if wasConnected && state.Phase != "connected" {
+		e.book.Drop("VPN")
+	}
+	if (state.Phase == "off" || state.Phase == "error") && len(e.gateway.Resources) > 0 {
+		e.releaseGateway()
+	} else if state.Phase == "connected" || wasConnected {
+		// A fast reconnect can coalesce off/connecting into a second
+		// connected event. Recheck even when the phase label is unchanged.
+		e.router.Install(e.router.Plan())
+	}
 	if state.Phase != e.lastVPN.Phase || state.Failure != e.lastVPN.Failure {
 		level := "info"
 		code := state.Phase
@@ -493,17 +526,8 @@ func (e *Engine) vpnEvent() {
 			level = "error"
 			code = string(state.Failure)
 		}
-		if (state.Phase == "connected") != (e.lastVPN.Phase == "connected") {
-			// Re-evaluate existing connections as well as future dials. Only
-			// flows whose actual exit has become invalid are revoked.
-			if state.Phase != "connected" {
-				e.book.Drop("VPN")
-			}
-			e.router.Install(e.router.Plan())
-		}
 		e.book.Log("vpn", level, code)
 	}
-	wasConnected := e.lastVPN.Phase == "connected"
 	e.lastVPN = state
 	e.status()
 	if wasConnected && state.Phase != "connected" {
@@ -563,7 +587,7 @@ func safeError(err error) string {
 	if errors.As(err, &code) {
 		return string(code)
 	}
-	for _, known := range []error{catalog.Invalid, catalog.Unsafe, catalog.Empty, catalog.FeedFakeIP, catalog.FeedRedirect, catalog.FeedLimited, catalog.FeedDenied, catalog.FetchFailed, catalog.Expired, catalog.Removed, store.Invalid, store.BackupPassword, store.BackupInvalid, store.Missing, store.Locked, store.Review, forward.Blocked, forward.Loop, forward.Unavailable, capture.Conflict, capture.Lost, capture.Resolver, capture.Uplink, capture.Permission, capture.Unsupported, policy.BadRule} {
+	for _, known := range []error{catalog.Invalid, catalog.Unsafe, catalog.Empty, catalog.FeedFakeIP, catalog.FeedRedirect, catalog.FeedLimited, catalog.FeedDenied, catalog.FetchFailed, catalog.Expired, catalog.Removed, catalog.TLSDowngrade, store.Invalid, store.BackupPassword, store.BackupInvalid, store.Missing, store.Locked, store.Review, forward.Blocked, forward.Loop, forward.Unavailable, capture.Conflict, capture.Lost, capture.Resolver, capture.Uplink, capture.Permission, capture.Unsupported, policy.BadRule} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}

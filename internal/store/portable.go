@@ -185,5 +185,4 @@ func (d *Document) protectLocal(local Document) {
 	d.Policy.Scene = policy.Personal
 	d.Policy.Domains = merge(local.Policy.Domains, d.Policy.Domains)
 	d.Policy.Networks = merge(local.Policy.Networks, d.Policy.Networks)
-	d.Learn(local.Policy.Learned)
 }

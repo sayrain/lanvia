@@ -167,19 +167,13 @@ func (v *Vault) save(d Document, keepPrevious bool) error {
 			return v.write(current, bytes)
 		}
 		if previous, err := Decode(prior); err == nil {
-			// Rolling back to an older file must not silently unprotect the
-			// resources that were learned immediately before the last save.
-			sealed := prior
-			if previous.Learn(d.Policy.Learned) {
-				if _, _, _, err = previous.Compile(nil); err != nil {
-					return Locked
-				}
-				sealed, err = previous.Marshal()
-				if err != nil {
-					return Locked
-				}
-				defer clear(sealed)
+			// Re-encode the validated snapshot so legacy gateway grants never
+			// get copied into a new rollback file.
+			sealed, err := previous.Marshal()
+			if err != nil || len(sealed) > maxFile {
+				return Locked
 			}
+			defer clear(sealed)
 			if v.write(backup, sealed) != nil {
 				return Locked
 			}

@@ -49,8 +49,8 @@ func (v ruleExit) leaf() string {
 }
 
 // List a bounded window of the installed order. A disabled row retains its
-// editable index but cannot occupy an effective position. Historic grants
-// retain stable numbers without authorizing anything on a later session.
+// editable index but cannot occupy an effective position. Gateway rows
+// have exactly the lifetime and order of the authenticated session.
 func (e *Engine) rulePage(q observe.Query) (any, error) {
 	return e.listRules(q, nil)
 }
@@ -173,14 +173,19 @@ func (e *Engine) listRules(q observe.Query, onConflict func(listedRule)) (event,
 	for _, value := range c.Networks {
 		visit(policy.Rule{Kind: "IP-CIDR", Value: value, Source: "company", Target: policy.Enterprise}, "company", 0, nil, link == nil)
 	}
-	for i, r := range c.Learned {
+	for i, r := range state.Resources {
 		kind := "DOMAIN-SUFFIX"
 		if strings.Contains(r.Host, "~") {
 			kind = "IP-RANGE"
 		} else if _, err := netip.ParseAddr(r.Host); err == nil || strings.Contains(r.Host, "/") {
 			kind = "IP-CIDR"
 		}
-		visit(policy.Rule{Kind: kind, Value: r.Host, Source: "gateway", Target: policy.Enterprise}, "gateway", 0, &c.Learned[i], link == nil || !state.Grants[r])
+		visit(policy.Rule{Kind: kind, Value: r.Host, Source: "gateway", Target: policy.Enterprise}, "gateway", 0, &state.Resources[i], false)
+	}
+	// VPN 准入交接期内 e.gateway.Resources 已编入 p.Table，但尚未随 connected 状态发布给前端。
+	// 推进内部位置计数以对齐 CoveredBy/Review/ExceptionFor 的表内序号，同时不提前暴露未生效的 gateway 行。
+	if len(state.Resources) == 0 && len(e.gateway.Resources) > 0 {
+		pos += len(e.gateway.Resources)
 	}
 	system := func(kind, description, target string) {
 		visit(policy.Rule{Kind: kind, Value: description, Source: "system", Target: target}, "system", 0, nil, false)

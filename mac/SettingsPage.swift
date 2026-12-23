@@ -28,7 +28,7 @@ private struct Setting<Content:View>:View {
 }
 
 private enum Confirmation:String,Identifiable {
-    case register,repair,unregister,previous,undo,history,learned,clear,trim,proxy,cleanStale
+    case register,repair,unregister,previous,undo,history,clear,trim,proxy,cleanStale
     var id:String {rawValue}
     var description:String {
         switch self {
@@ -39,7 +39,6 @@ private enum Confirmation:String,Identifiable {
         case .undo:return "撤销上一次配置修改？流量记录、登录项和已清理的凭据无法撤销。"
         case .history:return "停用统计存储并清除已保存与当前的流量记录？以后仅在本次运行中统计。"
         case .clear:return "清除所有流量历史、累计统计与内存事件日志？"
-        case .learned:return "从当前配置移除曾由网关下发的范围？下次登录时重新获取，手动规则不变。"
         case .trim:return "缩小保留范围会移除超过限制的统计维度、早期数据或日志。继续更改？"
         case .proxy:return "仅恢复上次由 Lanvia 修改且保持不变的系统代理字段？"
         case .cleanStale:return "清理网卡上指向无人监听本机端口的系统代理残留？仅清除该失效代理设置。"
@@ -51,7 +50,7 @@ private enum Confirmation:String,Identifiable {
         case .repair:return "修复服务"
         case .unregister:return "移除服务"
         case .history:return "停用并清除"
-        case .clear,.learned:return "确认清除"
+        case .clear:return "确认清除"
         case .previous,.proxy:return "恢复设置"
         case .cleanStale:return "清理残留"
         case .undo:return "撤销修改"
@@ -85,6 +84,21 @@ private struct UpdateSettings:View {
     }
 }
 
+private struct ZoomSettingRow:View {
+    @ObservedObject var zoom:WindowZoom
+    let disabled:Bool
+    var body:some View {
+        Setting("界面缩放","主窗口、所有弹窗、独立认证窗与菜单栏面板同步等比例缩放（⌘+ / ⌘− / ⌘0）。"){
+            let steps=zoom.availableSteps
+            Picker("界面缩放",selection:Binding(get:{zoom.percent},set:{zoom.setLevel($0)})){
+                ForEach(steps,id:\.self) { level in
+                    Text("\(level)%").tag(level)
+                }
+            }.pickerStyle(.segmented).labelsHidden().disabled(disabled)
+        }
+    }
+}
+
 struct SettingsPage:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var meter:TrafficData
@@ -109,7 +123,7 @@ struct SettingsPage:View {
                         sectionCard("网络接管与防泄漏") { network }
                         sectionCard("流量与隐私") { storage }
                         sectionCard("配置与维护") { backups }
-                    } else {
+                    } else if searchMatchesAny {
                         VStack(alignment:.leading,spacing:0) {
                             general
                             network
@@ -117,6 +131,9 @@ struct SettingsPage:View {
                             backups
                         }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:16,elevated:true)
                         LinkButton("显示全部设置"){nav.settingsSearch=""}.padding(.vertical,4)
+                    } else {
+                        EmptyState("magnifyingglass","没有匹配的设置","请尝试更短或不同的关键词。","显示全部设置"){nav.settingsSearch=""}
+                            .frame(minHeight:220)
                     }
                 }.padding(.bottom,18)
             }.id(nav.settingsSearch)
@@ -134,7 +151,7 @@ struct SettingsPage:View {
             nav.unsavedPort = false
         }
         .onChange(of:port){ _, _ in
-            nav.unsavedPort = customPort && Int(port) != prefs.number("port")
+            nav.unsavedPort = customPort && Int(port.clean) != prefs.number("port")
         }
         .onDisappear{nav.unsavedPort=false}
         .confirmationDialog(prompt == .cleanStale ? core.cleanStaleProxyConfirmationText : (prompt?.description ?? "确认修改？"),isPresented:Binding(get:{prompt != nil},set:{if !$0 {prompt=nil}}),titleVisibility:.visible,presenting:prompt){value in
@@ -206,14 +223,7 @@ struct SettingsPage:View {
                 Text("深色").tag("dark")
             }.pickerStyle(.segmented).labelsHidden()
         }
-        Setting("界面缩放","主窗口、所有弹窗、独立认证窗与菜单栏面板同步等比例缩放（⌘+ / ⌘− / ⌘0）。"){
-            let steps=core.zoom.availableSteps
-            Picker("界面缩放",selection:Binding(get:{core.zoom.percent},set:{core.zoom.setLevel($0)})){
-                ForEach(steps,id:\.self) { level in
-                    Text("\(level)%").tag(level)
-                }
-            }.pickerStyle(.segmented).labelsHidden().disabled(!core.ready || core.recovery)
-        }
+        ZoomSettingRow(zoom:core.zoom,disabled:!core.ready || core.recovery)
         Setting("菜单栏样式","默认使用 macOS 原生菜单（支持系统图标、国旗节点、延迟与快捷键）；也可切换为磨砂控制中心面板。"){
             Picker("菜单栏样式",selection:Binding(get:{prefs.bool("popoverMenu")},set:{core.setPreference("popoverMenu",$0)})){
                 Text("原生菜单").tag(false)
@@ -298,22 +308,26 @@ struct SettingsPage:View {
                                 if r["error"] == nil { core.notice = "已切换为自动端口（优先 7890）。" }
                             }
                         }
-                    } else if Int(port) == nil || Int(port) == 0 {
-                        port = "7890"
+                    } else {
+                        if Int(port.clean) == nil || Int(port.clean) == 0 { port = "7890" }
+                        nav.unsavedPort = Int(port.clean) != prefs.number("port")
                     }
                 })) {
                     Text("自动 (7890)").tag(false)
                     Text("自定义").tag(true)
                 }.pickerStyle(.segmented).labelsHidden().frame(width:160)
                 if customPort {
+                    let parsed = Int(port.clean)
+                    let validPort = parsed.map { (1024...65535).contains($0) } ?? false
                     TextField("7890",text:$port).frame(width:72)
                     Button("保存"){
-                        if let n=Int(port), (1024...65535).contains(n) {
+                        if let n=parsed, (1024...65535).contains(n) {
+                            port = String(n)
                             core.setPreference("port",n){r in
                                 if r["error"]==nil {core.notice="已保存固定端口 \(n)，下次开启系统代理时生效。"}
                             }
-                        } else {core.issue=Message.text("port")}
-                    }.disabled(Int(port)==prefs.number("port"))
+                        } else {core.showNotice(Message.text("port"),tone:.warning)}
+                    }.disabled(parsed==prefs.number("port") || !validPort)
                 }
             }
         }
@@ -339,11 +353,8 @@ struct SettingsPage:View {
                 }
             }
         }
-        Setting("公司网络范围","VPN 连接后优先，其余时间遵循规则。历史授权 \(core.state.number("learnedCount")) 条。",divider:false){
-            HStack {
-                Button("清除历史授权…",role:.destructive){prompt = .learned}.disabled(locked || core.state.number("learnedCount")==0)
-                Button("编辑范围…"){nav.edit(.company)}
-            }
+        Setting("公司网络范围","手动范围由各企业 VPN 共用。网关下发的规则仅在本次连接期间生效。",divider:false){
+            Button("编辑范围…"){nav.edit(.company)}
         }
     }
     @ViewBuilder var storage:some View {
@@ -399,6 +410,44 @@ struct SettingsPage:View {
             }
         }
     }
+    private var searchMatchesAny:Bool {
+        let q = nav.settingsSearch.clean
+        guard !q.isEmpty else { return true }
+        var entries: [String] = [
+            "应用更新 \(Brand.version) \(core.updates.status)",
+            "启动时自动检查更新 打开时从 GitHub 检查并下载校验新版本",
+            "外观 切换主窗口和弹窗的主题 跟随系统 浅色 深色",
+            "界面缩放 主窗口 弹窗 独立认证窗 菜单栏面板 等比例缩放",
+            "菜单栏样式 原生菜单 控制中心 图标 国旗 延迟 快捷键",
+            "登录时启动 开机 登录项",
+            "隐藏 Dock 图标 程序坞",
+            "显示菜单栏图标 关闭主窗口 代理继续运行",
+            "显示实时网速 下载 上传",
+            "显示 VPN 状态文字 连接状态",
+            "全局快捷键 打开主窗口",
+            "本机通知 Wi-Fi 暂停 VPN TUN 到期 提醒",
+            "后台网络服务 TUN 系统代理 \(core.serviceSummary)",
+            "连接企业 VPN 时自动开启接管 免密 TUN 系统代理",
+            "Wi-Fi 登录或断网时自动暂停 Apple Microsoft",
+            "代理启用 IPv6 固定 IPv4 风控",
+            "节点测速方式 首跳握手 HTTP 204 端到端",
+            "本地代理端口 7890 自定义 固定端口 监听",
+            "恢复系统代理 清理残留 重试恢复 \(core.proxyRecoveryMessage)",
+            "公司网络范围 企业 VPN 网关下发",
+            "保存流量统计 加密 日汇总 累计值 历史",
+            "统计范围 应用 节点 订阅 出口 总量",
+            "统计保留时间 31 天 自然日",
+            "统计文件预算 8 MB",
+            "内存日志条数 500 条 事件摘要",
+            "清理流量与日志 清除记录 累计统计",
+            "备份与恢复 导出 凭据 加密备份",
+            "回滚配置 撤销修改 恢复上一版",
+            "Lanvia \(Brand.version) 诊断 开源声明 关于 遥测"
+        ]
+        if CertificateTrust.available { entries.append("应用签名证书 代码签名证书 免密升级") }
+        if !core.tunnelIssue.isEmpty { entries.append("上次后台服务异常 \(core.tunnelIssue)") }
+        return entries.contains { $0.localizedCaseInsensitiveContains(q) }
+    }
     func inspect(){core.inspectLogin();core.inspectService(probeHealth:true);core.inspectCertificateTrust();core.detectStaleLocalProxy();Task{await core.inspectAlerts()}}
     func binding(_ key:String)->Binding<String>{
         Binding(get:{key=="scope" ? prefs.string(key):String(prefs.number(key))},set:{v in
@@ -429,7 +478,6 @@ struct SettingsPage:View {
         case .history:core.setPreference("history",false)
         case .trim:commit(stagedKey,staged)
         case .clear:core.send("clear",["on":true])
-        case .learned:core.send("clearLearned")
         case .proxy:core.setSystemProxy(false,recover:true)
         case .cleanStale:core.cleanStaleProxy()
         }

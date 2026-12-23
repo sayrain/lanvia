@@ -32,8 +32,11 @@ enum LogItem {
     func exportLogs() {
         send("logs") { [weak self] r in
             guard r["error"]==nil else {return}
-            do {try LocalFile.save(LogItem.sanitized(r.rows("data")),suggested:"Lanvia-Events.txt")}
-            catch {self?.issue=Message.text("save")}
+            do {
+                if try LocalFile.save(LogItem.sanitized(r.rows("data")),suggested:"Lanvia-Events.txt") {
+                    self?.notice = "已导出脱敏日志。"
+                }
+            } catch {self?.issue=Message.text("save")}
         }
     }
 }
@@ -66,7 +69,7 @@ struct LogsPage:View {
                 FinderField("搜索事件或错误码",$search)
                 Spacer()
                 Button(paused ? "继续":"暂停"){if !paused {frozen=latest};paused.toggle();offset=0}
-                Button("清理…",role:.destructive){remove=true}
+                Button("清理…",role:.destructive){remove=true}.disabled(latest.isEmpty)
             }
             VStack(alignment:.leading,spacing:6) {
                 HeaderLine {
@@ -106,8 +109,9 @@ struct LogsPage:View {
         .onChange(of:[search,level,kind]){offset=0}
         .confirmationDialog("清除本次运行的全部事件日志？",isPresented:$remove,titleVisibility:.visible){
             Button("清理日志",role:.destructive){core.send("clear"){r in
-                if r["error"]==nil {latest=[];frozen=[];offset=0}
+                if r["error"]==nil {latest=[];frozen=[];offset=0;core.notice="已清理本次运行日志。"}
             }}
+            Button("取消",role:.cancel){}
         }
     }
     func refresh(){

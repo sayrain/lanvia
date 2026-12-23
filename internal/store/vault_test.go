@@ -108,27 +108,46 @@ func TestStorageIsolation(t *testing.T) {
 	}
 }
 
-func TestLearnedGuardSurvivesRecovery(t *testing.T) {
+func TestLegacyGatewayGrantsRemovedOnRecovery(t *testing.T) {
 	root := t.TempDir()
 	v, err := Open(filepath.Join(root, "store"), bytes.Repeat([]byte{3}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := Default()
-	doc.Policy.Scene = "away"
+	doc.Policy.Domains = []string{"manual.test"}
+	raw, err := doc.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := bytes.Replace(raw, []byte(`"policy":{`),
+		[]byte(`"policy":{"learned":[{"host":"app.intranet.test","protocol":"all","to":65535}],`), 1)
+	if bytes.Equal(prior, raw) {
+		t.Fatal("invalid legacy fixture")
+	}
+	if err = v.write(current, prior); err != nil {
+		t.Fatal(err)
+	}
+	doc, recovered, err := v.Load()
+	if err != nil || recovered || len(doc.Policy.Gateway) != 0 {
+		t.Fatal("legacy grants became active", err)
+	}
+	doc.Preferences.Zoom = 110
 	if err = v.Save(doc); err != nil {
 		t.Fatal(err)
 	}
-	doc.Learn([]vpn.Resource{{Host: "app.intranet.test", Protocol: "all", To: 65535}})
-	if err = v.Save(doc); err != nil {
-		t.Fatal(err)
+	for _, file := range []string{current, backup} {
+		data, err := v.read(file)
+		if err != nil || bytes.Contains(data, []byte("learned")) || bytes.Contains(data, []byte("intranet.test")) || !bytes.Contains(data, []byte("manual.test")) {
+			t.Fatal("configuration retained a legacy grant or lost manual rules", file, err)
+		}
 	}
 	if err = os.WriteFile(filepath.Join(v.dir, current), []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	got, fallback, err := v.Load()
-	if err != nil || !fallback || len(got.Policy.Learned) != 1 {
-		t.Fatal("lost protected destinations on automatic recovery", err)
+	if err != nil || !fallback || len(got.Policy.Gateway) != 0 || len(got.Policy.Domains) != 1 || got.Policy.Domains[0] != "manual.test" || got.Preferences.Zoom == 110 {
+		t.Fatal("recovery must retain only user configuration", err)
 	}
 }
 

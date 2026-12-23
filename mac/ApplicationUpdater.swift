@@ -48,6 +48,7 @@ private final class UpdateHandshake:@unchecked Sendable {
     let supported:Bool
     var safe:()->Bool = {false}
     var safeExplicit:()->Bool = {false}
+    var blockReason:()->String = { "请先断开企业 VPN 或关闭正在进行的网络接管操作，再重启更新。" }
     var notice:(String)->Void = {_ in}
     var didFinishUpdate:(()->Void)?
     // AppKit spins a nested event loop for terminateLater. Enter it from
@@ -66,7 +67,9 @@ private final class UpdateHandshake:@unchecked Sendable {
     private let location:URL
     private var closing=false
     #if LANVIA_UPDATE_TEST
-    var fixture:((UpdatePackage?) throws -> Data)?
+    var fixture:(@MainActor (UpdatePackage?) async throws -> Data)?
+    var stagedDirectoryForTest: URL? { stage?.folder }
+    var installHookForTest: (() -> Void)?
     #endif
     init(location:URL=Bundle.main.bundleURL,defaults:UserDefaults = .standard){
         self.defaults=defaults
@@ -98,18 +101,32 @@ private final class UpdateHandshake:@unchecked Sendable {
         readyVersion = ""
         bannerDismissed = false
     }
+
+    /// 离线只读复核已暂存的更新目录、Ed25519 签名清单、版本递增、完整文件树和代码签名是否仍然完好有效。
+    private nonisolated static func verifyStagedPackage(_ candidate: UpdateStage, source: UpdateSource) -> UpdatePackage? {
+        guard (try? candidate.validateFolder()) != nil,
+              let manifest = try? Data(contentsOf: candidate.manifest),
+              let package = try? UpdatePackage.verify(manifest, source: source),
+              (try? candidate.verifyReplacement(package, source: source)) != nil else {
+            return nil
+        }
+        return package
+    }
+
     /// 由用户在顶部条、菜单栏或设置页主动点击「立即重启更新」触发平滑交接。
+    /// 正式版与 LANVIA_UPDATE_TEST 统一执行完全一致的复核与交接路径。
     func installNow() {
         #if LANVIA_QA && !LANVIA_UPDATE_TEST
         return
         #else
         guard !closing, !handingOff, let transaction = stage, !readyVersion.isEmpty else { return }
         guard safe() || safeExplicit() else {
-            notice("请先断开企业 VPN 或关闭正在进行的网络接管操作，再重启更新。")
+            notice(blockReason())
             return
         }
         guard job == nil else { return }
         let version = readyVersion
+        let appLocation = location
         busy = true
         status = "即将更新至 \(version) 并重启…"
         job = Task { [weak self] in
@@ -123,6 +140,23 @@ private final class UpdateHandshake:@unchecked Sendable {
                 self.job = nil
             }
             do {
+                // 安装交接前再次核验暂存包的签名、版本递增与完整文件树，绝不安装已损坏或失效的暂存包。
+                let source = try UpdateSource.load(appLocation)
+                let stillValid = await Task.detached(priority: .utility) {
+                    Self.verifyStagedPackage(transaction, source: source) != nil
+                }.value
+                try Task.checkCancellation()
+                guard stillValid else {
+                    self.discardStaged()
+                    self.status = UpdateFailure.bundle.message
+                    self.notice("已就绪更新包校验失效，请重新检查更新。")
+                    return
+                }
+                guard self.safe() || self.safeExplicit() else {
+                    self.status = "\(version) 已就绪，可随时重启更新。"
+                    self.notice(self.blockReason())
+                    return
+                }
                 let child = UpdateHandshake()
                 self.installer = child
                 try await child.prepare(transaction)
@@ -131,9 +165,12 @@ private final class UpdateHandshake:@unchecked Sendable {
                     child.cancel()
                     self.installer = nil
                     self.status = "\(version) 已就绪，可随时重启更新。"
-                    self.notice("有新操作正在进行，已暂缓重启更新。")
+                    self.notice(self.blockReason())
                     return
                 }
+                #if LANVIA_UPDATE_TEST
+                self.installHookForTest?()
+                #endif
                 try child.handoff()
                 self.handingOff = true
                 Self.terminateAfterTurn()
@@ -191,7 +228,7 @@ private final class UpdateHandshake:@unchecked Sendable {
         #else
         guard supported,!closing,!handingOff,job==nil,manual || enabled else {return}
         if manual && hasReadyUpdate {
-            // 手动检查时若已有就绪版本，允许继续拉取远端清单确认是否有更新版本。
+            // 手动检查时若已有就绪版本，恢复横幅可见并尝试拉取远端清单确认是否有更新版本。
             bannerDismissed = false
         }
         let now=ContinuousClock().now
@@ -213,99 +250,113 @@ private final class UpdateHandshake:@unchecked Sendable {
         guard !handingOff else {return}
         job?.cancel()
         installer?.cancel()
-        if !closing && busy && stage != nil {notice("本次更新已取消。")}
+        if !closing && busy { notice("本次更新检查已取消。") }
     }
 
     private func fetch(_ source:UpdateSource,package:UpdatePackage?=nil) async throws -> Data {
         #if LANVIA_UPDATE_TEST
-        if let fixture {return try fixture(package)}
+        if let fixture {return try await fixture(package)}
         throw UpdateFailure.network
         #else
         return try await UpdateDownload.fetch(source,package:package)
         #endif
     }
+
     private func perform(manual:Bool) async {
-        var keepStaged = false
+        let previousStage = stage
+        let previousVersion = readyVersion
+        var pendingStage: UpdateStage?
         defer {
             if !handingOff {
                 installer?.cancel()
-                installer=nil
-                if !keepStaged {
-                    discardStaged()
-                }
-                busy=false
+                installer = nil
+                pendingStage?.discard()
+                busy = false
             }
-            job=nil
+            job = nil
         }
         do {
             try Task.checkCancellation()
-            let source=try UpdateSource.load(location)
-            let document=try await fetch(source)
+            let source = try UpdateSource.load(location)
+            let document = try await fetch(source)
             try Task.checkCancellation()
-            guard let package=try UpdatePackage.verify(document,source:source) else {
-                status="已是最新版本 \(source.version)。"
+            guard let package = try UpdatePackage.verify(document, source: source) else {
+                // 远端确认当前已是最新，清理不再需要的旧暂存包。
+                discardStaged()
+                status = "已是最新版本 \(source.version)。"
                 return
             }
-            guard manual || defaults.integer(forKey:rejectedBuild) != package.build else {
-                status="上次更新未成功。可手动重试 \(package.version)。"
+            guard manual || defaults.integer(forKey: rejectedBuild) != package.build else {
+                status = "上次更新未成功。可手动重试 \(package.version)。"
                 return
             }
-            // 若当前已暂存相同版本，无需重复下载。
-            if readyVersion == package.version, let existing = stage, (try? existing.validateFolder()) != nil {
-                keepStaged = true
-                bannerDismissed = false
-                status = "\(package.version) 已下载校验完成，随时可重启更新。"
-                if manual { notice(status) }
-                return
-            }
-            discardStaged()
-            try UpdateStage.checkLocation(location)
-            status="正在下载 \(package.version)…"
-            let contents=try await fetch(source,package:package)
-            try Task.checkCancellation()
-            status="正在校验 \(package.version)…"
-            let transaction=UpdateStage(live:location,nonce:UUID())
-            try await Task.detached(priority:.utility) {
-                try transaction.stage(contents,manifest:document,source:source,package:package)
-            }.value
-            stage=transaction
-            readyVersion=package.version
-            bannerDismissed=false
-            try Task.checkCancellation()
-            #if LANVIA_UPDATE_TEST
-            while true {
-                if !safe() {
-                    status="\(package.version) 已就绪。网络连接和编辑操作结束后会自动重启。"
-                    notice(status)
-                    while !safe(){try await Task.sleep(for:.seconds(2))}
+            // 若当前已暂存相同版本且复核签名、文件树依然完好，无需重复下载。
+            if let existing = previousStage, previousVersion == package.version {
+                let validExisting = await Task.detached(priority: .utility) {
+                    Self.verifyStagedPackage(existing, source: source) != nil
+                }.value
+                try Task.checkCancellation()
+                if validExisting {
+                    bannerDismissed = false
+                    status = "\(package.version) 已下载校验完成，随时可重启更新。"
+                    if manual { notice(status) }
+                    return
                 }
-                try Task.checkCancellation()
-                status="即将更新至 \(package.version) 并重启。"
-                notice(status)
-                try await Task.sleep(for:.seconds(3))
-                guard safe() else {continue}
-                let child=UpdateHandshake()
-                installer=child
-                try await child.prepare(transaction)
-                try Task.checkCancellation()
-                guard safe() else {child.cancel();installer=nil;continue}
-                try child.handoff()
-                handingOff=true
-                Self.terminateAfterTurn()
-                return
+                // 已破坏的旧暂存包立即清除，重新下载。
+                discardStaged()
             }
-            #else
-            // 正式运行下完成下载与签名校验后不无预警强退，释放检查任务并由用户在顶部条/菜单栏/设置页主动点击「立即重启更新」。
-            keepStaged = true
-            status="\(package.version) 已下载校验完成，随时可重启更新。"
+            try UpdateStage.checkLocation(location)
+            status = "正在下载 \(package.version)…"
+            let contents = try await fetch(source, package: package)
+            try Task.checkCancellation()
+            status = "正在校验 \(package.version)…"
+            // 新版本在独立暂存目录下载并完整校验；成功前绝不破坏此前已就绪的有效更新包。
+            let transaction = UpdateStage(live: location, nonce: UUID())
+            pendingStage = transaction
+            try await Task.detached(priority: .utility) {
+                try transaction.stage(contents, manifest: document, source: source, package: package)
+            }.value
+            try Task.checkCancellation()
+            // 新包完全通过签名与文件树验证后，原子切换并淘汰旧暂存包。
+            pendingStage = nil
+            stage = transaction
+            readyVersion = package.version
+            bannerDismissed = false
+            if let previousStage, previousStage.folder != transaction.folder {
+                previousStage.discard()
+            }
+            status = "\(package.version) 已下载校验完成，随时可重启更新。"
             if manual { notice(status) }
-            #endif
         } catch {
-            if Task.isCancelled {
-                if enabled {status=UpdateFailure.cancelled.message}
+            // 重新检查失败或取消时，如实复核先前已暂存的更新包：
+            // 完好有效则完整保留继续供用户安装，若已被破坏或失效则立即清理。
+            let keptValid: Bool
+            if let existing = stage, !readyVersion.isEmpty, let source = try? UpdateSource.load(location) {
+                keptValid = await Task.detached(priority: .utility) {
+                    Self.verifyStagedPackage(existing, source: source) != nil
+                }.value
+                if !keptValid {
+                    discardStaged()
+                }
             } else {
-                status=((error as? UpdateFailure) ?? .storage).message
-                if manual || stage != nil {notice(status)}
+                keptValid = false
+                if stage != nil { discardStaged() }
+            }
+            if Task.isCancelled {
+                if keptValid {
+                    status = "已取消本次检查，\(readyVersion) 仍已就绪，可随时重启更新。"
+                } else if enabled {
+                    status = UpdateFailure.cancelled.message
+                }
+            } else {
+                let errText = ((error as? UpdateFailure) ?? .storage).message
+                if keptValid {
+                    status = "\(errText)此前已就绪的 \(readyVersion) 仍可安装。"
+                    if manual { notice(status) }
+                } else {
+                    status = errText
+                    if manual || previousStage != nil { notice(status) }
+                }
             }
         }
     }

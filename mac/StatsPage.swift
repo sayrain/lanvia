@@ -69,6 +69,9 @@ struct StatsPage:View {
                             Hint("当前统计范围未记录此维度。")
                             LinkButton("统计设置"){nav.settingsSearch="统计";nav.page = .settings}
                         }
+                    } else if meter.snapshot.string("period") != period {
+                        ProgressView("正在加载…").controlSize(.small)
+                            .frame(maxWidth:.infinity,alignment:.center).padding(.vertical,20)
                     } else if stats.isEmpty {
                         Text(search.isEmpty ? "此时段暂无该维度的流量。":"没有匹配的分组。").foregroundStyle(Ink.soft)
                             .frame(maxWidth:.infinity,alignment:.center).padding(.vertical,20)

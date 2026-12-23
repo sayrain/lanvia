@@ -582,7 +582,7 @@ extension Core {
         // 首次开启 TUN 且后台服务未安装或版本过旧时，直接在当前页面弹出原生引导 Sheet，无需跳去设置页再返回。
         if serviceState == "absent" || serviceOutdated {
             if let navigation {
-                navigation.edit(.tunSetup)
+                navigation.present(.tunSetup)
             } else {
                 notice = serviceOutdated
                     ? "后台网络服务版本过旧，请先更新服务后再开启 TUN。"
@@ -605,7 +605,7 @@ extension Core {
             guard self.serviceState=="enabled" else {
                 self.finishTunnelRequest()
                 if self.serviceState == "absent", let navigation {
-                    navigation.edit(.tunSetup)
+                    navigation.present(.tunSetup)
                 } else {
                     self.notice = self.serviceSummary
                 }
@@ -623,7 +623,7 @@ extension Core {
                 if let code=r["error"] as? String,code.hasPrefix("tun_"){
                     self?.reportTunnelFailure(code)
                     if code == "tun_outdated", let navigation {
-                        navigation.edit(.tunSetup)
+                        navigation.present(.tunSetup)
                     }
                 }
                 self?.finishTunnelRequest()

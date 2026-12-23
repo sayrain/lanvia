@@ -73,6 +73,8 @@ func (e *Engine) inspectDecision(result policy.Decision, d policy.Destination) e
 		"target": result.Target, "dns": result.DNS, "needsIP": result.NeedsIP, "candidates": candidates, "path": path}
 }
 
+const internationalExample = "www.google.com"
+
 // Examples are computed against the installed table without opening a
 // socket. The UI labels them as previews, including pending IP lookups.
 func (e *Engine) projections() []event {
@@ -84,7 +86,7 @@ func (e *Engine) projections() []event {
 		row["destination"] = d
 		rows = append(rows, row)
 	}
-	add("international", "www.google.com", netip.Addr{})
+	add("international", internationalExample, netip.Addr{})
 	add("domestic", "www.baidu.com", netip.Addr{})
 	ip, host := e.router.Plan().Table.LANExamples()
 	if ip.IsValid() {

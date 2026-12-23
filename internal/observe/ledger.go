@@ -262,10 +262,18 @@ func (b *Ledger) Drop(exit string) {
 }
 
 func (b *Ledger) DropIf(revoke func(Entry) bool) {
+	b.ReviewRoutes(func(e Entry) (int, bool) { return e.Order, !revoke(e) })
+}
+
+// ReviewRoutes updates rule numbers for surviving connections and closes
+// revoked connections outside the ledger lock.
+func (b *Ledger) ReviewRoutes(review func(Entry) (order int, keep bool)) {
 	b.mu.Lock()
 	pending := make([]*Session, 0)
 	for _, s := range b.active {
-		if revoke(s.entry) {
+		if order, keep := review(s.entry); keep {
+			s.entry.Order = order
+		} else {
 			pending = append(pending, s)
 		}
 	}

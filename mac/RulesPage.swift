@@ -14,8 +14,9 @@ struct RulesPage:View {
     var items:[Fields] {result.rows("rows")}
     var reviewWidth:CGFloat {result.number("local")>0 && ["","local"].contains(nav.rulesSource) ? 202:154}
     var explanation:String {
+        if nav.rulesSource=="gateway" {return "仅显示当前 VPN 下发的规则，断开后自动移除。"}
+        if nav.rulesSource=="company" {return "手动范围由各企业 VPN 共用，连接时生效。"}
         if core.mode != "rule" {return "当前使用"+Format.kind(core.mode)+"模式，本地和订阅规则暂不参与匹配。"}
-        if ["company","gateway"].contains(nav.rulesSource) {return "公司范围随 VPN 连接生效，网关授权以本次连接为准。"}
         return "按顺序匹配。实际出口以活跃连接为准。"
     }
     var body:some View {
@@ -113,12 +114,14 @@ struct RulesPage:View {
                 PageBar(start:offset,count:limit,total:result.number("count")){expanded=0;offset=$0;fetch()}
             }
         }.onAppear{fetch()}
+        .onChange(of:core.phase == .connected){expanded=0;offset=0;result=[:]}
         .onChange(of:core.revision){expanded=0;fetch()}
         .onChange(of:nav.rulesSource){expanded=0;offset=0;fetch()}
         .onChange(of:warning){expanded=0;offset=0;fetch()}
         .onChange(of:search){expanded=0;offset=0;fetch(delayed:true)}
         .confirmationDialog("删除这条本地规则？",isPresented:Binding(get:{!remove.isEmpty},set:{if !$0 {remove=[:]}}),titleVisibility:.visible) {
             Button("删除规则",role:.destructive){edit(remove,"delete")}
+            Button("取消",role:.cancel){}
         } message: {Text(remove.string("kind")+" "+remove.string("value"))}
     }
     @ViewBuilder var empty:some View {
@@ -128,8 +131,11 @@ struct RulesPage:View {
             EmptyState("magnifyingglass","没有匹配的规则","试试更短的名称或显示全部来源。","清除筛选"){search="";warning=false;nav.rulesSource=""}
         } else if nav.rulesSource=="subscription" {
             EmptyState(AppSymbol.subscription,"暂无订阅规则","启用含有 rules 的订阅，保留其中的先后顺序。","管理订阅"){nav.page = .subscriptions}
-        } else if nav.rulesSource=="gateway" || nav.rulesSource=="company" {
-            EmptyState(AppSymbol.vpn,"尚无公司网络范围","手动添加的范围与本次网关授权只在 VPN 已连接时生效。","管理公司范围…"){nav.edit(.company)}
+        } else if nav.rulesSource=="gateway" {
+            EmptyState(AppSymbol.vpn,core.phase == .connected ? "本次连接没有下发规则" : "企业 VPN 未连接",
+                       "连接后在这里查看当前网关授权。断开后自动移除，手动范围会保留。","查看企业 VPN"){nav.page = .vpn}
+        } else if nav.rulesSource=="company" {
+            EmptyState(AppSymbol.vpn,"尚未手动添加公司范围","手动添加的范围在企业 VPN 连接时生效。","管理公司范围…"){nav.edit(.company)}
         } else {
             EmptyState(AppSymbol.rules,"暂无本地规则","可以添加一条规则，或从 Clash 配置中只导入规则。","添加规则…"){nav.edit(.rule)}
         }
@@ -186,7 +192,7 @@ struct RulesPage:View {
                         expanded=order==expanded ? 0:order
                     }
                 } else if r.bool("inactive") {
-                    Pill(["company","gateway"].contains(group) ? "未连接或未授权":"暂未生效")
+                    Pill(group=="company" ? "连接后生效":"暂未生效")
                 } else if !enabled {
                     Pill("已停用")
                 } else if r.string("kind")=="LAN" {
@@ -202,7 +208,7 @@ struct RulesPage:View {
                         Button("置顶"){edit(r,"move",position:1)}.disabled(index<=1)
                         Button("上移"){edit(r,"move",position:index-1)}.disabled(index<=1)
                         Button("下移"){edit(r,"move",position:index+1)}.disabled(index>=result.number("local"))
-                        Button("移至末尾"){edit(r,"move",position:result.number("local"))}
+                        Button("移至末尾"){edit(r,"move",position:result.number("local"))}.disabled(index>=result.number("local"))
                         Divider()
                         Button("删除…",role:.destructive){remove=r}
                     } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize().help("编辑优先级或删除规则")
@@ -213,7 +219,7 @@ struct RulesPage:View {
         .contextMenu {
             if local {
                 Button("编辑…"){nav.edit(.rule,r)}
-                Button("置顶"){edit(r,"move",position:1)}.disabled(index==1)
+                Button("置顶"){edit(r,"move",position:1)}.disabled(index<=1)
                 Button("删除…",role:.destructive){remove=r}
             } else if r.string("kind")=="LAN" {
                 Button("配置局域网…"){nav.edit(.lan)}

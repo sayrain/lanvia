@@ -28,6 +28,7 @@ func TestPortableBackup(t *testing.T) {
 	src.Profiles = []vpn.Profile{{ID: id, Gateway: "vpn.example:4439", Username: "private-user", Name: "Gateway", Type: "easyconnect", Automatic: true}}
 	src.Current = id
 	src.Policy.Scene = policy.Office
+	src.Policy.Gateway = []vpn.Resource{{Host: "foreign-gateway.test", Protocol: "all", To: 65535}}
 	src.Preferences.Alerts = true
 	if _, err := src.Backup([]byte("short")); err != BackupPassword {
 		t.Fatal(err)
@@ -48,7 +49,7 @@ func TestPortableBackup(t *testing.T) {
 		}
 	}
 	local := Default()
-	local.Learn([]vpn.Resource{{Host: "internal.test", Protocol: "all", To: 65535}})
+	local.Policy.Gateway = []vpn.Resource{{Host: "internal.test", Protocol: "all", To: 65535}}
 	changed := []byte(blob)
 	i := len(blob) / 2
 	changed[i] = 'A'
@@ -67,7 +68,7 @@ func TestPortableBackup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if dst.Profiles[0].ID == id || dst.Current != dst.Profiles[0].ID || dst.Profiles[0].Automatic || dst.Policy.Scene != policy.Personal || dst.Preferences.Alerts || len(dst.Policy.Learned) != 1 {
+	if dst.Profiles[0].ID == id || dst.Current != dst.Profiles[0].ID || dst.Profiles[0].Automatic || dst.Policy.Scene != policy.Personal || dst.Preferences.Alerts || len(dst.Policy.Gateway) != 0 {
 		t.Fatal("restored foreign privileges")
 	}
 	if dst.Feeds[0].ViaSystem || !src.Feeds[0].ViaSystem || dst.Feeds[0].URL != f.URL || dst.Feeds[0].Parsed.Nodes[0].Password != "demo-secret" || dst.Feeds[0].Interval != 0 || dst.Feeds[0].Next != 0 {

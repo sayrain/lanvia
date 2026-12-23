@@ -14,6 +14,15 @@ private struct ActiveConnections:View {
     }
 }
 
+private struct CloseConnectionsButton:View {
+    @EnvironmentObject var meter:TrafficData
+    @EnvironmentObject var nav:Navigation
+    var body:some View {
+        Button("全部断开", role: .destructive) { nav.closeConnectionsPrompt = true }
+            .disabled(meter.snapshot.number("active") == 0)
+    }
+}
+
 private struct SidebarRow:View {
     @EnvironmentObject var nav:Navigation
     @EnvironmentObject var core:Core
@@ -137,7 +146,7 @@ struct RootView:View {
                 }.padding(.horizontal,24).frame(height:60).background(Ink.page)
                 Hairline()
                 ZStack(alignment:.bottom) {
-                    VStack(alignment:.leading,spacing:14) {
+                    VStack(alignment:.leading,spacing:nav.page == .overview ? 8 : 14) {
                         IssueStrip(updates: core.updates)
                         if let pause = core.wifiPause {
                             WiFiPauseView(pause: pause)
@@ -148,7 +157,9 @@ struct RootView:View {
                         } else {
                             content.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
                         }
-                    }.padding(.horizontal,24).padding(.top,18).padding(.bottom,15)
+                    }.padding(.horizontal,24)
+                        .padding(.top,nav.page == .overview ? 6 : 18)
+                        .padding(.bottom,nav.page == .overview ? 10 : 15)
                     NoticeToast().padding(.bottom,14)
                 }
             }.background(Ink.canvas).buttonStyle(ActionButtonStyle())
@@ -162,6 +173,7 @@ struct RootView:View {
         }
         .sheet(item:$nav.editor,onDismiss:{
             if core.ready {core.send("discard")}
+            core.sheetIssue = ""
             nav.dismiss()
         }) { editor in
             sheet(editor).scaledInterface(core.zoom).font(TypeScale.body.font).foregroundStyle(Ink.primary).environmentObject(core).environmentObject(nav)
@@ -200,8 +212,7 @@ struct RootView:View {
             Button("匹配测试"){nav.test()}
             Button {nav.edit(.rule)} label:{Label("添加规则",systemImage:"plus")}.buttonStyle(PrimaryButtonStyle())
         case .connections:
-            Button("全部断开", role: .destructive) { nav.closeConnectionsPrompt = true }
-                .disabled(core.meter.snapshot.number("active") == 0)
+            CloseConnectionsButton()
         case .stats:
             EmptyView()
         case .logs:

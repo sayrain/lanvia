@@ -110,7 +110,7 @@ func verifyOffline(binary string, delivered bool) error {
 	if err != nil {
 		return err
 	}
-	if !bytes.Contains(out, []byte("Offline verification passed")) || g.Logins.Load() != 9 || g.Logouts.Load() != 9 ||
+	if !bytes.Contains(out, []byte("Offline verification passed")) || g.Logins.Load() != 10 || g.Logouts.Load() != 10 ||
 		g.Channels.Load() != 21 || delivered && g.Verifications.Load() != 8 {
 		return fmt.Errorf("unexpected authentication flow login=%d logout=%d channels=%d verifications=%d", g.Logins.Load(), g.Logouts.Load(), g.Channels.Load(), g.Verifications.Load())
 	}

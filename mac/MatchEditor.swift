@@ -14,7 +14,9 @@ struct MatchEditor:View {
     @ViewState private var busy=false
     @ViewState private var confirm=false
     @ViewState private var sequence=0
-    @ViewState private var checkup:[RoutePreview]=[]
+    private var checkup:[RoutePreview] {
+        diagnostics ? core.state.rows("projections").map { RoutePreview($0, core: core) } : []
+    }
     init(original:Fields,diagnostics:Bool){
         self.original=original
         self.diagnostics=diagnostics
@@ -24,8 +26,26 @@ struct MatchEditor:View {
         _port=ViewState(initialValue:String(original.known("port") ?? 443))
         _network=ViewState(initialValue:original.string("network")=="udp" ? "udp":"tcp")
     }
+    private var parsedPort:Int? { Int(port.clean) }
+    private var looksLikeURL:Bool {
+        let raw = host.clean
+        return raw.contains("://") || raw.contains("/") || raw.contains("@")
+    }
     private var valid:Bool {
-        !host.clean.isEmpty && !host.contains("://") && !host.contains("/") && !host.contains("@") && (1...65535).contains(Int(port) ?? 0)
+        !host.clean.isEmpty && !looksLikeURL && (1...65535).contains(parsedPort ?? 0)
+    }
+    private func extractHostFromURL() {
+        let raw = host.clean
+        let candidate = raw.contains("://") ? raw : "https://\(raw)"
+        guard let url = URL(string: candidate), let h = url.host, !h.isEmpty else { return }
+        host = h
+        if let p = url.port, (1...65535).contains(p) {
+            port = String(p)
+        } else if raw.lowercased().hasPrefix("http://") {
+            port = "80"
+        } else if raw.lowercased().hasPrefix("https://") {
+            port = "443"
+        }
     }
     var body:some View {
         VStack(alignment:.leading,spacing:15) {
@@ -42,11 +62,19 @@ struct MatchEditor:View {
                 TextField("应用进程名或完整路径（可选）",text:$process).disabled(busy)
                 Button("离线预判"){evaluate(false)}.buttonStyle(PrimaryButtonStyle()).disabled(!valid || busy).keyboardShortcut(.defaultAction)
             }
+            if looksLikeURL {
+                HStack(spacing:8) {
+                    Hint("请填写纯域名或 IP（不含协议和路径）。",true)
+                    LinkButton("提取主机"){extractHostFromURL()}.fixedSize()
+                }
+            } else if !port.clean.isEmpty && !(1...65535).contains(parsedPort ?? 0) {
+                Hint("端口请填写 1 至 65535 之间的整数。",true)
+            }
             if !answer.isEmpty {
                 Hairline()
                 result
             }
-            if !core.issue.isEmpty {Hint(core.issue,true)}
+            if !core.sheetIssue.isEmpty {Hint(core.sheetIssue,true)}
             HStack {
                 if busy {ProgressView().controlSize(.small);Text("正在验证…").foregroundStyle(Ink.soft)}
                 Spacer()
@@ -57,15 +85,12 @@ struct MatchEditor:View {
             }
         }.formLayout()
         .onAppear{
-            core.issue=""
+            core.sheetIssue=""
             core.inspectService(probeHealth: diagnostics)
-            if diagnostics {
-                checkup = core.state.rows("projections").map { RoutePreview($0, core: core) }
-            }
             if valid {evaluate(false)}
         }
         .onChange(of:[host,process,port,network]){if !busy {sequence+=1;trace=[:];answer=[:]}}
-        .confirmationDialog("按当前规则解析并尝试连接 \(host.clean) 的 \(network.uppercased()) \(port) 端口？",isPresented:$confirm,titleVisibility:.visible){
+        .confirmationDialog("按当前规则解析并尝试连接 \(host.clean) 的 \(network.uppercased()) \(port.clean) 端口？",isPresented:$confirm,titleVisibility:.visible){
             Button("仅验证此目标"){evaluate(true)}
             Button("取消",role:.cancel){}
         } message:{Text("DNS 或订阅节点可能收到目标名称。只验证连接过程，不提交应用账号、HTTP 内容或数据库查询。")}
@@ -77,7 +102,7 @@ struct MatchEditor:View {
                 Spacer()
                 LinkButton("刷新体检"){
                     core.inspectService(probeHealth: true)
-                    checkup = core.state.rows("projections").map { RoutePreview($0, core: core) }
+                    core.detectStaleLocalProxy()
                 }
             }
             KeyValue("后台服务",core.serviceOutdated ? "版本过旧（需同步更新）" : (core.canRepairService ? "需修复" : (core.serviceState == "enabled" ? "已就绪 · 协议兼容" : "未安装")))
@@ -135,7 +160,7 @@ struct MatchEditor:View {
     func evaluate(_ online:Bool){
         guard valid else {return}
         let cleanedProcess = process.clean
-        var d:Fields=["host":host.clean,"port":Int(port) ?? 0,"network":network]
+        var d:Fields=["host":host.clean,"port":parsedPort ?? 0,"network":network]
         if cleanedProcess.hasPrefix("/") {
             let trimmed = cleanedProcess.count > 1 ? cleanedProcess.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : ""
             let normalizedPath = trimmed.isEmpty ? cleanedProcess : "/" + trimmed
@@ -152,7 +177,7 @@ struct MatchEditor:View {
         } else if !cleanedProcess.isEmpty {
             d["process"] = cleanedProcess
         }
-        core.issue="";trace=[:];busy=online
+        core.sheetIssue="";trace=[:];busy=online
         sequence+=1
         let id=sequence
         core.send("diagnose",["destination":d,"on":online]) {r in

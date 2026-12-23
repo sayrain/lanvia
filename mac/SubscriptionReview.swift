@@ -138,6 +138,7 @@ struct CertificateUndoButton:View {
                 Button("撤销严格验证",role:.destructive) {
                     core.send("undo",["id":snapshot.id,"on":true,"generation":snapshot.number("generation")])
                 }
+                Button("取消",role:.cancel){}
             } message:{snapshot in
                 Text("「\(snapshot.string("name"))」将恢复使用订阅的证书设置。当前有 \(snapshot.number("count")) 个节点请求跳过校验，使用这些节点时无法确认服务器身份。")
             }
@@ -160,28 +161,33 @@ struct CertificateEditor:View {
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
             EditorHeader(icon:"checkmark.shield",title:"启用严格证书验证",subtitle:"仅对「\(feed.label)」生效，更新和更换来源后保留。")
-            HStack {
-                GroupTitle("受影响的节点","\(count) 个")
-                Spacer()
-                if count>limit {PageBar(start:offset,count:limit,total:count){load($0)}.disabled(pending || stale)}
+            if count>0 {
+                HStack {
+                    GroupTitle("受影响的节点","\(count) 个")
+                    Spacer()
+                    if count>limit {PageBar(start:offset,count:limit,total:count){load($0)}.disabled(pending || stale)}
+                }
+                ScrollView {
+                    LazyVStack(alignment:.leading,spacing:0) {
+                        ForEach(names.indices,id:\.self){i in
+                            HStack(spacing:10) {
+                                Text(String(offset+i+1)).foregroundStyle(Ink.soft).cell(34,.trailing)
+                                Text(verbatim:names[i]).cell().help(names[i])
+                            }.padding(.vertical,5)
+                        }
+                    }.padding(.horizontal,10)
+                }.id(offset).frame(height:min(162,CGFloat(count)*26+6)).background(Ink.subtle,in:RoundedRectangle(cornerRadius:6))
+            } else {
+                Text("当前没有跳过验证的节点。启用后，即使订阅更新要求跳过验证，仍会检查服务器证书。")
+                    .fixedSize(horizontal:false,vertical:true)
             }
-            ScrollView {
-                LazyVStack(alignment:.leading,spacing:0) {
-                    ForEach(names.indices,id:\.self){i in
-                        HStack(spacing:10) {
-                            Text(String(offset+i+1)).foregroundStyle(Ink.soft).cell(34,.trailing)
-                            Text(verbatim:names[i]).cell().help(names[i])
-                        }.padding(.vertical,5)
-                    }
-                }.padding(.horizontal,10)
-            }.id(offset).frame(height:min(162,CGFloat(count)*26+6)).background(Ink.subtle,in:RoundedRectangle(cornerRadius:6))
             Text("连接时将校验证书链和主机名。不会改动原订阅，也不会在此处连接节点。")
                 .fixedSize(horizontal:false,vertical:true)
-            Hint("启用后，这些节点的现有连接将断开。证书不受信任或主机名不匹配时会连接失败，不会自动跳过校验。",true)
+            Hint((count>0 ? "启用后，这些节点的现有连接将断开。":"")+"证书不受信任或主机名不匹配时会连接失败，不会自动跳过校验。",true)
             if stale {Hint("订阅或配置已变化，请关闭后重新检查。",true)}
-            FormEnd("确认启用",disabled:pending || !loaded || stale || names.isEmpty || core.busyJobs.bool(feed.id)) {apply()}
+            FormEnd("确认启用",disabled:pending || !loaded || stale || core.busyJobs.bool(feed.id)) {apply()}
         }.formLayout().onAppear {
-            core.issue=""
+            core.sheetIssue=""
             generation=core.state.number("generation")
             load(0)
         }
@@ -195,7 +201,7 @@ struct CertificateEditor:View {
             let page=reply.object("data")
             guard reply["error"]==nil, page.number("generation")==generation,
                   page.number("count")==count, page.strings("names").count==min(limit,count-start) else {
-                core.issue="受影响的节点有变化，请关闭后重新检查。"
+                core.sheetIssue="受影响的节点有变化，请关闭后重新检查。"
                 return
             }
             names=page.strings("names")
@@ -209,9 +215,10 @@ struct CertificateEditor:View {
         core.persist(onFailure:{_ in pending=false}) {
             core.send("strictFeedTLS",["id":feed.id,"generation":generation,"on":true]){reply in
                 pending=false
-                if reply.string("error")=="stale" {core.issue="订阅有变化，请关闭后重新检查。";return}
+                if reply.string("error")=="stale" {core.sheetIssue="订阅有变化，请关闭后重新检查。";return}
                 if reply["error"]==nil {
-                    core.notice="已启用严格验证。连接节点时会校验证书链和主机名。"
+                    core.notice=feed.rows("history").first?.string("result")=="tls_downgrade"
+                        ? "已启用严格验证，请再次点击「更新订阅」。" : "已启用严格验证。连接节点时会校验证书链和主机名。"
                     nav.dismiss()
                 }
             }

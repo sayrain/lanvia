@@ -113,6 +113,48 @@ extension Core {
         return true
     }
 
+    /// 只读复核当前系统生效代理是否已解除（全局与 __SCOPED__ 均不指向本机 127.0.0.1 无认证本地代理端口），
+    /// 供旧后台服务异常恢复态下的显式重启更新自救入口复核使用，绝不修改任何第三方或用户代理设置。
+    func systemProxyClearForRestart() -> Bool {
+        guard let current = liveProxySettings else { return false }
+        var settings = [current]
+        if let scoped = current["__SCOPED__"] {
+            guard let interfaces = scoped as? [String: Fields] else { return false }
+            settings += interfaces.values
+        }
+        let knownPorts = Set([proxyPort, staleProxyPort, serviceResidualPort, preferences.number("port")].filter { (1024...65535).contains($0) })
+        for entry in settings {
+            for mode in ["HTTP", "HTTPS", "SOCKS"] where entry.number(mode + "Enable") != 0 {
+                let host = entry.string(mode + "Proxy")
+                let port = entry.number(mode + "Port")
+                guard host == "127.0.0.1", (1024...65535).contains(port) else { continue }
+                if knownPorts.isEmpty || knownPorts.contains(port) || entry.string(mode + "User").isEmpty {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    /// 统一主窗口顶栏、快捷控制中心与原生菜单的系统代理点击行为：
+    /// 处于待恢复或确认残留态时直接执行恢复或跳转清理，不再误走「开启系统代理」路径。
+    func handleSystemProxyControl(enable: Bool, navigation: Navigation? = nil) {
+        if canCleanStaleProxy {
+            if let navigation {
+                navigation.settingsSearch = "恢复系统代理"
+                navigation.show(.settings)
+            } else {
+                setIssue(restartBlockMessage, kind: .staleProxy)
+            }
+            return
+        }
+        if needsProxyRecovery {
+            setSystemProxy(false, recover: true)
+            return
+        }
+        setSystemProxy(enable)
+    }
+
     var staleProxyMessage: String {
         staleProxyPort > 0
             ? "检测到本机残留的失效系统代理（127.0.0.1:\(staleProxyPort)，当前无人监听），可能导致系统断网。请点「清理代理残留…」恢复。"
@@ -395,6 +437,11 @@ extension Core {
             return
         }
         if hasRecovery {setIssue(proxyRecoveryMessage, kind: .proxyRecovery);return}
+        // 自动接管也不能覆盖尚未确认清理的历史代理。
+        if staleProxyPort > 0 {
+            setIssue(staleProxyMessage, kind: .staleProxy)
+            return
+        }
         #if LANVIA_QA
         if let qaStartProxy { qaStartProxy(); return }
         #endif

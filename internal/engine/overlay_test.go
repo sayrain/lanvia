@@ -103,15 +103,25 @@ func TestConnectionPolicyOnWire(t *testing.T) {
 			t.Fatal("live flow disagrees with matcher", flow, v)
 		}
 	}
+	checkGrants := func(want int) {
+		t.Helper()
+		data := s.call(command{Op: "rulePage", Query: observe.Query{Group: "gateway", Limit: 10}}).(map[string]any)
+		rows, _ := data["rows"].([]any)
+		if data["count"] != float64(want) || len(rows) != want {
+			t.Fatalf("expected %d gateway rules, got count %v and %d rows", want, data["count"], len(rows))
+		}
+	}
 	before := open("proxy")
 	checkFlow("PROXY")
 	p := vpn.Profile{Type: "easyconnect", Name: "Lab", Gateway: g.URL, CA: g.CA, Username: lab.User}
 	p.ID = s.call(command{Op: "saveProfile", Profile: p}).(string)
 	s.call(command{Op: "connect", ID: p.ID, Profile: p, Password: lab.Password})
 	n := s.phase("otp")["challenge"].(float64)
+	checkGrants(0)
 	waiting := open("proxy")
 	s.call(command{Op: "code", Challenge: uint64(n), Code: lab.OTP})
 	s.phase("connected")
+	checkGrants(2)
 	for _, c := range []net.Conn{before, waiting} {
 		c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		if _, err = c.Read(make([]byte, 1)); err != io.EOF {
@@ -135,6 +145,7 @@ func TestConnectionPolicyOnWire(t *testing.T) {
 	}
 	g.Drop()
 	s.phase("error")
+	checkGrants(0)
 	active.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err = active.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal("orphan VPN stream", err)

@@ -19,39 +19,42 @@ struct SubscriptionPage:View {
                     LinkButton("从加密订阅文件恢复…"){nav.edit(.restore)}
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
             } else {
-                ScrollViewReader { reader in
-                    ScrollView {
-                        VStack(alignment:.leading,spacing:14) {
-                            // 顶部轻量工具条
-                            HStack(spacing:10) {
-                                FinderField("搜索订阅或来源",$search)
-                                Pill(core.feeds.count > 1 ? "\(core.feeds.count) 个订阅 · \(enabledCount) 个启用" : "已导入 \(core.feeds.count) 个订阅", enabledCount > 0 ? Ink.blue : Ink.soft)
-                                if enabledCount > 1 {
-                                    Text("多个订阅同时启用中").font(TypeScale.caption.font).foregroundStyle(Ink.amber)
-                                }
-                                Spacer(minLength:4)
-                                LinkButton("恢复订阅文件…"){nav.edit(.restore)}
-                                LinkButton("只导入规则…"){nav.edit(.routing)}
-                            }
-
-                            if shown.isEmpty {
-                                EmptyState("magnifyingglass","没有匹配的订阅","请检查名称或来源。","清除搜索"){search=""}
-                                    .frame(minHeight:180)
-                            } else {
-                                // 多订阅 Bento 卡片网格 + 末尾「+ 导入新订阅」虚线卡
-                                LazyVGrid(columns:[GridItem(.flexible(),spacing:12),GridItem(.flexible(),spacing:12)],spacing:12) {
-                                    ForEach(shown,id:\.id) { feed in
-                                        feedCard(feed)
-                                    }
-                                    addFeedTile
-                                }
-
-                                // 当前选中订阅的精炼详情区
-                                detail(current,reader)
-                            }
-                        }.padding(.bottom,18)
+                VStack(alignment:.leading,spacing:14) {
+                    // 顶部轻量工具条（固定在滚动区外，避免筛选切换选中订阅时失焦或跳顶）
+                    HStack(spacing:10) {
+                        FinderField("搜索订阅或来源",$search)
+                        Pill(core.feeds.count > 1 ? "\(core.feeds.count) 个订阅 · \(enabledCount) 个启用" : "已导入 \(core.feeds.count) 个订阅", enabledCount > 0 ? Ink.blue : Ink.soft)
+                        if enabledCount > 1 {
+                            Text("多个订阅同时启用中").font(TypeScale.caption.font).foregroundStyle(Ink.amber)
+                        }
+                        Spacer(minLength:4)
+                        LinkButton("恢复订阅文件…"){nav.edit(.restore)}
+                        LinkButton("只导入规则…"){nav.edit(.routing)}
                     }
-                }.id(current.id)
+
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            VStack(alignment:.leading,spacing:14) {
+                                if shown.isEmpty {
+                                    EmptyState("magnifyingglass","没有匹配的订阅","请检查名称或来源。","清除搜索"){search=""}
+                                        .frame(minHeight:180)
+                                } else {
+                                    // 多订阅 Bento 卡片网格 + 末尾「+ 导入新订阅」虚线卡
+                                    LazyVGrid(columns:[GridItem(.flexible(),spacing:12),GridItem(.flexible(),spacing:12)],spacing:12) {
+                                        ForEach(shown,id:\.id) { feed in
+                                            feedCard(feed)
+                                        }
+                                        addFeedTile
+                                    }
+
+                                    // 当前选中订阅的精炼详情区
+                                    detail(current,reader).id(current.id)
+                                }
+                            }.padding(.bottom,18)
+                        }
+                    }
+                }
+                .onChange(of: current.id) { _, _ in showAllHistory = false }
             }
         }
         .overlay {
@@ -253,6 +256,9 @@ struct SubscriptionPage:View {
         }
         Button("编辑名称与更新…"){nav.edit(.subscription,f)}
         Button("更换来源并预览…"){nav.edit(.feed,f)}
+        if !f.bool("strictTLS") {
+            Button("启用严格验证…"){nav.edit(.certificates,f)}
+        }
         Button("复制为停用的副本"){core.send("copyFeed",["id":f.id]){r in if !r.string("data").isEmpty{nav.selectedFeed=r.string("data")}}}
         Button("导出订阅…"){nav.edit(.subscriptionExport,f)}
         Divider()
@@ -320,6 +326,14 @@ struct SubscriptionPage:View {
             if let summary=core.probeSummary(feedID:f.id),
                !core.issue.isEmpty || !core.notice.contains(summary) {
                 Hint(summary,true).accessibilityIdentifier("subscription-probe-summary")
+            }
+            if history.first?.string("result")=="tls_downgrade" && !f.bool("strictTLS") {
+                HStack {
+                    Hint("新版订阅请求新的证书验证例外，已保留原配置。",true)
+                    Spacer()
+                    LinkButton("启用严格验证…"){nav.edit(.certificates,f)}
+                        .disabled(core.busyJobs.bool(f.id))
+                }
             }
             if f.number("skipped")>0 || !f.strings("issues").isEmpty || f.number("requestedSkip")>0 || f.bool("strictTLS") {
                 SubscriptionCompatibility(feed:f) {
@@ -444,7 +458,7 @@ struct SubscriptionCompatibility:View {
                     VStack(alignment:.leading,spacing:4) {
                         Text(certificate).foregroundStyle(report.strict ? Ink.teal:Ink.amber)
                         if !report.strict && report.count>0 {
-                            Text("多数商业中转订阅默认设置此项，保持现状即可正常使用；若节点使用正规证书且希望强校验，可点右侧启用严格验证（连不上可随时撤销）。")
+                            Text("跳过证书验证后将无法核验节点服务器身份，存在中间人风险；若节点使用正规证书，建议点右侧启用本机严格验证（连接异常时可随时撤销）。")
                                 .font(TypeScale.note.font).foregroundStyle(Ink.soft)
                         }
                     }.frame(maxWidth:.infinity,alignment:.leading)
@@ -493,28 +507,35 @@ struct SubscriptionEditor:View {
     @ViewState private var name=""
     @ViewState private var update="0"
     var body:some View {
+        let parsedInterval = Int(update.clean)
+        let intervalValid = !feed.bool("remote") || (parsedInterval.map { (0...720).contains($0) } ?? false)
+        let menuValue = (parsedInterval.flatMap { (0...720).contains($0) ? $0 : nil }) ?? 0
         VStack(alignment:.leading,spacing:16) {
             EditorHeader(icon:"tray",title:"编辑订阅",subtitle:feed.string("source"))
             TextField("订阅名称",text:$name)
             if feed.bool("remote"){
                 HStack {
                     Text("自动更新间隔")
-                    ChoiceMenu("自动更新间隔",selection:Binding(get:{Int(update) ?? 0},set:{update=String($0)}),value:(Int(update) ?? 0)==0 ? "关闭":"每 \(Int(update) ?? 0) 小时") {
+                    ChoiceMenu("自动更新间隔",selection:Binding(get:{menuValue},set:{update=String($0)}),value:menuValue==0 ? "关闭":"每 \(menuValue) 小时") {
                         Text("关闭（手动）").tag(0)
-                        ForEach(Array(Set([1,6,12,24,72,168]+((Int(update) ?? 0)>0 ? [Int(update) ?? 0]:[]))).sorted(),id:\.self) { h in
+                        ForEach(Array(Set([1,6,12,24,72,168]+(menuValue>0 ? [menuValue]:[]))).sorted(),id:\.self) { h in
                             Text("每 \(h) 小时").tag(h)
                         }
                     }.frame(width:140)
                     TextField("小时",text:$update).frame(width:64)
                     Text("小时")
                 }
-                Hint("填 0 关闭定时更新，或填 1 至 720。仅在订阅启用时访问原订阅地址。失败保留上一版。")
-            }
-            FormEnd("保存",disabled:name.clean.isEmpty || !(0...720).contains(Int(update) ?? -1)){
-                core.send("editFeed",["id":feed.id,"name":name.clean,"interval":Int(update) ?? 0]){r in
-                    if r["error"]==nil {nav.dismiss()}
+                if !intervalValid {
+                    Hint("自动更新间隔请填写 0（关闭）或 1 至 720 之间的整数。",true)
+                } else {
+                    Hint("填 0 关闭定时更新，或填 1 至 720。仅在订阅启用时访问原订阅地址。失败保留上一版。")
                 }
             }
-        }.formLayout().onAppear{core.issue="";name=feed.label;update=String(feed.number("interval"))}
+            FormEnd("保存",disabled:name.clean.isEmpty || !intervalValid){
+                core.send("editFeed",["id":feed.id,"name":name.clean,"interval":parsedInterval ?? 0]){r in
+                    if r["error"]==nil {core.notice="已保存订阅设置。";nav.dismiss()}
+                }
+            }
+        }.formLayout().onAppear{core.sheetIssue="";name=feed.label;update=String(feed.number("interval"))}
     }
 }

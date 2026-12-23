@@ -89,7 +89,7 @@ struct ProfileEditor: View {
                 importedPrivateKey = ""
                 saveImportedKey = true
                 importNote = ""
-                core.issue = ""
+                core.sheetIssue = ""
             }
 
             if kind=="easyconnect" {
@@ -121,7 +121,7 @@ struct ProfileEditor: View {
                                 Button("选择 PEM…") {
                                     do {
                                         if let file = try LocalFile.read(limit:256*1024) { ca = file }
-                                    } catch { core.issue = Message.text("read") }
+                                    } catch { core.sheetIssue = Message.text("read") }
                                 }
                             }
                         }
@@ -145,13 +145,13 @@ struct ProfileEditor: View {
                                     if let text = try LocalFile.read(limit:128*1024,fileTypes:[.plainText,.data]) {
                                         parseWireGuardConf(text)
                                     }
-                                } catch { core.issue = Message.text("read") }
+                                } catch { core.sheetIssue = Message.text("read") }
                             }
                             Button("从剪贴板粘贴") {
                                 if let text = NSPasteboard.general.string(forType:.string), !text.clean.isEmpty {
                                     parseWireGuardConf(text)
                                 } else {
-                                    core.issue = "剪贴板中没有 WireGuard 配置文本。"
+                                    core.sheetIssue = "剪贴板中没有 WireGuard 配置文本。"
                                 }
                             }
                             Spacer()
@@ -173,7 +173,8 @@ struct ProfileEditor: View {
                 }.cardSurface(fill:Ink.subtle.opacity(0.65),border:Ink.stroke,cornerRadius:11,padding:13,elevated:false)
 
                 if !importNote.isEmpty {
-                    Hint(importNote, true)
+                    let isWarn = importNote.contains("忽略") || importNote.contains("移除") || importNote.contains("默认路由") || importNote.contains("未")
+                    Hint(importNote, isWarn)
                 }
 
                 CollapsibleSection("高级选项",summary:advancedSummary,isExpanded:$showAdvanced) {
@@ -184,17 +185,20 @@ struct ProfileEditor: View {
                     Hint("单一对端，每行一个 CIDR。请仅添加必要的企业网段，不支持默认路由。")
                 }
             }
-            if !core.issue.isEmpty { Hint(core.issue,true) }
+            if !core.sheetIssue.isEmpty { Hint(core.sheetIssue,true) }
             HStack {
                 if !original.isEmpty {
-                    Button("删除配置…",role:.destructive) {deleting=true}
+                    Button("删除配置…",role:.destructive) {deleting=true}.disabled(pending)
                         .confirmationDialog("删除此配置及已记住的凭据？手动配置的公司范围将保留。",isPresented:$deleting,titleVisibility:.visible){
                             Button("删除配置和凭据",role:.destructive) {
-                                core.persist {
+                                pending = true
+                                core.persist(onFailure:{_ in pending=false}) {
                                     core.send("deleteProfile",["id":original.string("id")]){r in
+                                        pending = false
                                         guard r["error"]==nil else{return}
                                         do {try Vault.removeAll(profileID:original.string("id"))}
                                         catch {core.issue = Message.text("keychain")}
+                                        core.notice = "已删除 VPN 配置。"
                                         close()
                                     }
                                 }
@@ -209,7 +213,7 @@ struct ProfileEditor: View {
             }
         }.formLayout()
         .onAppear {
-            core.issue = ""
+            core.sheetIssue = ""
             name = original.string("name")
             gateway = original.string("gateway")
             username = original.string("username")
@@ -232,13 +236,13 @@ struct ProfileEditor: View {
             profile["automatic"]=automatic
             profile["legacyTLS"]=legacyTLS
         } else {
-            guard let interval=Int(keepalive.clean), !allowed.lines.isEmpty else {core.issue="请检查允许网段和保活间隔。";return}
+            guard let interval=Int(keepalive.clean), !allowed.lines.isEmpty else {core.sheetIssue="请检查允许网段和保活间隔。";return}
             if !WireGuardImport.isValidKey(publicKey.clean) {
-                core.issue = WireGuardImport.ParseError.invalidPublicKey.message
+                core.sheetIssue = WireGuardImport.ParseError.invalidPublicKey.message
                 return
             }
             if saveImportedKey && !importedPrivateKey.isEmpty && !WireGuardImport.isValidKey(importedPrivateKey) {
-                core.issue = WireGuardImport.ParseError.invalidPrivateKey.message
+                core.sheetIssue = WireGuardImport.ParseError.invalidPrivateKey.message
                 return
             }
             profile["publicKey"]=publicKey.clean
@@ -251,7 +255,7 @@ struct ProfileEditor: View {
             core.send("saveProfile",["profile":profile]) { result in
                 pending = false
                 guard result["error"] == nil else {
-                    if kind=="wireguard" {core.issue="请检查对端地址、端口、公钥、IP、允许网段及 DNS。"}
+                    if kind=="wireguard" {core.sheetIssue="请检查对端地址、端口、公钥、IP、允许网段及 DNS。"}
                     return
                 }
                 if kind=="wireguard" && saveImportedKey && !importedPrivateKey.isEmpty {
@@ -276,7 +280,7 @@ struct ProfileEditor: View {
     }
     /// 严格解析单对端 WireGuard .conf 文本：校验失败原子保持现状不修改表单，校验成功全量覆盖全部字段杜绝串用残留。
     private func parseWireGuardConf(_ text:String) {
-        core.issue = ""
+        core.sheetIssue = ""
         var form = WireGuardFormState(
             name: name,
             gateway: gateway,
@@ -302,9 +306,9 @@ struct ProfileEditor: View {
             saveImportedKey = form.saveImportedKey
             importNote = form.importNote
         } catch let err as WireGuardImport.ParseError {
-            core.issue = err.message
+            core.sheetIssue = err.message
         } catch {
-            core.issue = "未识别到有效的 WireGuard [Interface] / [Peer] 配置。"
+            core.sheetIssue = "未识别到有效的 WireGuard [Interface] / [Peer] 配置。"
         }
     }
 }
@@ -327,6 +331,7 @@ struct CompanyEditor: View {
     let close: () -> Void
     @ViewState private var domains = ""
     @ViewState private var networks = ""
+    @ViewState private var pending = false
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
             EditorHeader(icon:AppSymbol.vpn,title:"公司网络范围",subtitle:"VPN 连接后，这些目标走企业 VPN。每行一项，也可以用逗号分隔。",accent:Ink.indigo)
@@ -337,20 +342,22 @@ struct CompanyEditor: View {
                 NetworkLines(text:$networks)
             }.cardSurface(fill:Ink.subtle.opacity(0.65),border:Ink.stroke,cornerRadius:11,padding:13,elevated:false)
             Text(core.state.bool("recovered") ? "已恢复上一版。核对并保存后恢复联网，VPN 未连接时仍使用普通规则。" : "VPN 断开后，已识别的内网目标按本机配置处理，其余目标按本地与订阅规则分流。").font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
-            if !core.issue.isEmpty { Hint(core.issue,true) }
+            if !core.sheetIssue.isEmpty { Hint(core.sheetIssue,true) }
             HStack {
                 Spacer()
                 Button("取消",action:close).keyboardShortcut(.cancelAction)
                 Button("保存并生效") {
-                    core.persist {
+                    pending = true
+                    core.persist(onFailure:{_ in pending=false}) {
                         core.send("company",["domains":domains.lines,"networks":networks.lines]) { r in
-                            if r["error"] == nil { close() }
+                            pending = false
+                            if r["error"] == nil { core.notice = "已保存公司网络范围。"; close() }
                         }
                     }
-                }.buttonStyle(PrimaryButtonStyle(accent:Ink.indigoFill)).keyboardShortcut(.defaultAction)
+                }.buttonStyle(PrimaryButtonStyle(accent:Ink.indigoFill)).keyboardShortcut(.defaultAction).disabled(pending)
             }
         }.formLayout()
-        .onAppear { core.issue = "";domains = core.policy.strings("domains").joined(separator:"\n"); networks = core.policy.strings("networks").joined(separator:"\n") }
+        .onAppear { core.sheetIssue = "";domains = core.policy.strings("domains").joined(separator:"\n"); networks = core.policy.strings("networks").joined(separator:"\n") }
     }
 }
 
@@ -367,6 +374,7 @@ struct ImportEditor: View {
     @ViewState private var interval = 0
     @ViewState private var acceptRemoval=false
     @ViewState private var exclusiveImport=true
+    @ViewState private var dropTargeted=false
     private var isNewFeed: Bool { original.string("id").isEmpty }
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
@@ -380,7 +388,7 @@ struct ImportEditor: View {
                         SubscriptionAddressInput(field:link,pending:pending)
                         if link.hasAddress {
                             Button("更换地址") {
-                                core.issue=""
+                                core.sheetIssue=""
                                 link.clear()
                                 link.window?.makeFirstResponder(link)
                             }.disabled(pending)
@@ -396,14 +404,15 @@ struct ImportEditor: View {
                                 if name.clean.isEmpty {name="本地订阅"}
                                 load("previewFile",["text":text])
                             }
-                        } catch { core.issue = Message.text("read") }
+                        } catch { core.sheetIssue = Message.text("read") }
                     }
                     Text("或直接拖放 .yaml 文件到此窗口").font(TypeScale.caption.font).foregroundStyle(Ink.soft)
                     Spacer()
-                    Button("获取预览") {
+                    Button(!link.hasAddress && original.bool("remote") ? "预览当前来源" : "获取预览") {
                         if name.clean.isEmpty {name="新订阅"}
                         load("previewURL",["link":link.address.clean])
-                    }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(!link.hasAddress)
+                    }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction)
+                        .disabled(!link.hasAddress && !original.bool("remote"))
                 }.disabled(pending)
                 if pending { ProgressView("正在读取…").controlSize(.small) }
             } else {
@@ -412,16 +421,25 @@ struct ImportEditor: View {
                 VStack(alignment:.leading,spacing:4) {
                     Text(feed.string("source"))
                     if feed.bool("viaSystem") {
-                        Text("已通过现有系统代理获取。后续遇到 Fake-IP 时沿用此方式。")
+                        Text("此来源遇到 Fake-IP 时，可通过现有系统代理获取订阅。")
                     }
                 }.font(TypeScale.note.font).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
                 Text("\(feed.number("nodes")) 个节点   ·   \(preview.number("groups")) 个策略组   ·   \(preview.number("rules")) 条规则")
+                let needsConfirm = preview.number("affected") > 0 || preview.number("tlsDowngraded") > 0
                 if preview.number("affected")>0 {
                     Hint("有 \(preview.number("affected")) 个已选出口或规则目标将失效。相关连接会被阻断，需重新选择出口。",true)
-                    Toggle("确认替换，稍后重新选择出口",isOn:$acceptRemoval).disabled(pending)
+                }
+                if preview.number("tlsDowngraded")>0 {
+                    Hint("有 \(preview.number("tlsDowngraded")) 个节点请求新的证书验证例外。跳过验证后无法确认服务器身份。可取消替换，在订阅菜单中启用严格验证后重试。",true)
+                }
+                if needsConfirm {
+                    Toggle(preview.number("tlsDowngraded") > 0
+                           ? "已知晓上述安全或出口变更，确认替换订阅"
+                           : "确认替换，稍后重新选择出口",
+                           isOn:$acceptRemoval).disabled(pending)
                 }
                 let review=SubscriptionReview(feed)
-                if let certificate=review.certificate {Hint(certificate,!review.strict)}
+                if preview.number("tlsDowngraded")==0, let certificate=review.certificate {Hint(certificate,!review.strict)}
                 if let settings=review.groups[.accepted] {
                     Text(settings.map(SubscriptionReview.display).joined(separator:"、")+(isNewFeed ? "将在确认后采用。":"保留本机选择。"))
                         .font(TypeScale.note.font).foregroundStyle(Ink.soft)
@@ -459,13 +477,21 @@ struct ImportEditor: View {
                     .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
                 }
             }
-            if !core.issue.isEmpty { Hint(core.issue,true) }
+            if !core.sheetIssue.isEmpty { Hint(core.sheetIssue,true) }
             HStack {
+                if !preview.isEmpty {
+                    LinkButton("重新选择来源") {
+                        core.send("discard")
+                        preview = [:]
+                        acceptRemoval = false
+                        core.sheetIssue = ""
+                    }.disabled(pending)
+                }
                 Spacer()
                 Button("取消") { active=false;link.clear();core.send("discard");close() }.keyboardShortcut(.cancelAction)
                 if !preview.isEmpty {
                     Button("确认导入") {
-                        core.issue=""
+                        core.sheetIssue=""
                         pending=true
                         core.persist(onFailure:{_ in pending=false}) {
                             guard active else {return}
@@ -476,12 +502,30 @@ struct ImportEditor: View {
                                 if result["error"] == nil { close() }
                             }
                         }
-                    }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(name.clean.isEmpty || pending || (preview.number("affected")>0 && !acceptRemoval))
+                    }.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(name.clean.isEmpty || pending || ((preview.number("affected")>0 || preview.number("tlsDowngraded")>0) && !acceptRemoval))
                 }
             }
         }
         .formLayout()
-        .onDrop(of:[.fileURL],isTargeted:nil) { providers in
+        .overlay {
+            if dropTargeted && preview.isEmpty {
+                RoundedRectangle(cornerRadius:12,style:.continuous)
+                    .fill(Ink.blue.opacity(0.06))
+                    .overlay(
+                        RoundedRectangle(cornerRadius:12,style:.continuous)
+                            .strokeBorder(Ink.blue,style:StrokeStyle(lineWidth:1.8,dash:[6,4]))
+                    )
+                    .overlay(
+                        Label("松开以预览并导入订阅文件",systemImage:"tray.and.arrow.down")
+                            .font(TypeScale.emphasis.font).foregroundStyle(Ink.blue)
+                            .padding(.horizontal,16).padding(.vertical,10)
+                            .background(Ink.page.opacity(0.94),in:RoundedRectangle(cornerRadius:8,style:.continuous))
+                    )
+                    .padding(10)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of:[.fileURL],isTargeted:$dropTargeted) { providers in
             guard preview.isEmpty, !pending,
                   let provider=providers.first(where:{$0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)}) else {return false}
             provider.loadItem(forTypeIdentifier:UTType.fileURL.identifier,options:nil) { item,_ in
@@ -495,13 +539,13 @@ struct ImportEditor: View {
                             name=stem.isEmpty ? "本地订阅":stem
                         }
                         load("previewFile",["text":text])
-                    } catch { core.issue=Message.text("read") }
+                    } catch { core.sheetIssue=Message.text("read") }
                 }
             }
             return true
         }
         .onAppear {
-            navigation.subscriptionInput=link;active=true;core.issue = ""
+            navigation.subscriptionInput=link;active=true;core.sheetIssue = ""
             name = original.string("name").isEmpty ? original.string("droppedName") : original.string("name")
             interval = original.number("interval")
             let dropped = original.string("droppedText")
@@ -516,7 +560,7 @@ struct ImportEditor: View {
     private func load(_ op:String, _ values:Fields) {
         guard !pending,core.ready else {return}
         pending = true
-        core.issue = ""
+        core.sheetIssue = ""
         var fields = values
         fields["name"] = name.clean;fields["id"] = original.string("id")
         core.send(op,fields) { value in
@@ -560,8 +604,8 @@ struct TUNSetupSheet: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(fill: Ink.subtle.opacity(0.75), border: Ink.stroke, cornerRadius: 10, padding: 13, elevated: false)
 
-            if !core.issue.isEmpty {
-                Hint(core.issue, true)
+            if !core.sheetIssue.isEmpty {
+                Hint(core.sheetIssue, true)
             }
 
             HStack {
@@ -590,6 +634,6 @@ struct TUNSetupSheet: View {
             }
         }
         .formLayout()
-        .onAppear { core.issue = "" }
+        .onAppear { core.sheetIssue = "" }
     }
 }

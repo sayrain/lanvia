@@ -28,6 +28,10 @@ func (e *Engine) handle(c command) (any, error) {
 	if e.first {
 		return nil, store.Locked
 	}
+	active, _ := e.vpn.Snapshot()
+	if active.Phase == "off" || active.Phase == "error" {
+		e.releaseGateway()
+	}
 	// Only the native shell supplies physical-service DNS metadata. Do not
 	// persist network changes or invalidate an approved import/undo token.
 	if c.Op == "localDNS" {
@@ -50,7 +54,6 @@ func (e *Engine) handle(c command) (any, error) {
 	if c.Op == "persist" {
 		return nil, e.unlock(c.Key)
 	}
-	active, _ := e.vpn.Snapshot()
 	busy := active.Phase == "connected" || active.Phase == "otp" || active.Phase == "connecting"
 	handshaking := active.Phase == "otp" || active.Phase == "connecting"
 	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect", "serviceCheck", "serviceUpgrade"}, c.Op) {
@@ -221,6 +224,7 @@ func (e *Engine) handle(c command) (any, error) {
 				return nil, vpn.Busy
 			}
 			e.vpn.Disconnect()
+			e.releaseGateway()
 		}
 		p := e.doc.Profiles[idx]
 		if c.Name != "" {
@@ -248,6 +252,7 @@ func (e *Engine) handle(c command) (any, error) {
 		return nil, nil
 	case "disconnect":
 		e.vpn.Disconnect()
+		e.releaseGateway()
 		return nil, nil
 	case "code":
 		return nil, e.vpn.Submit(c.Challenge, c.Code)
@@ -269,7 +274,11 @@ func (e *Engine) handle(c command) (any, error) {
 		trial := e.doc.Clone()
 		return e.reviewChanges(c, &trial)
 	case "rules":
-		return e.router.Plan().Table.Rules(), nil
+		rules := e.router.Plan().Table.Rules()
+		if active.Phase != "connected" && len(e.gateway.Resources) > 0 {
+			rules = slices.DeleteFunc(rules, func(r policy.Rule) bool { return r.Source == "gateway" })
+		}
+		return rules, nil
 	case "close":
 		if c.Connection == 0 && c.On {
 			e.book.DropIf(func(observe.Entry) bool { return true })
@@ -446,12 +455,6 @@ func (e *Engine) handle(c command) (any, error) {
 		d.Policy.Domains = clean(c.Domains)
 		d.Policy.Networks = clean(c.Networks)
 		reset = true
-	case "clearLearned":
-		if busy {
-			return nil, vpn.Busy
-		}
-		d.Policy.Learned = nil
-		reset = true
 	case "applyRules":
 		if err := e.mapRules(c, &d); err != nil {
 			return nil, err
@@ -508,7 +511,7 @@ func (e *Engine) handle(c command) (any, error) {
 			return nil, catalog.Expired
 		}
 		f := e.pending.feed
-		if !c.On && e.affected(f) > 0 {
+		if !c.On && (e.affected(f) > 0 || e.tlsDowngraded(f) > 0) {
 			return nil, catalog.Unsafe
 		}
 		if e.running[f.ID] {
@@ -557,7 +560,7 @@ func (e *Engine) handle(c command) (any, error) {
 				undoModePort = d.Policy.Mode != e.doc.Policy.Mode || d.Preferences.Port != e.doc.Preferences.Port
 			}
 		}
-		if d.Policy.Selected == "" || (i < 0 && c.Exclusive) {
+		if (d.Policy.Selected == "" || (i < 0 && c.Exclusive) || (len(e.doc.Feeds) == 0 && i < 0 && !selectedTargetValid(d))) && len(f.Parsed.Nodes) > 0 {
 			d.Policy.Selected = f.Parsed.Nodes[0].ID
 			for _, g := range f.Parsed.Groups {
 				if len(g.Members) > 0 {
@@ -574,7 +577,9 @@ func (e *Engine) handle(c command) (any, error) {
 			return nil, vpn.Stale
 		}
 		i := d.Feed(c.ID)
-		if i < 0 || !c.On || d.Feeds[i].StrictTLS || d.Feeds[i].RequestedSkip == 0 {
+		// A blocked first downgrade leaves the current feed with zero exceptions.
+		// Users must still be able to opt in before retrying that refresh.
+		if i < 0 || !c.On || d.Feeds[i].StrictTLS {
 			return nil, store.Invalid
 		}
 		if e.running[c.ID] {
@@ -604,6 +609,9 @@ func (e *Engine) handle(c command) (any, error) {
 				delete(d.Choices, g.ID)
 			}
 			d.Feeds = slices.Delete(d.Feeds, i, i+1)
+			if len(d.Feeds) == 0 && !selectedTargetValid(d) {
+				d.Policy.Selected = ""
+			}
 			undoFeedID = f.ID
 			reset = true
 		case "editFeed":
@@ -747,8 +755,6 @@ func (e *Engine) handle(c command) (any, error) {
 				d.Policy.Scene = e.undo.Policy.Scene
 				d.Policy.Domains = slices.Clone(e.undo.Policy.Domains)
 				d.Policy.Networks = slices.Clone(e.undo.Policy.Networks)
-			case "clearLearned":
-				d.Policy.Learned = slices.Clone(e.undo.Policy.Learned)
 			case "applyRules", "editRule", "localRules":
 				d.Policy.Local = slices.Clone(e.undo.Policy.Local)
 			case "preference", "preferences":
@@ -914,7 +920,6 @@ func (e *Engine) handle(c command) (any, error) {
 			return nil, err
 		}
 		d.Policy.Scene = policy.Follow
-		d.Learn(e.doc.Policy.Learned)
 		reset = true
 	default:
 		return nil, store.Invalid
@@ -954,12 +959,40 @@ func clean(in []string) []string {
 	}
 	return out
 }
+// selectedTargetValid 判断全局/默认出口 d.Policy.Selected 在当前文档中是否仍然有效：
+// 显式手选 DIRECT / REJECT 视为有效（绝不覆盖）；其余须匹配当前任一已启用订阅中的节点或非空策略组。
+func selectedTargetValid(d store.Document) bool {
+	sel := d.Policy.Selected
+	if sel == "" {
+		return false
+	}
+	if sel == policy.Direct || sel == policy.Block {
+		return true
+	}
+	for _, feed := range d.Feeds {
+		if !feed.Enabled {
+			continue
+		}
+		for _, n := range feed.Parsed.Nodes {
+			if n.ID == sel {
+				return true
+			}
+		}
+		for _, g := range feed.Parsed.Groups {
+			if g.ID == sel && len(g.Members) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *Engine) stage(f catalog.Feed) event {
 	if i := e.doc.Feed(f.ID); i >= 0 {
 		f.StrictTLS = e.doc.Feeds[i].StrictTLS
 	}
 	e.pending = &preview{feed: f, token: store.ID(), until: time.Now().Add(5 * time.Minute)}
-	return event{"token": e.pending.token, "affected": e.affected(f), "feed": f, "groups": len(f.Parsed.Groups), "rules": len(f.Parsed.Rules), "skipped": f.Parsed.Skipped}
+	return event{"token": e.pending.token, "affected": e.affected(f), "tlsDowngraded": e.tlsDowngraded(f), "feed": f, "groups": len(f.Parsed.Groups), "rules": len(f.Parsed.Rules), "skipped": f.Parsed.Skipped}
 }
 func (e *Engine) diagnose(c command) (any, error) {
 	d := c.Destination

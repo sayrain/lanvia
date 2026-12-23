@@ -144,6 +144,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
             self?.statusPopover.close()
         }
         navigation.authenticate = { [weak self] profile,action in self?.auth.start(profile,action:action) }
+        navigation.sheetChanged = { [weak self] open in
+            self?.core.sheetActive = open
+            self?.core.sheetIssue = ""
+        }
         navigation.enterCode = { [weak self] in self?.auth.raise() }
         navigation.quit = { [weak self] in self?.quit() }
         navigation.showAbout = { [weak self] in self?.about() }
@@ -154,6 +158,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         core.changedTraffic = { [weak self] in self?.statusText() }
         core.updates.safe = { [weak self] in self?.canInstallUpdate == true }
         core.updates.safeExplicit = { [weak self] in self?.canInstallUpdateExplicit == true }
+        core.updates.blockReason = { [weak self] in self?.core.restartBlockMessage ?? "有操作正在进行，请稍后再试。" }
         core.updates.notice = { [weak self] text in self?.core.notice=text }
         core.updates.didFinishUpdate = { [weak self] in self?.core.onApplicationUpdated() }
         core.firstState = { [weak self] in
@@ -339,6 +344,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         if menuItem.action == #selector(checkUpdate) {
             return core.wifiPause == nil && !core.updates.handingOff
         }
+        if menuItem.action == #selector(search) || menuItem.action == #selector(settings) || menuItem.action == #selector(visit(_:)) {
+            return navigation.editor == nil && window?.attachedSheet == nil
+        }
         return true
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
@@ -426,10 +434,21 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         navigation.show(.settings)
         core.updates.check(manual:true)
     }
-    @objc func settings() {navigation.settingsSearch="";navigation.show(.settings)}
-    @objc func search() {show();navigation.search()}
+    @objc func settings() {
+        guard navigation.editor == nil, window?.attachedSheet == nil else { return }
+        navigation.settingsSearch=""
+        navigation.show(.settings)
+    }
+    @objc func search() {
+        guard navigation.editor == nil, window?.attachedSheet == nil else { return }
+        show()
+        navigation.search()
+    }
     @objc func copyShellProxy() {core.copyShellProxy()}
-    @objc func visit(_ sender:NSMenuItem){navigation.show(Page.allCases[sender.tag])}
+    @objc func visit(_ sender:NSMenuItem){
+        guard navigation.editor == nil, window?.attachedSheet == nil else { return }
+        navigation.show(Page.allCases[sender.tag])
+    }
     @objc func vpn() { if core.isBusy { core.send("disconnect") } else { navigation.signIn(core.current) } }
     @objc func quit() {NSApp.terminate(nil)}
 

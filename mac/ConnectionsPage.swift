@@ -68,7 +68,10 @@ struct ConnectionsPage:View {
                     }
                 }
                 if rows.isEmpty {
-                    if meter.snapshot.number("active")==0 {
+                    if meter.snapshot.string("section") != "connections" && meter.snapshot.number("active") > 0 {
+                        ProgressView("正在加载…").controlSize(.small)
+                            .frame(maxWidth:.infinity,minHeight:112,alignment:.center)
+                    } else if meter.snapshot.number("active")==0 {
                         EmptyState("arrow.left.arrow.right","暂无活跃连接",core.networkActive ? "接管的应用发起请求后，连接会显示在这里。":(core.phase == .connected ? NetworkSetup.connectedHint:"在总览开启系统代理或 TUN 后查看应用连接。"),"查看总览"){nav.page = .overview}
                     } else {
                         EmptyState("magnifyingglass","没有匹配的连接","可调整目标、协议或出口。","清除筛选"){route="";network="";nav.connectionSearch=""}

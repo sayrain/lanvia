@@ -21,6 +21,8 @@ final class Authentication: NSObject, NSWindowDelegate {
     private var attemptID = 0
     var isPresenting:Bool {panel != nil || loginStage != .idle || challenge != 0}
     private var cancelledChallenge = 0
+    private var cancelledCoreInstance = 0
+    private var submittedUsername = ""
     private var lastFrame:NSRect?
     private var naturalSize=NSSize.zero
     private var tick: Timer?
@@ -52,9 +54,10 @@ final class Authentication: NSObject, NSWindowDelegate {
         code == "password" || code == "invalid"
     }
 
-    private func clearAttempt() {
+    private func clearAttempt(clearUsername: Bool = true) {
         loginStage = .idle
         credentialAction = nil
+        if clearUsername { submittedUsername = "" }
     }
 
     private func applyCredentialAction(_ action: CredentialAction?) {
@@ -103,6 +106,7 @@ final class Authentication: NSObject, NSWindowDelegate {
                 let currentAttempt = attemptID
                 loginStage = .submitting
                 credentialAction = nil
+                submittedUsername = username.clean
                 core.issue = ""
                 core.send(rpcAction,["id":profile.id,"profile":profile,"name":username,"password":password,"seed":""]) { [weak self] result in
                     guard let self, self.attemptID == currentAttempt else { return }
@@ -147,6 +151,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         }
         attemptID &+= 1
         let currentAttempt = attemptID
+        submittedUsername = username
         lastFrame=panel?.frame
         form.pending()
         loginStage = .submitting
@@ -162,7 +167,10 @@ final class Authentication: NSObject, NSWindowDelegate {
         }
     }
     func suspend() {
-        if challenge != 0 {cancelledChallenge=challenge}
+        if challenge != 0 {
+            cancelledChallenge = challenge
+            cancelledCoreInstance = core.coreInstanceID
+        }
         attemptID &+= 1
         clearAttempt()
         closePanel()
@@ -199,6 +207,7 @@ final class Authentication: NSObject, NSWindowDelegate {
             }
         } else if loginStage == .idle && (core.phase == .off || core.phase == .error) {
             credentialAction = nil
+            submittedUsername = ""
         }
         guard core.phase == .otp else {
             // Keep the independent challenge panel during verification. A
@@ -207,7 +216,7 @@ final class Authentication: NSObject, NSWindowDelegate {
             return
         }
         let id=core.vpn.number("challenge")
-        guard id != 0,id != cancelledChallenge else {return}
+        guard id != 0, !(id == cancelledChallenge && cancelledCoreInstance == core.coreInstanceID) else {return}
         if id==challenge && panel != nil {updateHint();return}
         promptCount+=1
         if let form,form.isToken,form.delivered==core.awaitingMessage,panel != nil {
@@ -218,7 +227,7 @@ final class Authentication: NSObject, NSWindowDelegate {
             return
         }
         challenge=id
-        let fields=AuthenticationForm(core.activeProfile,action:"code",delivered:core.awaitingMessage)
+        let fields=AuthenticationForm(core.activeProfile,action:"code",delivered:core.awaitingMessage,displayUsername:submittedUsername)
         fields.message=core.lastError
         fields.deliveryNote=core.vpn.string("deliveryNote")
         fields.accept={ [weak self] in self?.submitCode() }
@@ -348,7 +357,11 @@ final class Authentication: NSObject, NSWindowDelegate {
         }
     }
     @objc func cancelAuth() {
-        if challenge != 0 || loginStage != .idle {cancelledChallenge=challenge;core.send("disconnect")}
+        if challenge != 0 || loginStage != .idle {
+            cancelledChallenge = challenge
+            cancelledCoreInstance = core.coreInstanceID
+            core.send("disconnect")
+        }
         attemptID &+= 1
         clearAttempt()
         closePanel()

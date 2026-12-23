@@ -37,8 +37,43 @@ extension NativeChecks {
             try check(status.menu.item(withTitle:"输入"+title+"…") != nil,"missing matching status menu command")
         }
         try await begin("test")
+        try check(c.vpn.number("challenge") == 1, "expected initial challenge serial 1")
         auth.cancelAuth()
         try await wait("cancelled verification"){c.phase == .off && auth.qaPanel==nil}
+
+        // 回归验证 P2-03（一）：
+        // 1. 同一内核实例中，迟到/重复的已取消 challenge=1 事件必须继续被忽略，不得重弹窗口；
+        var lateCancelled = c.state
+        lateCancelled["event"] = "state"
+        var lateVPN = lateCancelled.object("vpn")
+        lateVPN["phase"] = "otp"
+        lateVPN["profile"] = c.current.id
+        lateVPN["codeKind"] = kind
+        lateVPN["challenge"] = 1
+        lateCancelled["vpn"] = lateVPN
+        c.qaReceive(lateCancelled)
+        try check(auth.qaPanel == nil, "P2-03: late cancelled challenge on same core instance must remain ignored")
+        var resetOff = c.state
+        resetOff["event"] = "state"
+        resetOff["vpn"] = ["phase": "off"]
+        c.qaReceive(resetOff)
+
+        // 2. Wi-Fi 暂停导致旧内核退出，恢复后启动全新内核实例（新内核首次 challenge 编号同样为 1）：
+        //    不得继续沿用旧内核的已取消记录，验证码窗口与输入框必须真实可用！
+        let prevCoreInstance = c.coreInstanceID
+        c.pauseForWiFi(.portal)
+        try await wait("Wi-Fi pause exited core for P2-03") { c.wifiPause?.phase == .waiting && !c.ready }
+        c.resumeAfterWiFi(restore: true)
+        try await wait("Wi-Fi resume relaunched new core for P2-03") {
+            c.ready && c.wifiPause == nil && c.coreInstanceID != prevCoreInstance
+        }
+        _ = try await reply(c, "saveProfile", ["profile": profile])
+        try await wait("profile restored on new core") { c.current.string("gateway") == input.string("gateway") }
+        try await begin("test")
+        try check(c.vpn.number("challenge") == 1 && auth.qaPanel != nil && auth.qaForm?.isToken == true && auth.qaField?.isEnabled == true,
+                  "P2-03: new core challenge=1 must present an active verification field")
+        auth.cancelAuth()
+        try await wait("cancelled verification on new core"){c.phase == .off && auth.qaPanel==nil}
 
         // 回归验证 P1-03（两种验证码流程均覆盖）：
         // 1. 预置账号 A 凭据后打开手动登录窗；先取消勾选记住密码，再将用户名改为 B，
@@ -95,6 +130,7 @@ extension NativeChecks {
         }
         // 辅助函数：通过真实原生 AuthenticationForm 完成测试登录。
         func runTestLogin(user: String, pass: String, remember: Bool, otp: String) async throws {
+            let savedBefore = c.current.string("username").clean
             auth.start(c.current, action: "test")
             guard let f = auth.qaForm else { throw Failure.check("missing test credential form") }
             f.remember = remember
@@ -104,6 +140,16 @@ extension NativeChecks {
             f.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: f.secret))
             f.submit()
             try await wait("test login otp challenge") { c.phase == .otp && auth.qaField?.isEnabled == true }
+            // P2-03（二）：验证码窗口必须展示当次实际提交的账号，且在验证完成前不得提前覆盖保存的旧账号。
+            guard let tokenForm = auth.qaForm, tokenForm.isToken else {
+                throw Failure.check("P2-03: expected active token verification form")
+            }
+            try check(tokenForm.tokenContextLabel.contains(user),
+                      "P2-03: verification panel must display submitted username \(user), got \(tokenForm.tokenContextLabel)")
+            if !savedBefore.isEmpty && savedBefore != user {
+                try check(!tokenForm.tokenContextLabel.contains(savedBefore) && c.current.string("username") == savedBefore,
+                          "P2-03: verification panel leaked old saved username \(savedBefore) or mutated profile early")
+            }
             auth.qaSubmit(otp)
             try await wait("test login verified") { c.phase == .off && c.vpnAnyVerified && auth.qaPanel == nil }
         }

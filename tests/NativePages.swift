@@ -539,6 +539,8 @@ extension NativeChecks {
         values["Setup:/Network/Service/wifi/DNS"]=nil
         values["State:/Network/Global/IPv6"]=values["State:/Network/Global/IPv4"]
         try check(read().servers==["192.168.1.53"],"same service counted twice")
+        values["State:/Network/Service/wifi/DNS"]=["ServerAddresses":["192.168.40.53"],"SearchDomains":["guest.test"]]
+        try check(read()==LocalDNS(search:["guest.test"],servers:["192.168.40.53"]),"switching Wi-Fi must replace old DNS data")
         values["State:/Network/Global/IPv4"]=nil
         values["State:/Network/Global/IPv6"]=nil
         try check(read()==LocalDNS(),"stale or synthetic global resolver")

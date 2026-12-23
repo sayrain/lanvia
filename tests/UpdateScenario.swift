@@ -4,61 +4,393 @@ import AppKit
 import Darwin
 
 @MainActor enum UpdateScenario {
-    static let home=Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
-    static let mode=(try? String(contentsOf:home.appendingPathComponent("mode"),encoding:.utf8)) ?? "missing"
-    static func record(_ event:String){
-        let name=event+"-"+String(getpid())
-        try! Data(event.utf8).write(to:home.appendingPathComponent(name))
+    static let home = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent()
+    static let mode = (try? String(contentsOf: home.appendingPathComponent("mode"), encoding: .utf8)) ?? "missing"
+    static func record(_ event: String) {
+        let name = event + "-" + String(getpid())
+        try! Data(event.utf8).write(to: home.appendingPathComponent(name))
     }
-    static func start(_ app:Delegate) {
-        guard home.lastPathComponent.hasPrefix("update-test-") else {exit(40)}
-        let updates=app.core.updates
-        let marker=ProcessInfo.processInfo.environment["LANVIA_RELAUNCH"] ?? ""
-        record("start-"+Brand.version)
-        if mode=="rollback",UUID(uuidString:marker) != nil {record("failed-start");exit(71)}
-        if mode=="disabled"{updates.setEnabled(false)}
-        if mode=="defer",marker.isEmpty {app.navigation.edit(.company)}
-        updates.fixture={ package in
-            record(package==nil ? "checked":"downloaded")
-            return try Data(contentsOf:home.appendingPathComponent(package?.asset ?? UpdateSource.manifest))
+
+    private static func waitUntil(_ timeoutMs: Int = 15000, _ condition: @escaping @MainActor () -> Bool) async -> Bool {
+        let steps = max(1, timeoutMs / 50)
+        for _ in 0..<steps {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(50))
         }
+        return condition()
+    }
+
+    // Suspend the request, leaving the main actor free to deliver the actual
+    // user action. An expired wait must never simulate a cancellation.
+    private static func waitForCancellation() async throws -> Data {
+        record("request-waiting")
+        do {
+            try await Task.sleep(for: .seconds(15))
+        } catch {
+            if Task.isCancelled { record("request-cancelled") }
+            throw error
+        }
+        record("timeout-missing-cancellation")
+        throw UpdateFailure.network
+    }
+
+    static func start(_ app: Delegate) {
+        guard home.lastPathComponent.hasPrefix("update-test-") else { exit(40) }
+        let updates = app.core.updates
+        let marker = ProcessInfo.processInfo.environment["LANVIA_RELAUNCH"] ?? ""
+        record("start-" + Brand.version)
+        if mode == "rollback", UUID(uuidString: marker) != nil { record("failed-start"); exit(71) }
+        if mode == "disabled" { updates.setEnabled(false) }
+        if mode == "defer", marker.isEmpty { app.navigation.edit(.company) }
+
+        var phase = 0 // 用于多阶段场景切换 fixture（如 recheck-fail / recheck-bad-new / recheck-replace / recheck-cancel）
+        var checkCount = 0
+        var downloadCount = 0
+
+        updates.fixture = { package in
+            if let package {
+                downloadCount += 1
+                record("downloaded-\(downloadCount)")
+                if mode == "cancel" { return try await waitForCancellation() }
+                if phase == 1 && mode == "recheck-download-fail" {
+                    throw UpdateFailure.network
+                }
+                let bytes = try Data(contentsOf: home.appendingPathComponent(package.asset))
+                if phase == 1 && mode == "recheck-bad-new" {
+                    guard bytes.count == package.size, UpdatePackage.digest(bytes) != package.sha256 else { exit(48) }
+                    record("delivered-corrupt-archive")
+                }
+                return bytes
+            } else {
+                checkCount += 1
+                record("checked-\(checkCount)")
+                if phase == 1 {
+                    switch mode {
+                    case "recheck-fail":
+                        throw UpdateFailure.network
+                    case "recheck-cancel":
+                        return try await waitForCancellation()
+                    case "recheck-bad-new", "recheck-download-fail", "recheck-replace":
+                        return try Data(contentsOf: home.appendingPathComponent("Lanvia-update-v2.json"))
+                    default:
+                        break
+                    }
+                }
+                return try Data(contentsOf: home.appendingPathComponent(UpdateSource.manifest))
+            }
+        }
+        updates.installHookForTest = {
+            record("handoff")
+        }
+
         Task { @MainActor in
-            for _ in 0..<450 {
-                try? await Task.sleep(for:.milliseconds(100))
-                if app.core.ready {
-                    if !marker.isEmpty {
-                        let reverted=marker.hasPrefix("rollback-")
-                        let correct=updates.status.contains(reverted ? "已恢复":"已更新至")
-                        if correct {
-                            record(reverted ? "restored":"booted")
-                            try? await Task.sleep(for:.seconds(1))
-                            ApplicationUpdater.terminateAfterTurn()
-                            return
-                        }
-                    } else if mode=="disabled" {
-                        try? await Task.sleep(for:.milliseconds(600))
-                        if !updates.busy && !updates.enabled {record("opted-out")}
-                        ApplicationUpdater.terminateAfterTurn()
-                        return
-                    } else if mode=="defer",updates.status.contains("已就绪"),app.navigation.editor != nil {
-                        guard !app.canInstallUpdate else {exit(44)}
-                        record("deferred")
-                        app.navigation.dismiss()
-                    } else if mode=="cancel",updates.status.contains("即将更新") {
-                        updates.setEnabled(false)
-                    } else if mode=="cancel",!updates.busy,!updates.enabled {
-                        record("cancelled")
-                        ApplicationUpdater.terminateAfterTurn()
-                        return
-                    } else if !updates.busy && (updates.status.contains("已是最新") || updates.status.contains("失败") || updates.status.contains("无法") || updates.status.contains("停止")) {
-                        record("stopped-"+updates.status)
+            guard await waitUntil(25000, { app.core.ready }) else {
+                record("timeout-core")
+                ApplicationUpdater.terminateAfterTurn()
+                return
+            }
+
+            // 1. 新版或回滚旧版启动后的收尾核对
+            if !marker.isEmpty {
+                let reverted = marker.hasPrefix("rollback-")
+                let ok = await waitUntil(12000) { updates.status.contains(reverted ? "已恢复" : "已更新至") }
+                if ok {
+                    record(reverted ? "restored" : "booted")
+                    try? await Task.sleep(for: .milliseconds(600))
+                } else {
+                    record("timeout-relaunch-" + updates.status)
+                }
+                ApplicationUpdater.terminateAfterTurn()
+                return
+            }
+
+            // 2. 初始实例按场景执行与正式版 100% 一致的更新逻辑
+            switch mode {
+            case "disabled":
+                try? await Task.sleep(for: .milliseconds(500))
+                if !updates.busy && !updates.enabled && !updates.hasReadyUpdate {
+                    record("opted-out")
+                }
+                ApplicationUpdater.terminateAfterTurn()
+
+            case "cancel":
+                // 等待进入下载中阶段后主动取消
+                guard await waitUntil(10000, { updates.busy && downloadCount > 0 }) else {
+                    record("timeout-enter-download")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                updates.setEnabled(false)
+                let settled = await waitUntil(8000) { !updates.busy && !updates.enabled && !updates.hasReadyUpdate }
+                if settled { record("cancelled") }
+                else { record("timeout-cancel-" + updates.status) }
+                ApplicationUpdater.terminateAfterTurn()
+
+            case "current", "signature", "archive", "tree", "cdhash":
+                let done = await waitUntil(15000) {
+                    !updates.busy && (updates.status.contains("已是最新") || updates.status.contains("失败") || updates.status.contains("无法") || updates.status.contains("停止"))
+                }
+                if done && !updates.hasReadyUpdate {
+                    record("stopped-" + updates.status)
+                } else {
+                    record("timeout-invalid-" + updates.status)
+                }
+                ApplicationUpdater.terminateAfterTurn()
+
+            case "success", "rollback", "badcore", "stale-proxy":
+                // 等待下载并完成签名与文件树校验，进入等待用户确认态
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
+                    record("timeout-stage-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                // 关键验证：正式版下载完成后绝不得自行退出，必须停在就绪态等待用户主动点击安装！
+                try? await Task.sleep(for: .milliseconds(900))
+                guard updates.hasReadyUpdate && !updates.handingOff else {
+                    record("unexpected-auto-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("awaited-user")
+                if mode == "stale-proxy" {
+                    // Simulate only the in-memory result of a read-only local
+                    // proxy check. Keep the real OS settings untouched.
+                    guard await waitUntil(5000, { app.canInstallUpdate && app.canInstallUpdateExplicit }) else { exit(49) }
+                    app.core.staleProxyPort = 7891
+                    guard !app.core.needsProxyRecovery && app.core.canCleanStaleProxy else { exit(50) }
+                    updates.installNow()
+                    guard !updates.busy, !updates.handingOff, updates.hasReadyUpdate,
+                          app.core.notice == app.core.restartBlockMessage,
+                          !app.canInstallUpdate, !app.canInstallUpdateExplicit else {
+                        record("unexpected-residual-handoff")
                         ApplicationUpdater.terminateAfterTurn()
                         return
                     }
+                    record("blocked-residual")
+                    app.core.staleProxyPort = 0
                 }
+                // 调用正式手动安装入口（若 installNow() 被改为空操作，这里无法交接退出，用例必然失败！）
+                updates.installNow()
+                let handed = await waitUntil(15000) { updates.handingOff }
+                if !handed {
+                    record("install-no-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                }
+
+            case "defer":
+                // 打开编辑弹窗期间完成下载校验
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
+                    record("timeout-defer-stage-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                guard !app.canInstallUpdate && !app.canInstallUpdateExplicit else { exit(44) }
+                // 用户选择「稍后」
+                updates.deferBanner()
+                guard updates.bannerDismissed && updates.hasReadyUpdate else { exit(45) }
+                // 在安全条件不满足时点击「立即重启更新」，必须被正式逻辑拦截
+                updates.installNow()
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !updates.handingOff && updates.hasReadyUpdate else { exit(46) }
+                record("deferred")
+                // 关闭编辑弹窗后再次点击「立即重启更新」，完成真实交接
+                app.navigation.dismiss()
+                guard await waitUntil(5000, { app.navigation.editor == nil && app.canInstallUpdate }) else { exit(47) }
+                updates.installNow()
+                let handed = await waitUntil(15000) { updates.handingOff }
+                if !handed {
+                    record("install-no-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                }
+
+            case "recheck-fail":
+                // P2-04 核心：下载验签就绪 -> 点稍后 -> 断网重查失败 -> 必须保留原有效更新包并可成功安装！
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
+                    record("timeout-initial-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                updates.deferBanner()
+                let firstDir = updates.stagedDirectoryForTest
+                phase = 1
+                updates.check(manual: true)
+                guard await waitUntil(10000, { !updates.busy && checkCount >= 2 }) else {
+                    record("timeout-recheck-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                guard updates.hasReadyUpdate,
+                      let keptDir = updates.stagedDirectoryForTest, keptDir == firstDir,
+                      FileManager.default.fileExists(atPath: keptDir.path) else {
+                    record("lost-staged-update")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("preserved-staged")
+                updates.installNow()
+                let handed = await waitUntil(15000) { updates.handingOff }
+                if !handed {
+                    record("install-no-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                }
+
+            case "recheck-same":
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
+                    record("timeout-initial-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                updates.deferBanner()
+                updates.check(manual: true)
+                guard await waitUntil(10000, { !updates.busy && checkCount >= 2 }) else {
+                    record("timeout-recheck-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                guard updates.hasReadyUpdate && downloadCount == 1 else {
+                    record("unexpected-redownload-\(downloadCount)")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("reused-staged")
+                updates.installNow()
+                let handed = await waitUntil(15000) { updates.handingOff }
+                if !handed {
+                    record("install-no-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                }
+
+            case "recheck-bad-new", "recheck-download-fail":
+                // Exercise a failed download and real archive validation independently.
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
+                    record("timeout-initial-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                let firstVersion = updates.readyVersion
+                let firstDir = updates.stagedDirectoryForTest
+                phase = 1
+                updates.check(manual: true)
+                guard await waitUntil(10000, { !updates.busy && checkCount >= 2 }) else {
+                    record("timeout-recheck-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                guard updates.hasReadyUpdate && updates.readyVersion == firstVersion && updates.stagedDirectoryForTest == firstDir else {
+                    record("lost-staged-after-bad-new")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                let expected = mode == "recheck-bad-new" ? UpdateFailure.archive : .network
+                guard updates.status.contains(expected.message) else {
+                    record("unexpected-recheck-error")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("preserved-after-bad-new")
+                updates.installNow()
+                let handed = await waitUntil(15000) { updates.handingOff }
+                if !handed {
+                    record("install-no-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                }
+
+            case "recheck-replace":
+                // 已有旧就绪包，检查到更高有效新版本并校验成功 -> 原子替换新包并清理旧暂存目录
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
+                    record("timeout-initial-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                let firstDir = updates.stagedDirectoryForTest
+                let firstVer = updates.readyVersion
+                phase = 1
+                updates.check(manual: true)
+                guard await waitUntil(20000, { !updates.busy && checkCount >= 2 && updates.readyVersion != firstVer && !updates.readyVersion.isEmpty }) else {
+                    record("timeout-replace-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                let secondDir = updates.stagedDirectoryForTest
+                guard updates.hasReadyUpdate,
+                      let firstDir, let secondDir, secondDir != firstDir,
+                      !FileManager.default.fileExists(atPath: firstDir.path) else {
+                    record("old-stage-not-cleaned")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("replaced-staged")
+                updates.installNow()
+                let handed = await waitUntil(15000) { updates.handingOff }
+                if !handed {
+                    record("install-no-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                }
+
+            case "recheck-cancel":
+                // 已有就绪包，手动重查后立即取消 -> 原有效就绪包必须保留
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
+                    record("timeout-initial-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                let firstDir = updates.stagedDirectoryForTest
+                let firstVersion = updates.readyVersion
+                phase = 1
+                updates.check(manual: true)
+                guard await waitUntil(3000, { updates.busy && checkCount == 2 }) else {
+                    record("timeout-enter-recheck")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                updates.cancel()
+                guard await waitUntil(8000, { !updates.busy }) else {
+                    record("timeout-recheck-cancel-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                guard updates.status.contains("已取消"), updates.hasReadyUpdate,
+                      updates.stagedDirectoryForTest == firstDir, updates.readyVersion == firstVersion else {
+                    record("lost-staged-on-cancel")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("preserved-on-cancel")
+                updates.installNow()
+                let handed = await waitUntil(15000) { updates.handingOff }
+                if !handed {
+                    record("install-no-handoff")
+                    ApplicationUpdater.terminateAfterTurn()
+                }
+
+            case "corrupted-staged":
+                // 已就绪包在磁盘上被篡改破坏 -> installNow 必须拒绝安装并清理损坏包
+                guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }),
+                      let dir = updates.stagedDirectoryForTest else {
+                    record("timeout-initial-" + updates.status)
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                let tamperTarget = dir.appendingPathComponent("Lanvia.app/Contents/Info.plist")
+                try? Data("corrupted".utf8).write(to: tamperTarget, options: .atomic)
+                updates.installNow()
+                guard await waitUntil(10000, { !updates.busy && !updates.hasReadyUpdate && !updates.handingOff }) else {
+                    record("installed-corrupted-stage")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                guard !FileManager.default.fileExists(atPath: dir.path) else {
+                    record("corrupted-stage-left-behind")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("stopped-corrupted")
+                ApplicationUpdater.terminateAfterTurn()
+
+            default:
+                record("unknown-mode-" + mode)
+                ApplicationUpdater.terminateAfterTurn()
             }
-            record("timeout-"+updates.status)
-            ApplicationUpdater.terminateAfterTurn()
         }
     }
 }

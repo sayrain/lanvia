@@ -27,6 +27,7 @@ final class Workspace: NSObject {
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         dns.pathChanged = { [weak self] in
             guard let self, !self.sleeping else { return }
+            self.core.invalidateLeakCheck(clear: true)
             self.wifi.sync(self.core, changed: true)
         }
         #endif
@@ -51,6 +52,7 @@ final class Workspace: NSObject {
     @objc private func wake() {
         guard sleeping else { return }
         sleeping = false
+        core.invalidateLeakCheck(clear: true)
         if core.ready {
             dns.refresh()
             core.send("wake")

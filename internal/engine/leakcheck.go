@@ -95,34 +95,52 @@ type traceResult struct {
 }
 
 type leakSnapshot struct {
-	mode        string
-	nodeID      string
-	nodeName    string
-	node        catalog.Node
-	hasNode     bool
-	remote      bool
-	tun         bool
-	systemProxy bool
-	proxyIPv6   bool
-	localDNS    []string
-	netw        catalog.Network
-	cfg         leakCheckConfig
+	mode         string
+	routeOutcome string // "proxy" / "direct" / "reject" / "vpn" / "unavailable"
+	nodeID       string
+	nodeName     string
+	node         catalog.Node
+	hasNode      bool
+	remote       bool
+	tun          bool
+	systemProxy  bool
+	proxyIPv6    bool
+	localDNS     []string
+	netw         catalog.Network
+	cfg          leakCheckConfig
 }
 
-// runLeakCheck 仅在用户主动触发时执行一次真实协议级出口 IP、DNS、IPv6 与 WebRTC STUN 防泄漏检测，
-// 零后台定时轮询、不附带任何账号或订阅信息，且与测试回环环境完全兼容。
+// Use the same example and installed routing decision as the overview, including
+// enterprise overrides in direct mode. A separate connection can fail over.
+func (e *Engine) preferredExit() string {
+	d := policy.Destination{Host: internationalExample, Port: 443, Network: "tcp"}
+	candidates, _ := e.router.Plan().Index.Inspect(e.router.Decide(d).Target, d.Network)
+	if len(candidates) == 0 {
+		return ""
+	}
+	return candidates[0]
+}
+
+// runLeakCheck 仅在用户主动触发时执行一次真实协议级节点出口 IP、DNS、IPv6 与 WebRTC STUN 检测，
+// 零后台定时轮询、不附带任何账号或订阅信息，并严格按照真实转发候选首位决定检测路径，绝不跳过 DIRECT 或 REJECT。
 func (e *Engine) runLeakCheck(c command) error {
 	if e.leakChecking {
 		return vpn.Busy
 	}
 	plan := e.router.Plan()
+	netw := plan.Network
+	if e.session != nil {
+		netw = e.session.ProbeNetwork()
+		netw.Restricted = plan.Network.Restricted
+	}
+	netw.Self = e.router.IsListener
 	snap := leakSnapshot{
 		mode:        e.doc.Policy.Mode,
 		tun:         e.session != nil,
-		systemProxy: e.sysProxy != nil,
+		systemProxy: e.sysProxy != nil || (c.On && e.proxy != nil),
 		proxyIPv6:   e.doc.Preferences.ProxyIPv6,
 		localDNS:    append([]string(nil), e.localDNS.Servers...),
-		netw:        plan.Network,
+		netw:        netw,
 		cfg:         defaultLeakCheckConfig(),
 	}
 	if e.leakConfig != nil {
@@ -131,19 +149,23 @@ func (e *Engine) runLeakCheck(c command) error {
 	if snap.cfg.timeout <= 0 {
 		snap.cfg.timeout = 6 * time.Second
 	}
-	// 与总览「国外网站」路由预览一致，定位当前生效的首选代理节点
-	if snap.mode != "direct" {
-		dec := e.router.Decide(policy.Destination{Host: "www.google.com", Port: 443, Network: "tcp"})
-		candidates, _ := plan.Index.Inspect(dec.Target, "tcp")
-		for _, id := range candidates {
-			if n, ok := plan.Index.Nodes[id]; ok {
-				snap.nodeID = id
-				snap.nodeName = n.Name
-				snap.node = n
-				snap.hasNode = true
-				snap.remote = plan.Remote[n.Feed]
-				break
-			}
+	switch first := e.preferredExit(); first {
+	case policy.Direct:
+		snap.routeOutcome = "direct"
+	case policy.Block:
+		snap.routeOutcome = "reject"
+	case policy.Enterprise:
+		snap.routeOutcome = "vpn"
+	default:
+		if n, ok := plan.Index.Nodes[first]; ok {
+			snap.routeOutcome = "proxy"
+			snap.nodeID = first
+			snap.nodeName = n.Name
+			snap.node = n
+			snap.hasNode = true
+			snap.remote = plan.Remote[n.Feed]
+		} else {
+			snap.routeOutcome = "unavailable"
 		}
 	}
 
@@ -161,9 +183,25 @@ func (e *Engine) runLeakCheck(c command) error {
 	return deferred
 }
 
+func resolveRouteOutcome(s leakSnapshot) string {
+	if s.routeOutcome != "" {
+		return s.routeOutcome
+	}
+	if s.mode == "direct" {
+		return "direct"
+	}
+	if s.hasNode {
+		return "proxy"
+	}
+	return "direct"
+}
+
 func executeLeakCheck(ctx context.Context, s leakSnapshot) event {
 	start := time.Now()
-	directOnly := !s.hasNode || s.mode == "direct"
+	route := resolveRouteOutcome(s)
+	s.routeOutcome = route
+	directOnly := route == "direct"
+	useProxy := route == "proxy" && s.hasNode
 
 	var (
 		proxyTrace  traceResult
@@ -178,113 +216,126 @@ func executeLeakCheck(ctx context.Context, s leakSnapshot) event {
 		directStun  string
 	)
 
-	var wg sync.WaitGroup
+	// 策略阻断（REJECT）、企业 VPN 或无可用出口时，不通过代理发起探测，直接如实回报实际策略状态。
+	if useProxy || directOnly {
+		var wg sync.WaitGroup
 
-	// 1. 代理侧 IPv4 出口 trace
-	if !directOnly {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			proxyTrace = probeTraceProxy(ctx, s.node, s.netw, s.remote, s.cfg.traceEndpoints, s.cfg.insecureTLS)
-		}()
-	}
-
-	// 2. 本机物理网卡直连 IPv4 trace（对比确认隔离，超时收敛至 3s 避免拖慢）
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		dctx, cancel := context.WithTimeout(ctx, minDuration(3500*time.Millisecond, s.cfg.timeout))
-		defer cancel()
-		directTrace = probeTraceDirect(dctx, s.netw, s.cfg.traceEndpoints, s.cfg.insecureTLS)
-	}()
-
-	// 3. IPv6 探测：关闭代理 IPv6 时探测物理网卡直连 IPv6；开启代理 IPv6 时同时探测经代理 IPv6
-	if len(s.cfg.traceV6Endpoints) > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			v6ctx, cancel := context.WithTimeout(ctx, minDuration(2500*time.Millisecond, s.cfg.timeout))
-			defer cancel()
-			directV6 = probeTraceDirect(v6ctx, s.netw, s.cfg.traceV6Endpoints, s.cfg.insecureTLS)
-		}()
-		if !directOnly && s.proxyIPv6 {
+		// 1. 代理侧 IPv4 出口 trace
+		if useProxy {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				v6ctx, cancel := context.WithTimeout(ctx, minDuration(3500*time.Millisecond, s.cfg.timeout))
-				defer cancel()
-				proxyV6 = probeTraceProxy(v6ctx, s.node, s.netw, s.remote, s.cfg.traceV6Endpoints, s.cfg.insecureTLS)
+				proxyTrace = probeTraceProxy(ctx, s.node, s.netw, s.remote, s.cfg.traceEndpoints, s.cfg.insecureTLS)
 			}()
 		}
-	}
 
-	// 4. DNS 出口反射探测（代理侧 TCP53 -> DoH443 回退；直连侧物理 DNS 对比）
-	if !directOnly {
+		// 2. 本机物理网卡直连 IPv4 trace（直连出口或作为代理隔离对照基准，超时收敛至 3.5s 避免拖慢）
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			proxyDNSIP, proxyDNSMtd = probeProxyDNS(ctx, s.node, s.netw, s.remote, s.cfg)
-		}()
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		dctx, cancel := context.WithTimeout(ctx, minDuration(2500*time.Millisecond, s.cfg.timeout))
-		defer cancel()
-		directDNSIP = probeDirectDNS(dctx, s.netw, s.localDNS, s.cfg)
-	}()
-
-	// 5. WebRTC RFC 5389 STUN UDP 探测（代理侧 UDP + 物理直连 UDP）
-	if !directOnly && s.node.UDP {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			uctx, cancel := context.WithTimeout(ctx, minDuration(3500*time.Millisecond, s.cfg.timeout))
+			dctx, cancel := context.WithTimeout(ctx, minDuration(3500*time.Millisecond, s.cfg.timeout))
 			defer cancel()
-			ip, err := probeSTUNProxy(uctx, s.node, s.netw, s.remote, s.cfg.stunEndpoints)
-			if err == nil && ip != "" {
-				proxyStun = ip
-				proxyStunOk = true
+			directTrace = probeTraceDirect(dctx, s.netw, s.cfg.traceEndpoints, s.cfg.insecureTLS)
+		}()
+
+		// 3. IPv6 探测：关闭代理 IPv6 时探测物理网卡直连 IPv6；开启代理 IPv6 时同时探测经代理 IPv6
+		if len(s.cfg.traceV6Endpoints) > 0 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				v6ctx, cancel := context.WithTimeout(ctx, minDuration(2500*time.Millisecond, s.cfg.timeout))
+				defer cancel()
+				directV6 = probeTraceDirect(v6ctx, s.netw, s.cfg.traceV6Endpoints, s.cfg.insecureTLS)
+			}()
+			if useProxy && s.proxyIPv6 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					v6ctx, cancel := context.WithTimeout(ctx, minDuration(3500*time.Millisecond, s.cfg.timeout))
+					defer cancel()
+					proxyV6 = probeTraceProxy(v6ctx, s.node, s.netw, s.remote, s.cfg.traceV6Endpoints, s.cfg.insecureTLS)
+				}()
+			}
+		}
+
+		// 4. DNS 出口反射探测（代理侧 TCP53 -> DoH443 回退；直连侧物理 DNS 对照）
+		if useProxy {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				proxyDNSIP, proxyDNSMtd = probeProxyDNS(ctx, s.node, s.netw, s.remote, s.cfg)
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dctx, cancel := context.WithTimeout(ctx, minDuration(2500*time.Millisecond, s.cfg.timeout))
+			defer cancel()
+			directDNSIP = probeDirectDNS(dctx, s.netw, s.localDNS, s.cfg)
+		}()
+
+		// 5. WebRTC RFC 5389 STUN UDP 探测（代理侧 UDP + 物理直连 UDP）
+		if useProxy && s.node.UDP {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				uctx, cancel := context.WithTimeout(ctx, minDuration(3500*time.Millisecond, s.cfg.timeout))
+				defer cancel()
+				ip, err := probeSTUNProxy(uctx, s.node, s.netw, s.remote, s.cfg.stunEndpoints)
+				if err == nil && ip != "" {
+					proxyStun = ip
+					proxyStunOk = true
+				}
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			uctx, cancel := context.WithTimeout(ctx, minDuration(2500*time.Millisecond, s.cfg.timeout))
+			defer cancel()
+			if ip, err := probeSTUNDirect(uctx, s.netw, s.cfg.stunEndpoints); err == nil {
+				directStun = ip
 			}
 		}()
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		uctx, cancel := context.WithTimeout(ctx, minDuration(2500*time.Millisecond, s.cfg.timeout))
-		defer cancel()
-		if ip, err := probeSTUNDirect(uctx, s.netw, s.cfg.stunEndpoints); err == nil {
-			directStun = ip
-		}
-	}()
 
-	wg.Wait()
+		wg.Wait()
+	}
 
 	// 汇总四项判定结果
-	ipSection := evaluateExitIP(s, directOnly, proxyTrace, directTrace)
-	dnsSection := evaluateDNS(s, directOnly, proxyTrace, directTrace, proxyDNSIP, proxyDNSMtd, directDNSIP)
-	ipv6Section := evaluateIPv6(s, directOnly, proxyV6, directV6)
-	webrtcSection := evaluateWebRTC(s, directOnly, proxyTrace, directTrace, proxyStun, proxyStunOk, directStun)
+	ipSection := evaluateExitIP(s, route, proxyTrace, directTrace)
+	dnsSection := evaluateDNS(s, route, proxyTrace, directTrace, proxyDNSIP, proxyDNSMtd, directDNSIP)
+	ipv6Section := evaluateIPv6(s, route, proxyV6, directV6)
+	webrtcSection := evaluateWebRTC(s, route, proxyTrace, directTrace, proxyStun, proxyStunOk, directStun)
 
 	return event{
-		"checkedAt":   time.Now().Unix(),
-		"elapsedMs":   max(1, int(time.Since(start).Milliseconds())),
-		"mode":        s.mode,
-		"nodeID":      s.nodeID,
-		"nodeName":    s.nodeName,
-		"nodeUDP":     s.node.UDP,
-		"tun":         s.tun,
-		"systemProxy": s.systemProxy,
-		"proxyIPv6":   s.proxyIPv6,
-		"directOnly":  directOnly,
-		"exitIP":      ipSection,
-		"dns":         dnsSection,
-		"ipv6":        ipv6Section,
-		"webrtc":      webrtcSection,
+		"checkedAt":    time.Now().Unix(),
+		"elapsedMs":    max(1, int(time.Since(start).Milliseconds())),
+		"mode":         s.mode,
+		"routeOutcome": route,
+		"nodeID":       s.nodeID,
+		"nodeName":     s.nodeName,
+		"nodeUDP":      s.node.UDP,
+		"tun":          s.tun,
+		"systemProxy":  s.systemProxy,
+		"proxyIPv6":    s.proxyIPv6,
+		"directOnly":   directOnly,
+		"exitIP":       ipSection,
+		"dns":          dnsSection,
+		"ipv6":         ipv6Section,
+		"webrtc":       webrtcSection,
 	}
 }
 
-func evaluateExitIP(s leakSnapshot, directOnly bool, proxy, direct traceResult) event {
+// Enterprise routes are reported from the route decision only. No probe is
+// sent, so none of the four metrics can infer a particular DNS or UDP path.
+func companyProbeSkipped(out event) event {
+	out["status"] = "configured"
+	out["label"] = "企业 VPN"
+	out["summary"] = "测试目标首选企业 VPN，未向公共诊断服务发送探测。"
+	return out
+}
+
+func evaluateExitIP(s leakSnapshot, route string, proxy, direct traceResult) event {
 	takeover := s.tun || s.systemProxy
 	out := event{
 		"proxyIP":   proxy.ip,
@@ -294,167 +345,257 @@ func evaluateExitIP(s leakSnapshot, directOnly bool, proxy, direct traceResult) 
 		"directIP":  direct.ip,
 		"directLoc": direct.loc,
 	}
-	switch {
-	case directOnly:
+	switch route {
+	case "reject":
+		out["status"] = "blocked"
+		out["label"] = "规则阻断"
+		out["summary"] = "当前转发策略首选项为 REJECT，测试目标会被直接拒绝，不会经代理节点转发。"
+		return out
+	case "unavailable":
+		out["status"] = "error"
+		out["label"] = "无可用出口"
+		out["summary"] = "当前模式或策略下没有可用代理出口，请检查订阅与全局出口选择。"
+		return out
+	case "vpn":
+		return companyProbeSkipped(out)
+	case "direct":
 		if direct.ip != "" {
 			out["status"] = "direct"
 			out["label"] = "直连出口"
-			out["summary"] = "当前未走代理节点，流量直接从本机网络发出。"
+			out["summary"] = "测试目标首选直连，本次测得本机直连出口。连接失败时可能切换备用出口，实际连接请查看「网络活动」。"
 		} else {
 			out["status"] = "error"
 			out["label"] = "检测失败"
-			out["summary"] = "无法连接到出口探测服务，请检查当前网络连接。"
+			out["summary"] = "无法连接到出口探测服务，请检查当前物理网络连接。"
 		}
+		return out
+	}
+
+	switch {
 	case proxy.ip == "":
 		out["status"] = "error"
-		out["label"] = "节点不可达"
-		out["summary"] = "当前选中节点连接失败或超时，建议切换节点后重试。"
+		out["label"] = "代理不可达"
+		if direct.ip != "" {
+			out["summary"] = "当前选中代理节点连接失败或超时，未获取到代理出口 IP（本机直连对照仅供对比，不代表代理出口）。"
+		} else {
+			out["summary"] = "当前选中代理节点连接失败或超时，建议切换节点或检查网络后重试。"
+		}
 	case direct.ip != "" && proxy.ip == direct.ip:
 		out["status"] = "warning"
-		out["label"] = "出口与本机相同"
-		out["summary"] = "节点返回公网 IP 与本机直连 IP 一致，请核对节点与路由设置。"
-	case takeover:
+		out["label"] = "与直连相同"
+		out["summary"] = "节点返回公网 IP 与本机直连 IP 一致，未能确认出口隔离，请核对节点与路由。"
+	case takeover && direct.ip != "":
 		out["status"] = "safe"
-		out["label"] = "代理已隔离"
-		if direct.ip != "" {
-			out["summary"] = "公网出口已切换为代理节点，与本机直连 IP 完全隔离。"
-		} else {
-			out["summary"] = "代理节点公网出口可达并已接管本机流量。"
-		}
+		out["label"] = "与直连不同"
+		out["summary"] = "本次首选节点的出口 IP 与本机直连不同。其他连接可能使用不同出口，详情请查看「网络活动」。"
+	case takeover && direct.ip == "":
+		out["status"] = "unverified"
+		out["label"] = "无直连对照"
+		out["summary"] = "已获取节点出口 IP，但本机物理直连对照超时或不可达，暂无法比对确认与本机 IP 是否不同。"
 	default:
 		out["status"] = "ready"
-		out["label"] = "节点可用 · 未接管"
-		out["summary"] = "已实测选中节点出口 IP；开启系统代理或 TUN 后本机流量才会经此出口。"
+		out["label"] = "节点可达 · 未接管"
+		out["summary"] = "已实测选中节点出口 IP；开启系统代理或 TUN 后本机应用流量才会经此出口。"
 	}
 	return out
 }
 
-func evaluateDNS(s leakSnapshot, directOnly bool, proxy, direct traceResult, proxyDNSIP, method, directDNSIP string) event {
+func evaluateDNS(s leakSnapshot, route string, proxy, direct traceResult, proxyDNSIP, method, directDNSIP string) event {
 	out := event{
 		"proxyDNS":  proxyDNSIP,
 		"method":    method,
 		"directDNS": directDNSIP,
 		"localDNS":  s.localDNS,
 	}
-	switch {
-	case directOnly:
+	switch route {
+	case "reject":
+		out["status"] = "blocked"
+		out["label"] = "规则阻断"
+		out["summary"] = "测试目标已被 REJECT 规则阻断，未发起代理出口 DNS 检测。"
+		return out
+	case "unavailable":
+		out["status"] = "error"
+		out["label"] = "无可用出口"
+		out["summary"] = "当前没有可用代理出口，无法执行代理出口 DNS 检测。"
+		return out
+	case "vpn":
+		return companyProbeSkipped(out)
+	case "direct":
 		out["status"] = "direct"
 		out["label"] = "本地解析"
-		out["summary"] = "当前为直连模式，域名通过当前物理网络 DNS 解析。"
+		out["summary"] = "测试目标首选直连，本次仅探测本机网络的 DNS。"
+		return out
+	}
+
+	switch {
 	case proxy.ip == "" && proxyDNSIP == "":
 		out["status"] = "error"
-		out["label"] = "无法验证"
-		out["summary"] = "代理通道未连通，无法完成出口 DNS 防泄漏检测。"
-	case proxyDNSIP != "" && directDNSIP != "" && proxyDNSIP == directDNSIP && proxy.ip != "" && direct.ip != "" && proxy.ip != direct.ip:
-		out["status"] = "leak"
-		out["label"] = "疑似 DNS 泄漏"
-		out["summary"] = "代理出口解析器与本机直连 DNS 出口一致，请检查上游网络或节点 DNS 配置。"
-	case s.tun:
-		out["status"] = "safe"
-		out["label"] = "无泄漏"
-		if proxyDNSIP != "" {
-			out["summary"] = "TUN Fake-IP 已接管公网解析，经代理隧道查询无本地 DNS 泄漏。"
+		out["label"] = "检测失败"
+		out["summary"] = "代理通道未连通，无法完成节点出口 DNS 检测。"
+	case proxyDNSIP == "":
+		out["status"] = "unverified"
+		out["label"] = "DNS 未验证"
+		if s.tun {
+			out["summary"] = "已配置 TUN Fake-IP 隔离，但节点出口 DNS 反射超时或无响应，本次未能完成实测验证。"
 		} else {
-			out["summary"] = "TUN Fake-IP 已接管公网域名并交由节点侧解析（出口反射暂不可达）。"
+			out["summary"] = "节点出口 DNS 反射（TCP 53 / DoH）均无响应，本次未能验证出口解析器。"
 		}
+	case proxyDNSIP == directDNSIP:
+		reportMatchingReflection(out, "DNS", proxy, direct)
+	case s.tun && directDNSIP != "":
+		out["status"] = "safe"
+		out["label"] = "与直连不同"
+		out["summary"] = "本次节点 DNS 与本机直连的反射地址不同。浏览器内置的加密 DNS 可能使用其他解析器。"
+	case s.tun:
+		out["status"] = "configured"
+		out["label"] = "已配置 · 无对照"
+		out["summary"] = "TUN Fake-IP 与节点出口 DNS 隧道均可用，但本地物理 DNS 反射未响应，未能完成双端对照。"
 	case s.systemProxy:
 		out["status"] = "partial"
-		out["label"] = "仅代理应用隔离"
-		out["summary"] = "遵循系统代理的应用由节点解析；绕过系统代理的程序或浏览器自带 DoH 仍可能直连本地 DNS，建议开启 TUN。"
+		out["label"] = "仅代理应用"
+		out["summary"] = "遵循系统代理的应用交由节点解析；绕过系统代理的应用或浏览器自带 DoH 仍可能直连本地 DNS，建议开启 TUN。"
 	default:
 		out["status"] = "ready"
 		out["label"] = "未接管本机"
-		if proxyDNSIP != "" {
-			out["summary"] = "所选节点出口 DNS 隧道可用；开启 TUN 后即可接管全局域名防止 DNS 泄漏。"
-		} else {
-			out["summary"] = "当前尚未开启本机接管；开启 TUN 后公网解析将由节点隧道隔离。"
-		}
+		out["summary"] = "所选节点出口 DNS 隧道可达；开启 TUN 后才能接管本机公网域名解析。"
 	}
 	return out
 }
 
-func evaluateIPv6(s leakSnapshot, directOnly bool, proxyV6, directV6 traceResult) event {
+// Identical reflection addresses cannot prove isolation. They are suspicious
+// only when independent HTTP observations actually distinguish the two exits.
+func reportMatchingReflection(out event, kind string, proxy, direct traceResult) {
+	if proxy.ip != "" && direct.ip != "" && proxy.ip != direct.ip {
+		out["status"] = "leak"
+		out["label"] = "疑似 " + kind + " 泄漏"
+		out["summary"] = "节点与直连的公网 IP 有差异，但 " + kind + " 反射地址相同。请检查节点或路由设置。"
+		return
+	}
+	out["status"] = "unverified"
+	out["label"] = "无法确认"
+	out["summary"] = "节点与直连的 " + kind + " 反射地址相同，本次无法确认出口是否隔离。"
+}
+
+func evaluateIPv6(s leakSnapshot, route string, proxyV6, directV6 traceResult) event {
 	out := event{
 		"proxyIPv6":  proxyV6.ip,
 		"proxyLoc":   proxyV6.loc,
 		"directIPv6": directV6.ip,
 		"enabled":    s.proxyIPv6,
 	}
-	switch {
-	case directOnly:
+	switch route {
+	case "reject":
+		out["status"] = "blocked"
+		out["label"] = "规则阻断"
+		out["summary"] = "测试目标已被 REJECT 规则阻断，未执行代理 IPv6 检测。"
+		return out
+	case "unavailable":
+		out["status"] = "error"
+		out["label"] = "无可用出口"
+		out["summary"] = "当前没有可用代理出口，无法检测代理 IPv6 状态。"
+		return out
+	case "vpn":
+		return companyProbeSkipped(out)
+	case "direct":
 		out["status"] = "direct"
 		if directV6.ip != "" {
 			out["label"] = "直连双栈"
-			out["summary"] = "当前为直连模式，本机具备公网 IPv6 连接。"
+			out["summary"] = "测试目标首选直连，本机可以直连公网 IPv6 测试端点。"
 		} else {
-			out["label"] = "仅 IPv4"
-			out["summary"] = "当前物理网络未检测到公网 IPv6 连接。"
+			out["label"] = "IPv6 不可达"
+			out["summary"] = "测试目标首选直连，本次未能直连公网 IPv6 测试端点。"
 		}
+		return out
+	}
+
+	switch {
 	case s.proxyIPv6:
 		if proxyV6.ip != "" {
 			out["status"] = "enabled"
 			out["label"] = "已启用双栈"
-			out["summary"] = "设置已开启代理 IPv6，经节点可访问 IPv6（注意 IPv6 出口地址可能随节点池变化）。"
+			out["summary"] = "设置已开启代理 IPv6，实测经节点可访问 IPv6（出口地址可能随节点 IPv6 池变化）。"
 		} else {
-			out["status"] = "safe"
-			out["label"] = "节点仅 IPv4"
-			out["summary"] = "虽然已开启代理 IPv6，但当前节点仅提供 IPv4 出口，无 IPv6 泄漏。"
+			out["status"] = "unverified"
+			out["label"] = "IPv6 未验证"
+			out["summary"] = "已开启代理 IPv6，但经节点连接 IPv6 测试端点超时或失败，无法确认节点 IPv6 出口状态。"
 		}
 	case s.tun:
-		out["status"] = "safe"
-		out["label"] = "已锁定 IPv4"
-		out["summary"] = "TUN 已接管且默认关闭代理 IPv6，公网流量锁定固定 IPv4 出口，无 IPv6 泄漏与漂移。"
+		out["status"] = "configured"
+		out["label"] = "已配置锁 IPv4"
+		if directV6.ip != "" {
+			out["summary"] = "已配置 TUN 接管且默认关闭代理 IPv6（本机物理网卡存在公网 IPv6，代理公网规则已限制为 IPv4 出口）。"
+		} else {
+			out["summary"] = "已配置 TUN 接管并默认关闭代理 IPv6（物理直连 IPv6 未连通或网络无公网 IPv6）。"
+		}
 	case s.systemProxy && directV6.ip != "":
 		out["status"] = "warning"
 		out["label"] = "存在直连 IPv6"
-		out["summary"] = "代理已锁定 IPv4，但本机物理网络具备公网 IPv6，绕过系统代理的 IPv6 流量可能直连，建议开启 TUN。"
+		out["summary"] = "代理策略已锁定 IPv4，但本机物理网络实测存在公网 IPv6，绕过系统代理的 IPv6 流量可能直连，建议开启 TUN。"
 	case s.systemProxy:
-		out["status"] = "safe"
-		out["label"] = "无泄漏"
-		out["summary"] = "代理已锁定 IPv4 且本机未检测到公网 IPv6 直连暴露。"
+		out["status"] = "unverified"
+		out["label"] = "直连 IPv6 未通"
+		out["summary"] = "代理已配置锁定 IPv4；物理直连 IPv6 探测无响应或本机无公网 IPv6（未走系统代理的 IPv6 能力需开启 TUN 才可接管）。"
 	default:
 		out["status"] = "ready"
 		out["label"] = "策略锁定 IPv4"
 		if directV6.ip != "" {
-			out["summary"] = "代理默认锁定 IPv4；本机存在公网 IPv6，建议开启 TUN 以获得完整 IPv6 防泄漏保护。"
+			out["summary"] = "代理默认锁定 IPv4；本机存在公网 IPv6，建议开启 TUN 以接管全局 IPv6 路由。"
 		} else {
-			out["summary"] = "代理默认锁定 IPv4，且本机当前未检测到公网 IPv6。"
+			out["summary"] = "代理默认锁定 IPv4；当前尚未开启本机接管，物理直连 IPv6 未连通。"
 		}
 	}
 	return out
 }
 
-func evaluateWebRTC(s leakSnapshot, directOnly bool, proxy, direct traceResult, proxyStun string, proxyStunOK bool, directStun string) event {
+func evaluateWebRTC(s leakSnapshot, route string, proxy, direct traceResult, proxyStun string, proxyStunOK bool, directStun string) event {
 	out := event{
 		"proxyStunIP":  proxyStun,
 		"directStunIP": directStun,
 		"nodeUDP":      s.node.UDP,
 		"proxyUDPOK":   proxyStunOK,
 	}
-	switch {
-	case directOnly:
+	switch route {
+	case "reject":
+		out["status"] = "blocked"
+		out["label"] = "规则阻断"
+		out["summary"] = "测试目标已被 REJECT 规则阻断，未执行代理 UDP STUN 检测。"
+		return out
+	case "unavailable":
+		out["status"] = "error"
+		out["label"] = "无可用出口"
+		out["summary"] = "当前没有可用代理出口，无法检测节点 UDP STUN 能力。"
+		return out
+	case "vpn":
+		return companyProbeSkipped(out)
+	case "direct":
 		out["status"] = "direct"
 		out["label"] = "直连 UDP"
-		out["summary"] = "当前为直连模式，WebRTC STUN 通过本机物理网络收发。"
+		out["summary"] = "测试目标首选直连，本次仅探测本机网络的 UDP STUN。"
+		return out
+	}
+
+	switch {
 	case s.tun:
-		if proxyStunOK {
-			if directStun != "" && proxyStun == directStun && proxy.ip != direct.ip {
-				out["status"] = "leak"
-				out["label"] = "UDP 出口一致"
-				out["summary"] = "STUN 反射地址与本机直连一致，请检查节点转发或路由配置。"
-			} else {
+		if proxyStunOK && proxyStun != "" {
+			if proxyStun == directStun {
+				reportMatchingReflection(out, "STUN", proxy, direct)
+			} else if directStun != "" {
 				out["status"] = "safe"
-				out["label"] = "TUN 已防护"
-				out["summary"] = "TUN 已接管系统 UDP，实测 STUN 经节点返回代理出口 IP（浏览器本地 mDNS 候选仍受浏览器策略控制）。"
-			}
-		} else {
-			out["status"] = "safe"
-			out["label"] = "已防公网泄漏"
-			if !s.node.UDP {
-				out["summary"] = "当前节点未开启 UDP；Lanvia 严禁 UDP 静默回退直连，不会暴露本机公网 IP（语音/视频需换支持 UDP 节点）。"
+				out["label"] = "与直连不同"
+				out["summary"] = "本次节点 STUN 与本机直连的反射地址不同。浏览器的 WebRTC 行为还取决于浏览器设置。"
 			} else {
-				out["summary"] = "TUN 已接管 UDP 且不回退直连，实测当前节点 STUN 未响应，不会泄露本机公网 IP。"
+				out["status"] = "configured"
+				out["label"] = "UDP 可达 · 无对照"
+				out["summary"] = "TUN 已接管 UDP 且节点 STUN 返回代理 IP，但物理直连 STUN 无响应，未能完成双端对照。"
 			}
+		} else if !s.node.UDP {
+			out["status"] = "configured"
+			out["label"] = "已配置阻断回退"
+			out["summary"] = "当前节点未开启 UDP；TUN 策略禁止 UDP 静默回退直连（仅为策略生效，未经过 STUN 实测；语音/视频需换支持 UDP 节点）。"
+		} else {
+			out["status"] = "unverified"
+			out["label"] = "STUN 未验证"
+			out["summary"] = "节点声明支持 UDP 但 STUN 探测无响应或超时，本次未能实测验证（TUN 策略不会将失败 UDP 回退直连）。"
 		}
 	case s.systemProxy:
 		if directStun != "" {
@@ -462,21 +603,21 @@ func evaluateWebRTC(s leakSnapshot, directOnly bool, proxy, direct traceResult, 
 			out["label"] = "存在泄漏风险"
 			out["summary"] = "系统代理仅接管 HTTP/SOCKS，实测物理网卡可直接连通 STUN 暴露本机公网 IP；建议开启 TUN 接管或在浏览器中限制 WebRTC。"
 		} else {
-			out["status"] = "partial"
-			out["label"] = "系统代理不管 UDP"
-			out["summary"] = "系统代理无法接管浏览器 WebRTC UDP（当前网络直连 STUN 未响应），建议开启 TUN 从系统层防护。"
+			out["status"] = "unverified"
+			out["label"] = "不管 UDP · 未通"
+			out["summary"] = "系统代理不接管浏览器 WebRTC UDP；当前物理直连 STUN 未响应，仍建议开启 TUN 从系统层防护。"
 		}
 	default:
 		out["status"] = "ready"
 		if proxyStunOK {
 			out["label"] = "节点支持 UDP"
-			out["summary"] = "实测所选节点 UDP/STUN 转发正常；开启 TUN 接管后即可在系统层防护浏览器 WebRTC 公网泄漏。"
+			out["summary"] = "实测所选节点 UDP/STUN 转发正常；开启 TUN 接管后才可在系统层防护浏览器 WebRTC 公网泄漏。"
 		} else if !s.node.UDP {
 			out["label"] = "节点未开 UDP"
-			out["summary"] = "所选节点未启用 UDP；开启 TUN 后 Lanvia 会阻止 UDP 滑落直连，避免 WebRTC 暴露真实公网 IP。"
+			out["summary"] = "所选节点未启用 UDP；开启 TUN 后策略会阻止 UDP 滑落直连，但尚未开启本机接管。"
 		} else {
-			out["label"] = "节点 UDP 未通"
-			out["summary"] = "所选节点声明支持 UDP 但 STUN 未响应；开启 TUN 后仍会阻止 UDP 回退直连以防公网泄漏。"
+			out["label"] = "UDP 未响应"
+			out["summary"] = "所选节点声明支持 UDP 但 STUN 未响应；当前尚未开启本机接管。"
 		}
 	}
 	return out
@@ -665,6 +806,18 @@ func probeProxyDNS(ctx context.Context, n catalog.Node, netw catalog.Network, re
 }
 
 func probeDirectDNS(ctx context.Context, netw catalog.Network, localDNS []string, cfg leakCheckConfig) string {
+	wire, id, err := buildTXTQuery(cfg.dnsDirectTarget.name, cfg.dnsDirectTarget.class)
+	if err != nil {
+		return ""
+	}
+	// TUN 模式下优先走物理网络专用 ExchangeDNS（支持链路本地 IPv6 DNS 等非全局单播地址）。
+	if cfg.dnsDirectServer == "" && netw.ExchangeDNS != nil {
+		if resp, err := netw.ExchangeDNS(ctx, wire); err == nil && len(resp) > 0 {
+			if ip := parseTXTIP(resp, id); ip != "" {
+				return ip
+			}
+		}
+	}
 	servers := make([]string, 0, 2)
 	if cfg.dnsDirectServer != "" {
 		servers = append(servers, cfg.dnsDirectServer)
@@ -679,10 +832,6 @@ func probeDirectDNS(ctx context.Context, netw catalog.Network, localDNS []string
 		}
 	}
 	if len(servers) == 0 {
-		return ""
-	}
-	wire, id, err := buildTXTQuery(cfg.dnsDirectTarget.name, cfg.dnsDirectTarget.class)
-	if err != nil {
 		return ""
 	}
 	for _, srv := range servers {

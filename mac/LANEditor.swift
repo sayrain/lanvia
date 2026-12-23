@@ -85,7 +85,7 @@ struct LANEditor:View {
             if incomplete {
                 Hint(enabled ? "请补全域名和 DNS 地址，或移除未填完的行。":"请先勾选「启用局域网识别」，补全或移除未填完的专用 DNS。",true)
             }
-            if !core.issue.isEmpty { Hint(core.issue,true) }
+            if !core.sheetIssue.isEmpty { Hint(core.sheetIssue,true) }
             HStack {
                 LinkButton("恢复默认值"){load(core.state.object("lanDefaults"))}
                 Spacer()
@@ -93,7 +93,7 @@ struct LANEditor:View {
                 Button("保存并生效"){save()}.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(pending || incomplete)
             }
         }.formLayout().onAppear {
-            core.issue=""
+            core.sheetIssue=""
             generation=core.state.number("generation")
             load(core.policy.object("lan"))
         }
@@ -115,9 +115,9 @@ struct LANEditor:View {
         core.persist(onFailure:{_ in pending=false}) {
             core.send("lan",["generation":generation,"lan":data]) { reply in
                 pending=false
-                if reply["error"]==nil {nav.dismiss()}
+                if reply["error"]==nil {core.notice="已保存局域网配置。";nav.dismiss()}
                 else if reply.string("error")=="invalid rule" {
-                    core.issue="请检查域名、IP 和网段。每个专用域只填一行，DNS 必须是私有 IP。"
+                    core.sheetIssue="请检查域名、IP 和网段。每个专用域只填一行，DNS 必须是私有 IP。"
                 }
             }
         }

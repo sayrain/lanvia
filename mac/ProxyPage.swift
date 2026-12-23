@@ -59,8 +59,10 @@ struct ProxyPage:View {
                 }
                 HStack {
                     Menu {
-                        Button("HTTP 204 端到端真延迟") { core.setPreference("probeMode", "url-test") }
-                        Button("首跳握手延迟") { core.setPreference("probeMode", "first-hop") }
+                        Picker("测速方式", selection: Binding(get: { core.preferences.string("probeMode") == "url-test" ? "url-test" : "first-hop" }, set: { core.setPreference("probeMode", $0) })) {
+                            Text("HTTP 204 端到端真延迟").tag("url-test")
+                            Text("首跳握手延迟").tag("first-hop")
+                        }.pickerStyle(.inline).labelsHidden()
                     } label: {
                         HStack(spacing: 4) {
                             Text("测速方式：\(core.preferences.string("probeMode") == "url-test" ? "端到端 204" : "首跳握手")")
@@ -81,7 +83,7 @@ struct ProxyPage:View {
                 } else if nav.selectedGroup.isEmpty {nav.selectedGroup=core.firstNodeGroup}
                 compute()
             }
-            .onChange(of:nav.selectedGroup){reset()}
+            .onChange(of:nav.selectedGroup){search="";offset=0;compute()}
             .onChange(of:filters){offset=0;compute()}
             .onChange(of:core.revision){compute()}
             .onChange(of:nav.proxyProbeSignal) { _, _ in
@@ -170,7 +172,7 @@ struct ProxyPage:View {
     }
     var filtersBar:some View {
         HStack(spacing:8) {
-            FinderField("搜索节点名称或地区…",$search)
+            FinderField("搜索名称、地区或协议…",$search)
             Toggle(isOn:$stars) {
                 HStack(spacing:4) {
                     Image(systemName:stars ? "star.fill":"star").font(.system(size:12,weight:.medium))
@@ -212,7 +214,7 @@ struct ProxyPage:View {
         let health=core.index.health.object(id)
         let failure=health.string("error")
         let region=r.string("region")
-        return VStack(alignment:.leading,spacing:10) {
+        let cardContent = VStack(alignment:.leading,spacing:10) {
             HStack(spacing:7) {
                 if isNode {
                     RegionFlagView(region:region,name:rawName,size:15,fallbackSymbol:"globe",fallbackColor:selected ? Ink.blue : Ink.soft)
@@ -270,13 +272,22 @@ struct ProxyPage:View {
                 }
             }
         }
-        .frame(maxWidth:.infinity,alignment:.leading)
-        .interactiveCard(selected:selected,accent:Ink.blue,cornerRadius:11,paddingH:12,paddingV:11,baseFill:Ink.page)
-        .onTapGesture {
-            if selectable {
-                core.choose(id, in: group.id)
-            } else if nested {
-                nav.selectedGroup = id
+        return Group {
+            if selectable || nested {
+                cardContent
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    .interactiveCard(selected:selected,accent:Ink.blue,cornerRadius:11,paddingH:12,paddingV:11,baseFill:Ink.page)
+                    .onTapGesture {
+                        if selectable {
+                            core.choose(id, in: group.id)
+                        } else if nested {
+                            nav.selectedGroup = id
+                        }
+                    }
+            } else {
+                cardContent
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    .cardSurface(fill:Ink.page,border:used ? Ink.teal.opacity(0.45) : Ink.stroke,cornerRadius:11,padding:11,elevated:false)
             }
         }
         .contextMenu { itemContextMenu(r, id: id, isNode: isNode, nested: nested, starred: starred, isBusy: isBusy) }
@@ -358,7 +369,8 @@ struct ProxyPage:View {
             if stars && !favorites.bool(row.id) {return false}
             if !source.isEmpty && row.string("feed") != source {return false}
             if !kind.isEmpty && Format.transport(row) != kind {return false}
-            if !row.includes(search,"name","region","kind") && !core.name(row.string("feed")).localizedCaseInsensitiveContains(search) {return false}
+            if !row.includes(search,"name","region","kind") && !Format.transport(row).localizedCaseInsensitiveContains(search) &&
+                !core.name(row.string("feed")).localizedCaseInsensitiveContains(search) {return false}
             let outcome=health.object(row.id)
             let status=outcome.isEmpty ? "unknown":outcome.string("error").isEmpty ? "available":"failed"
             return availability.isEmpty || status==availability

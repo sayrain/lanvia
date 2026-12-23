@@ -536,6 +536,7 @@ enum Message {
         case "no_supported_nodes": return "配置中没有可安全导入的节点，当前订阅保持不变。"
         case "invalid_feed", "unsafe_feed": return "订阅不兼容或含有不安全设置，请检查格式、地址和证书。"
         case "selected_removed": return "新版订阅会移除已选出口，已保留原版。请在订阅中选择「更换来源」预览变化。"
+        case "tls_downgrade": return "新版订阅请求扩大跳过证书验证的范围，已保留原配置。可在订阅菜单选择「启用严格验证」后重试，或在「更换来源」中预览。"
         case "feed_fake_ip": return "订阅域名解析为虚拟地址。请检查当前代理的系统代理设置，或将此域名加入 Fake-IP 例外，再重新粘贴获取。"
         case "feed_redirect": return "服务商返回了跳转，未转发订阅密钥。请稍后重试，或从服务商复制最新的直达链接。"
         case "feed_limited": return "订阅请求过于频繁。请稍后重试。"
@@ -629,17 +630,39 @@ final class Core: ObservableObject {
         case staleProxy
         case proxyInterrupted
     }
+    enum NoticeTone: Equatable {
+        case success
+        case warning
+        case info
+    }
+    private var explicitNoticeTone = false
     @Published var notice = "" {
         didSet {
-            if !notice.isEmpty { noticeToken &+= 1 }
+            if !notice.isEmpty {
+                if !explicitNoticeTone {
+                    let warnWords = ["失败", "未能", "未开启", "请先", "不可用", "尚未", "仍在", "拒绝", "受阻", "被占用", "无法", "取消"]
+                    noticeTone = warnWords.contains(where: { notice.contains($0) }) ? .warning : .success
+                }
+                noticeToken &+= 1
+            }
+            explicitNoticeTone = false
         }
     }
+    @Published private(set) var noticeTone: NoticeTone = .success
     @Published private(set) var noticeToken = 0
+    func showNotice(_ text: String, tone: NoticeTone = .success) {
+        explicitNoticeTone = true
+        noticeTone = tone
+        notice = text
+    }
     func dismissNotice() { notice = "" }
     @Published var issue = "" {
         didSet { issueKind = .none }
     }
     private(set) var issueKind: IssueKind = .none
+    /// 当前模态表单（Sheet）专属错误提示，与主窗口全局系统告警 core.issue 严格隔离。
+    @Published var sheetIssue = ""
+    var sheetActive = false
     @Published var ready = false
     @Published var systemProxy = false
     @Published var wifiPause: WiFiPause?
@@ -701,6 +724,10 @@ final class Core: ObservableObject {
     @Published var leakCheck: Fields = [:]
     @Published var leakChecking = false
     @Published var hideLeakIP = false
+    var leakCheckEpoch = 0
+    var leakCheckReportEpoch = 0
+    private(set) var coreInstanceID = 0
+    private var lastObservedLocalDNS: Fields = [:]
     var serviceInspectGeneration = 0
     var attemptedAutoServiceUpgrade = false
     // 单次会话复用系统网络偏好授权，供未安装系统级后台网络服务时的系统代理兜底路径使用。
@@ -718,6 +745,7 @@ final class Core: ObservableObject {
     var qaRunCleaner: ((Int, @escaping (String) -> Void) -> Void)?
     var qaLiveProxies: (() -> Fields?)?
     var qaServiceRestoreOverride: ((Fields, @escaping (Fields) -> Void) -> Void)?
+    var qaLeakCheckOverride: ((@escaping (Fields) -> Void) -> Void)?
     var qaStartProxy: (() -> Void)?
     var qaStartTunnel: ((@escaping (Bool) -> Void) -> Void)?
     var qaOverlayState: ((inout Fields) -> Void)?
@@ -837,22 +865,33 @@ final class Core: ObservableObject {
         guard tun || systemProxy || state.bool("sysProxy") || !proxy.isEmpty || isBusy else { return false }
         return traffic.number("active") > 0
     }
-    var readyToRestart:Bool {
+    // 普通检查与手动重启共用，历史端口可能没有恢复日志。
+    private var restartPrerequisitesMet: Bool {
         ready && wifiPause == nil && !stopping && !draining && !certificateInstalling && !networkServiceChanging &&
-        completions.isEmpty && !recovery && !needsProxyRecovery &&
+        completions.isEmpty && !recovery && !hasRecovery &&
         !isBusy && busyJobs.isEmpty && !tun && !tunChanging && !systemProxy &&
         !proxyChanging && !state.bool("sysProxy") && !state.bool("sysProxyChanging") &&
-        proxyGuard==nil && proxy.isEmpty && !hasActiveManagedTraffic
+        proxyGuard == nil && proxy.isEmpty && !hasActiveManagedTraffic &&
+        staleProxyPort == 0 && serviceResidualPort == 0
     }
-    /// 用户主动点击「立即重启更新」时的安全放行条件：
-    /// 若因旧版不兼容后台服务导致代理恢复态卡住，允许显式重启进入新版自救。
+    var readyToRestart: Bool { restartPrerequisitesMet && !hasServiceProxyRecovery }
+    // 仅旧服务无法确认恢复时，可在用户主动重启前只读核查系统代理。
     var readyToRestartExplicit: Bool {
-        guard ready, wifiPause == nil, !stopping, !draining, !certificateInstalling, !networkServiceChanging,
-              !isBusy, busyJobs.isEmpty, !tun, !tunChanging, !systemProxy,
-              !proxyChanging, !state.bool("sysProxy"), !state.bool("sysProxyChanging"),
-              proxyGuard == nil else { return false }
-        if !needsProxyRecovery { return proxy.isEmpty && !hasActiveManagedTraffic }
-        return serviceOutdated || state.string("sysProxyFailure") == "proxy_unconfirmed"
+        guard restartPrerequisitesMet else { return false }
+        if !hasServiceProxyRecovery { return true }
+        return serviceOutdated && state.string("sysProxyFailure") != "proxy_residual" && systemProxyClearForRestart()
+    }
+    var restartBlockMessage: String {
+        if canCleanStaleProxy {
+            return "系统代理仍指向本机端口，请先在「设置」的「恢复系统代理」中检查并清理残留。"
+        }
+        if needsProxyRecovery || staleProxyPort > 0 || serviceResidualPort > 0 || !proxy.isEmpty {
+            return "系统代理尚未确认恢复或本地监听仍在运行，请先恢复系统代理或清理代理残留后再重启更新。"
+        }
+        if hasActiveManagedTraffic {
+            return "仍有活跃网络连接正在经过 Lanvia，请先关闭接管并等待连接结束后再重启更新。"
+        }
+        return "请先断开企业 VPN 或关闭正在进行的网络接管与编辑操作，再重启更新。"
     }
     var lastError: String { (isBusy || vpnMatchesSelectedProfile) ? Message.vpnFailure(vpn) : "" }
 
@@ -867,6 +906,7 @@ final class Core: ObservableObject {
         }
     }
     func launch() {
+        coreInstanceID &+= 1
         guard let binary = try? Component.core.verifiedURL() else {launchFailed();return}
         process.executableURL = binary
         process.arguments = ["--stdio"]
@@ -915,6 +955,7 @@ final class Core: ObservableObject {
     }
     private func ended() {
         if !ready && !stopping {updates.failedToStart()}
+        invalidateLeakCheck()
         releaseProxy()
         cachedMaster = nil
         ready = false
@@ -1120,9 +1161,17 @@ final class Core: ObservableObject {
                     staleProxyPort = 0
                 }
             }
+            let previousRoute = leakChecking || !leakCheck.isEmpty ? leakCheckCurrentRoute : nil
+            let exitChanged = f.number("exitRevision") != state.number("exitRevision")
             index = Directory(f)
             revision &+= 1
+            let nextLocalDNS = f.rows("projections").first(where: { $0.string("example") == "lan" })?.object("localDNS") ?? [:]
+            let dnsChanged = !(nextLocalDNS as NSDictionary).isEqual(to: lastObservedLocalDNS)
+            lastObservedLocalDNS = nextLocalDNS
             state = f
+            if !first && (exitChanged || dnsChanged || (previousRoute != nil && previousRoute != leakCheckCurrentRoute)) {
+                invalidateLeakCheck()
+            }
             if !ready { ready = true }
             if first {
                 if needsProxyRecovery && !nextServiceRecovery { setIssue(proxyRecoveryMessage, kind: .proxyRecovery) }
@@ -1157,7 +1206,12 @@ final class Core: ObservableObject {
             let op = f.string("op")
             if op == "initialize", !f.string("error").isEmpty, wifiPause?.phase == .starting { wire.finish() }
             if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" && op != "serviceUpgrade" && op != "wifiCheck" {
-                issue = Message.text(f.string("error"))
+                let text = Message.text(f.string("error"))
+                if sheetActive {
+                    sheetIssue = text
+                } else {
+                    issue = text
+                }
             }
             let handler = completions.removeValue(forKey:f.string("ticket"))
             handler?(f)

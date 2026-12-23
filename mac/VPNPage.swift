@@ -67,6 +67,7 @@ struct VPNPage:View {
                             do {try Vault.removeAll(profileID:profile.id);core.notice="凭据已清除。"}
                             catch {core.issue=Message.text("keychain")}
                         }
+                        Button("取消",role:.cancel){}
                     }
             }
             Hairline().opacity(0.65)
@@ -152,8 +153,15 @@ struct VPNPage:View {
         let domains=core.policy.strings("domains")
         let networks=core.policy.strings("networks")
         let grants=core.vpn.rows("resources")
-        let items=domains.map{["host":$0,"origin":"自定义域名"] as Fields}+networks.map{["host":$0,"origin":"自定义网段"] as Fields}+grants
-        let rows=items.filter{ $0.includes(search,"host","protocol","origin") }
+        let items=domains.map{["host":$0,"origin":"自定义域名 · 手动配置"] as Fields}+networks.map{["host":$0,"origin":"自定义网段 · 手动配置"] as Fields}+grants.map{ row in
+            var copy = row
+            let proto = row.string("protocol").uppercased()
+            let range = row.number("from") > 0 ? "\(row.number("from"))–\(row.number("to"))" : ""
+            copy["origin"] = profile.string("type") == "wireguard" ? "允许网段" : "网关下发"
+            copy["portText"] = [proto, range].filter { !$0.isEmpty }.joined(separator: " ")
+            return copy
+        }
+        let rows=items.filter{ $0.includes(search,"host","protocol","origin","portText") }
         let start = min(offset,rows.isEmpty ? 0:((rows.count-1)/limit)*limit)
         return VStack(alignment:.leading,spacing:12) {
             HStack(spacing:8) {

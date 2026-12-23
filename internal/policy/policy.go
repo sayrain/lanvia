@@ -35,15 +35,17 @@ type Rule struct {
 	Source    string `json:"source,omitempty"`
 }
 type Config struct {
-	LAN        *LANConfig     `json:"lan,omitempty"`
-	Scene      string         `json:"scene"`
-	Mode       string         `json:"mode"`
-	Selected   string         `json:"selected,omitempty"`
-	Domains    []string       `json:"domains,omitempty"`
-	Networks   []string       `json:"networks,omitempty"`
-	Local      []Rule         `json:"local,omitempty"`
-	Exceptions []Exception    `json:"exceptions,omitempty"`
-	Learned    []vpn.Resource `json:"learned,omitempty"`
+	LAN        *LANConfig  `json:"lan,omitempty"`
+	Scene      string      `json:"scene"`
+	Mode       string      `json:"mode"`
+	Selected   string      `json:"selected,omitempty"`
+	Domains    []string    `json:"domains,omitempty"`
+	Networks   []string    `json:"networks,omitempty"`
+	Local      []Rule      `json:"local,omitempty"`
+	Exceptions []Exception `json:"exceptions,omitempty"`
+	// Gateway is supplied only to the compiler, never read from a saved
+	// policy (including the legacy "learned" key) or written to a backup.
+	Gateway []vpn.Resource `json:"-"`
 }
 type Destination struct {
 	Resolved    bool       `json:"-"`
@@ -237,7 +239,7 @@ func Compile(c Config, sub []Rule) (*Table, error) {
 	if c.Scene != Office && c.Scene != Away && c.Scene != Personal && c.Scene != Follow || c.Mode != "rule" && c.Mode != "direct" && c.Mode != "global" {
 		return nil, BadRule
 	}
-	if len(c.Local)+len(sub) > 150000 || len(c.Domains)+len(c.Networks)+len(c.Learned) > 32768 {
+	if len(c.Local)+len(sub) > 150000 || len(c.Domains)+len(c.Networks)+len(c.Gateway) > 32768 {
 		return nil, BadRule
 	}
 	scope, err := compileLAN(c.LAN)
@@ -264,14 +266,14 @@ func Compile(c Config, sub []Rule) (*Table, error) {
 			return nil, err
 		}
 	}
-	for i, res := range c.Learned {
+	for i, res := range c.Gateway {
 		kind := "DOMAIN-SUFFIX"
 		if strings.Contains(res.Host, "~") {
 			kind = "IP-RANGE"
 		} else if _, err := netip.ParseAddr(res.Host); err == nil || strings.Contains(res.Host, "/") {
 			kind = "IP-CIDR"
 		}
-		if err := add(kind, res.Host, "gateway", &c.Learned[i]); err != nil {
+		if err := add(kind, res.Host, "gateway", &c.Gateway[i]); err != nil {
 			return nil, err
 		}
 	}
