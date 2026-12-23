@@ -33,9 +33,7 @@ struct EditorHeader: View {
     var accent: Color = Ink.blue
     var body: some View {
         HStack(spacing:12) {
-            Image(systemName:icon).font(.system(size:18,weight:.semibold)).foregroundStyle(accent)
-                .frame(width:40,height:40)
-                .background(accent.opacity(0.12),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+            IconBadge(symbol: icon, color: accent, size: 38, iconSize: 17, cornerRadius: 10, active: true)
             VStack(alignment:.leading,spacing:3) {
                 Text(title).font(TypeScale.dialog.font).accessibilityAddTraits(.isHeader)
                 Text(subtitle).font(TypeScale.note.font).lineSpacing(2).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
@@ -81,7 +79,7 @@ struct ProfileEditor: View {
     }
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            EditorHeader(icon:"lock.shield.fill",title:original.isEmpty ? "添加企业 VPN" : "编辑企业 VPN",
+            EditorHeader(icon:AppSymbol.vpn,title:original.isEmpty ? "添加企业 VPN" : "编辑企业 VPN",
                          subtitle:"保存配置不会发起登录，密码或私钥在连接时安全输入。",accent:Ink.indigo)
             Picker("协议",selection:$kind) {
                 Text("EasyConnect").tag("easyconnect")
@@ -99,21 +97,7 @@ struct ProfileEditor: View {
                     GridRow { Text("名称").foregroundStyle(Ink.soft); TextField("办公网络",text:$name) }
                     GridRow {
                         Text("网关地址").foregroundStyle(Ink.soft)
-                        HStack(spacing:8) {
-                            TextField("",text:$gateway,prompt:Text(verbatim:"https://vpn.example.test:443"))
-                            Button("导入…") {
-                                do {
-                                    if let value = try LocalFile.read(limit:1024,fileTypes:[.plainText])?.clean {
-                                        guard let url = URL(string:value), url.scheme == "https", url.host != nil,
-                                              url.user == nil, url.password == nil, url.query == nil,
-                                              url.fragment == nil, ["","/"].contains(url.path) else { core.issue = Message.text("invalid");return }
-                                        gateway = value
-                                        if name.clean.isEmpty { name = "办公网络" }
-                                        core.issue = ""
-                                    }
-                                } catch { core.issue = Message.text("read") }
-                            }
-                        }
+                        TextField("",text:$gateway,prompt:Text(verbatim:"https://vpn.example.test:443"))
                     }
                     GridRow { Text("登录账号").foregroundStyle(Ink.soft); TextField("也可在连接时输入",text:$username) }
                     GridRow {
@@ -345,7 +329,7 @@ struct CompanyEditor: View {
     @ViewState private var networks = ""
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            EditorHeader(icon:"building.2",title:"公司网络范围",subtitle:"VPN 连接后，这些目标走企业 VPN。每行一项，也可以用逗号分隔。",accent:Ink.indigo)
+            EditorHeader(icon:AppSymbol.vpn,title:"公司网络范围",subtitle:"VPN 连接后，这些目标走企业 VPN。每行一项，也可以用逗号分隔。",accent:Ink.indigo)
             VStack(alignment:.leading,spacing:10) {
                 Text("域名及其子域名").font(TypeScale.name.font)
                 NetworkLines(text:$domains)
@@ -386,7 +370,7 @@ struct ImportEditor: View {
     private var isNewFeed: Bool { original.string("id").isEmpty }
     var body: some View {
         VStack(alignment:.leading,spacing:14) {
-            EditorHeader(icon:"square.and.arrow.down",title:isNewFeed ? "导入订阅" : "更新订阅来源",
+            EditorHeader(icon:AppSymbol.subscription,title:isNewFeed ? "导入订阅" : "更新订阅来源",
                          subtitle:"仅按你的选择读取配置。预览不会改动原文件或当前规则。")
             if preview.isEmpty {
                 TextField("订阅名称",text:$name).disabled(pending)
@@ -402,7 +386,7 @@ struct ImportEditor: View {
                             }.disabled(pending)
                         }
                     }
-                    Text("路径和参数已隐藏，可直接粘贴新链接。仅遇到虚拟地址（Fake-IP）时使用现有系统代理。")
+                    Text("链接路径与订阅密钥已自动脱敏隐藏，可直接粘贴新地址。")
                         .font(TypeScale.note.font).foregroundStyle(Ink.soft).fixedSize(horizontal:false,vertical:true)
                 }
                 HStack {
@@ -444,10 +428,15 @@ struct ImportEditor: View {
                 }
                 if review.skipped>0 {
                     let other=review.lines.filter{SubscriptionReview.Section($0) != .accepted}
-                    Text("未采用 \(review.skipped) 项，可在订阅详情中检查与处理").foregroundStyle(Ink.amber)
-                    ScrollView {
-                        Text(other.joined(separator:"\n")).font(TypeScale.note.font).frame(maxWidth:.infinity,alignment:.leading)
-                    }.frame(height:min(120,CGFloat(other.count)*36))
+                    let hasDropped = review.groups[.nodes] != nil || review.groups[.rules] != nil
+                    Text(hasDropped ? "部分节点或规则未采用（\(review.skipped) 项），可在下方核对" : "已自动忽略 \(review.skipped) 项本机客户端杂项（不影响节点连接）")
+                        .font(TypeScale.note.font)
+                        .foregroundStyle(hasDropped ? Ink.amber : Ink.soft)
+                    if hasDropped {
+                        ScrollView {
+                            Text(other.joined(separator:"\n")).font(TypeScale.note.font).frame(maxWidth:.infinity,alignment:.leading)
+                        }.frame(height:min(110,CGFloat(other.count)*34))
+                    }
                 }
                 if feed.bool("remote") {
                     HStack {
@@ -475,7 +464,7 @@ struct ImportEditor: View {
                 Spacer()
                 Button("取消") { active=false;link.clear();core.send("discard");close() }.keyboardShortcut(.cancelAction)
                 if !preview.isEmpty {
-                    Button("应用兼容项") {
+                    Button("确认导入") {
                         core.issue=""
                         pending=true
                         core.persist(onFailure:{_ in pending=false}) {
@@ -537,5 +526,70 @@ struct ImportEditor: View {
             preview=value.object("data")
             if !preview.isEmpty {link.clear()}
         }
+    }
+}
+
+/// 首次开启 TUN 或后台服务版本过旧时的原地原生引导 Sheet（2 步完成安装/更新并自动开启 TUN，不再强跳设置页）。
+struct TUNSetupSheet: View {
+    @EnvironmentObject var core: Core
+    @EnvironmentObject var nav: Navigation
+    @ViewState private var working = false
+
+    private var outdated: Bool { core.serviceOutdated }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            EditorHeader(
+                icon: AppSymbol.tun,
+                title: outdated ? "同步更新后台网络服务" : "首次开启 TUN 接管",
+                subtitle: outdated
+                    ? "当前已安装的后台网络服务版本过旧，更新后将自动为你开启 TUN。"
+                    : "仅需管理员授权安装一次，之后开关 TUN 与系统代理均可免密秒切。",
+                accent: Ink.teal
+            )
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(outdated
+                     ? "将把系统中的 Lanvia 后台网络服务更新至当前版本（\(Brand.version)），随后自动开启 TUN 虚拟网卡。"
+                     : "将在系统安装 Lanvia 后台网络服务，完成后自动为你开启 TUN 接管，无需跳转设置页或重复操作。")
+                    .font(TypeScale.note.font).foregroundStyle(Ink.primary)
+                    .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                Text("· 仅用于虚拟网卡路由与系统代理，不影响已有订阅、规则与 VPN 凭据。")
+                    .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .cardSurface(fill: Ink.subtle.opacity(0.75), border: Ink.stroke, cornerRadius: 10, padding: 13, elevated: false)
+
+            if !core.issue.isEmpty {
+                Hint(core.issue, true)
+            }
+
+            HStack {
+                if working || core.networkServiceChanging {
+                    ProgressView().controlSize(.small)
+                    Text(outdated ? "正在更新并启动 TUN…" : "正在安装并启动 TUN…")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                }
+                Spacer()
+                Button("取消") { nav.dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(working || core.networkServiceChanging)
+                Button(outdated ? "更新并开启 TUN" : "安装并开启 TUN") {
+                    working = true
+                    core.manageNetworkService(register: true, repair: outdated) { ok in
+                        working = false
+                        if ok {
+                            nav.dismiss()
+                            core.toggleTunnel(true)
+                        }
+                    }
+                }
+                .buttonStyle(PrimaryButtonStyle(accent: Ink.tealFill))
+                .keyboardShortcut(.defaultAction)
+                .disabled(working || core.networkServiceChanging)
+            }
+        }
+        .formLayout()
+        .onAppear { core.issue = "" }
     }
 }

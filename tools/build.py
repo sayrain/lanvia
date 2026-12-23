@@ -78,12 +78,32 @@ def build(dest):
     helper=contents/'Helpers'/BRAND['network']
     if cert_leaf:
         allowed='identifier "'+BUNDLE+'.core" and certificate leaf = H"'+cert_leaf+'"'
+        self_req='identifier "'+BUNDLE+'.network" and certificate leaf = H"'+cert_leaf+'"'
     else:
         allowed='identifier "'+BUNDLE+'.core" and cdhash H"'+hashes['core']+'"'
-    run('xcrun','clang','-arch','arm64','-std=gnu17','-Wall','-Wextra','-Werror','-O2','-fblocks',
-        '-mmacosx-version-min='+BRAND['minimumOS'],'-DLV_SERVICE='+json.dumps(service),
-        '-DLV_CLIENT_REQ='+json.dumps(allowed),'helper/Network.c','-framework','Security',
-        '-framework','SystemConfiguration','-framework','CoreFoundation','-o',helper)
+        self_req=''
+    helper_plist = dest / 'lanvia-network-info.plist'
+    helper_plist.write_bytes(plistlib.dumps({
+        'CFBundleIdentifier': BUNDLE + '.network',
+        'CFBundleName': BRAND['network'],
+        'CFBundleShortVersionString': BRAND['version'],
+        'CFBundleVersion': str(BRAND['build']),
+        'LanviaProtoRev': 2,
+    }))
+    try:
+        run('xcrun','clang','-arch','arm64','-std=gnu17','-Wall','-Wextra','-Werror','-O2','-fblocks',
+            '-mmacosx-version-min='+BRAND['minimumOS'],
+            '-DLV_SERVICE='+json.dumps(service),
+            '-DLV_CLIENT_REQ='+json.dumps(allowed),
+            '-DLV_SELF_REQ='+json.dumps(self_req),
+            '-DLV_CORE_NAME='+json.dumps(BRAND['core']),
+            '-DLV_HELPER_NAME='+json.dumps(BRAND['network']),
+            '-DLV_HELPER_BUILD='+str(int(BRAND['build'])),
+            '-Wl,-sectcreate,__TEXT,__info_plist,'+str(helper_plist),
+            'helper/Network.c','-framework','Security',
+            '-framework','SystemConfiguration','-framework','CoreFoundation','-o',helper)
+    finally:
+        helper_plist.unlink(missing_ok=True)
     hashes['network']=sign(helper,'network')
     # 后台网络服务已全面采用标准系统级 /Library/LaunchDaemons + /Library/PrivilegedHelperTools，
     # 不再在应用包内放置 Contents/Library/LaunchDaemons/*.plist，避免 macOS BTM 重复扫描建档。

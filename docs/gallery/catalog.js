@@ -1,5 +1,5 @@
 const catalog = {
-  "version": "0.12.1",
+  "version": "0.13.0",
   "items": [
     {
       "section": "认证与快捷操作",
@@ -81,8 +81,8 @@ const catalog = {
         "dark-panel"
       ],
       "size": [
-        296,
-        588
+        288,
+        514
       ]
     },
     {
@@ -310,7 +310,7 @@ const catalog = {
       ],
       "size": [
         512,
-        400
+        396
       ]
     },
     {
@@ -322,7 +322,7 @@ const catalog = {
       ],
       "size": [
         512,
-        443
+        442
       ]
     },
     {
@@ -334,7 +334,7 @@ const catalog = {
       ],
       "size": [
         512,
-        315
+        299
       ]
     },
     {
@@ -346,7 +346,7 @@ const catalog = {
       ],
       "size": [
         512,
-        177
+        176
       ]
     },
     {
@@ -358,7 +358,7 @@ const catalog = {
       ],
       "size": [
         512,
-        373
+        372
       ]
     },
     {
@@ -370,7 +370,7 @@ const catalog = {
       ],
       "size": [
         512,
-        225
+        224
       ]
     },
     {
@@ -382,7 +382,7 @@ const catalog = {
       ],
       "size": [
         512,
-        344
+        343
       ]
     },
     {
@@ -394,7 +394,7 @@ const catalog = {
       ],
       "size": [
         512,
-        393
+        484
       ]
     },
     {
@@ -406,7 +406,7 @@ const catalog = {
       ],
       "size": [
         512,
-        221
+        220
       ]
     },
     {
@@ -418,7 +418,7 @@ const catalog = {
       ],
       "size": [
         512,
-        178
+        177
       ]
     },
     {
@@ -430,7 +430,7 @@ const catalog = {
       ],
       "size": [
         512,
-        236
+        235
       ]
     },
     {
@@ -442,7 +442,7 @@ const catalog = {
       ],
       "size": [
         512,
-        466
+        465
       ]
     },
     {
@@ -454,7 +454,7 @@ const catalog = {
       ],
       "size": [
         512,
-        447
+        446
       ]
     },
     {
@@ -575,7 +575,7 @@ const catalog = {
       ],
       "size": [
         461,
-        361
+        358
       ]
     },
     {

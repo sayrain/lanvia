@@ -18,12 +18,16 @@ type SystemProxyLease interface {
 	Close() error
 }
 
-func Request(hash string, ticket []byte) (Device, error)                    { return nil, Unsupported }
+func Request(hash string) (Device, error)                                   { return nil, Unsupported }
 func RequestSystemProxy(hash string, port uint16) (SystemProxyLease, error) { return nil, Unsupported }
 func RecoverSystemProxy(hash string, expectedPort uint16) (ProxyRecoverResult, error) {
 	return ProxyRecoverResult{Outcome: ProxyRecoverUnconfirmed}, Unsupported
 }
 func IdentifyService(hash string) error { return Unsupported }
+func UpgradeService(hash string) error  { return Unsupported }
+func InspectLiveSystemProxy(expectedPort uint16) ProxyRecoverResult {
+	return ProxyRecoverResult{Outcome: ProxyRecoverUnconfirmed}
+}
 func Preflight() error                                                      { return Unsupported }
 func PhysicalDial(ctx context.Context, network, endpoint string) (net.Conn, error) {
 	return (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, endpoint)

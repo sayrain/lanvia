@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -41,9 +40,8 @@ func (f *fixtureDevice) Underlay() capture.Physical {
 }
 
 func TestTunnelTransaction(t *testing.T) {
-	for _, scenario := range []string{"enable-disable", "overlap", "commit-failure", "peer-lost", "authorization", "grant-refused", "parent-exit"} {
+	for _, scenario := range []string{"enable-disable", "overlap", "commit-failure", "peer-lost", "bad-digest", "grant-refused", "parent-exit"} {
 		t.Run(scenario, func(t *testing.T) {
-			secret := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("A", 32)))
 			var output string
 			e := newEngine(t.TempDir(), func(v event) { b, _ := json.Marshal(v); output += string(b) })
 			if err := e.start(""); err != nil {
@@ -54,19 +52,17 @@ func TestTunnelTransaction(t *testing.T) {
 			}
 			setupRouteVPN(e, nil)
 			device := &fixtureDevice{lost: make(chan struct{}), closed: make(chan struct{})}
-			var requestBytes []byte
-			e.requestDevice = func(_ string, ticket []byte) (capture.Device, error) {
-				requestBytes = ticket
+			e.requestDevice = func(_ string) (capture.Device, error) {
 				if scenario == "grant-refused" {
 					return nil, capture.Permission
 				}
 				return device, nil
 			}
-			c := command{Op: "tun", On: true, Digest: strings.Repeat("a", 40), Authorization: secret, Ticket: "change"}
-			if scenario == "authorization" {
-				c.Authorization = "bad"
+			c := command{Op: "tun", On: true, Digest: strings.Repeat("a", 40), Ticket: "change"}
+			if scenario == "bad-digest" {
+				c.Digest = "bad"
 				if _, err := e.handle(c); err != capture.Permission || e.tunChanging {
-					t.Fatal("bad authorization proceeded")
+					t.Fatal("bad digest proceeded")
 				}
 				return
 			}
@@ -114,9 +110,7 @@ func TestTunnelTransaction(t *testing.T) {
 					t.Fatal("stuck transition")
 				}
 			}
-			if strings.Contains(output, secret) || len(requestBytes) != 32 || strings.Trim(string(requestBytes), "\x00") != "" {
-				t.Fatal("grant retained in response or memory")
-			}
+			_ = output
 			switch scenario {
 			case "grant-refused":
 				if e.tunFailure != "tun_permission" || device.commits.Load() != 0 {
@@ -202,10 +196,7 @@ func TestPasswordlessTUNHotToggleAndDaemonProxy(t *testing.T) {
 	startRouteVPN(t, e, "connected")
 
 	device := &fixtureDevice{lost: make(chan struct{}), closed: make(chan struct{})}
-	e.requestDevice = func(_ string, ticket []byte) (capture.Device, error) {
-		if len(ticket) != 0 {
-			t.Errorf("expected passwordless empty ticket, got %d bytes", len(ticket))
-		}
+	e.requestDevice = func(_ string) (capture.Device, error) {
 		return device, nil
 	}
 	// VPN 已连接时直接免密热启 TUN，不应报 vpn.Busy，也不应断开已有 VPN。

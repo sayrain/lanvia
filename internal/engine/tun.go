@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"net/netip"
@@ -36,18 +35,8 @@ func (e *Engine) switchTUN(c command) error {
 	if e.session != nil {
 		return nil
 	}
-	var ticket []byte
-	if c.Authorization != "" {
-		var err error
-		ticket, err = base64.StdEncoding.DecodeString(c.Authorization)
-		if err != nil || len(ticket) != 32 {
-			clear(ticket)
-			return capture.Permission
-		}
-	}
 	digest, digestErr := hex.DecodeString(c.Digest)
 	if digestErr != nil || len(digest) != 20 {
-		clear(ticket)
 		return capture.Permission
 	}
 	e.tunChanging = true
@@ -58,8 +47,7 @@ func (e *Engine) switchTUN(c command) error {
 	tag := command{Op: c.Op, Ticket: c.Ticket}
 	request, hash := e.requestDevice, c.Digest
 	go func() {
-		d, err := request(hash, ticket)
-		clear(ticket)
+		d, err := request(hash)
 		if err != nil {
 			e.publish(func(e *Engine) { e.finishTUN(tag, err) })
 			return
@@ -145,6 +133,8 @@ func (e *Engine) stopTUN(reason error) {
 	if reason == nil {
 		e.book.Log("system", "info", "tun_off")
 	}
+	// 关窗后台停采时补发一次流量快照，确保前端 active 连接数即时归零、不阻塞后续自动更新。
+	e.traffic()
 }
 
 func proxyErrorCode(err error) string {
@@ -153,6 +143,8 @@ func proxyErrorCode(err error) string {
 		return "tun_identity"
 	case "tun_service_down":
 		return "tun_service_down"
+	case "tun_outdated":
+		return "tun_outdated"
 	case "tun_no_path":
 		return "proxy_inactive"
 	case "proxy_recovery":
@@ -241,6 +233,7 @@ func (e *Engine) onSysProxyDone() {
 				e.proxy.Close()
 				e.proxy = nil
 				e.book.Log("core", "info", "stopped")
+				e.traffic()
 			}
 			e.book.Log("system", "info", "proxy_off")
 		}
@@ -268,6 +261,7 @@ func (e *Engine) onSysProxyDone() {
 			e.proxy.Close()
 			e.proxy = nil
 			e.book.Log("core", "info", "stopped")
+			e.traffic()
 		}
 	}
 }
@@ -294,6 +288,7 @@ func (e *Engine) switchSysProxy(c command) (any, error) {
 				e.proxy.Close()
 				e.proxy = nil
 				e.book.Log("core", "info", "stopped")
+				e.traffic()
 			}
 		}
 		return res, nil
@@ -393,8 +388,8 @@ func (e *Engine) switchSysProxy(c command) (any, error) {
 					e.reply(tag, errors.New(code), nil)
 					return
 				}
-				// 启动阶段服务身份/离线失败由客户端自动降级到独立 ProxyGuard，不写入持久错误状态污染 UI。
-				if code != "tun_identity" && code != "tun_service_down" && code != "proxy_failed" {
+				// 启动阶段服务身份/离线/旧版本失败由客户端自动降级到独立 ProxyGuard，不写入持久错误状态污染 UI。
+				if code != "tun_identity" && code != "tun_service_down" && code != "tun_outdated" && code != "proxy_failed" {
 					e.sysProxyFailure = code
 				}
 				e.book.Log("system", "error", code)
@@ -545,6 +540,13 @@ func (e *Engine) stopSysProxy(reason string) (capture.ProxyRecoverResult, error)
 			return capture.ProxyRecoverResult{Outcome: capture.ProxyRecoverUnconfirmed}, capture.ProxyRecovery
 		}
 		res, err := e.recoverSysProxy(e.sysProxyDigest, e.sysProxyPort)
+		if err != nil {
+			// 若旧版后台服务不支持 LV_PROXY_RECOVER 或签名不匹配，改为只读检查当前系统运行态代理以安全脱困，避免永久锁死恢复态与自动升级。
+			if (errors.Is(err, capture.Unsupported) || capture.FailureCode(err) == "tun_outdated" || capture.FailureCode(err) == "tun_identity") && e.inspectLiveProxy != nil {
+				res = e.inspectLiveProxy(e.sysProxyPort)
+				err = nil
+			}
+		}
 		if err != nil {
 			e.sysProxyPendingRecover = true
 			e.sysProxyRecovery = true

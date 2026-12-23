@@ -36,7 +36,7 @@ struct LanviaApp {
     }
 
     #if !LANVIA_QA && !LANVIA_UPDATE_TEST
-    /// 仅清理当前用户遗留的孤儿辅助进程（ppid == 1 且路径严格属于 Lanvia.app 内核或代理守护），避免旧版强退后占位导致断网或端口冲突。
+    /// 仅清理当前用户遗留的孤儿辅助进程（ppid == 1 且绝对路径严格属于当前应用包或 /Applications/Lanvia.app）。
     private static func cleanupOrphanProcesses() {
         let count = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
         guard count > 0 else { return }
@@ -46,24 +46,31 @@ struct LanviaApp {
         guard bytes > 0 else { return }
         let me = getpid()
         let uid = getuid()
-        let coreSuffix = "/Lanvia.app/Contents/MacOS/\(Brand.core)"
-        let proxySuffix = "/Lanvia.app/Contents/Helpers/\(Brand.value("LanviaGuard"))"
+        let appRoots = Set([
+            Bundle.main.bundleURL.standardizedFileURL.path,
+            "/Applications/\(Brand.name).app"
+        ])
+        let corePaths = Set(appRoots.map { "\($0)/Contents/MacOS/\(Brand.core)" })
+        let proxyPaths = Set(appRoots.map { "\($0)/Contents/Helpers/\(Brand.value("LanviaGuard"))" })
+        func inspectOrphan(_ pid: pid_t) -> String? {
+            guard pid > 1, pid != me else { return nil }
+            var info = proc_bsdinfo()
+            let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
+            guard got == MemoryLayout<proc_bsdinfo>.size, info.pbi_uid == uid, info.pbi_ppid == 1 else { return nil }
+            var pathBuf = [CChar](repeating: 0, count: 4096)
+            let plen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
+            guard plen > 0 else { return nil }
+            return String(cString: pathBuf)
+        }
         var coreOrphans: [pid_t] = []
         var proxyOrphans: [pid_t] = []
         let total = Int(bytes) / MemoryLayout<pid_t>.size
         for i in 0..<total {
             let pid = pids[i]
-            guard pid > 1, pid != me else { continue }
-            var info = proc_bsdinfo()
-            let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size))
-            guard got == MemoryLayout<proc_bsdinfo>.size, info.pbi_uid == uid, info.pbi_ppid == 1 else { continue }
-            var pathBuf = [CChar](repeating: 0, count: 4096)
-            let plen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-            guard plen > 0 else { continue }
-            let path = String(cString: pathBuf)
-            if path.hasSuffix(coreSuffix) {
+            guard let path = inspectOrphan(pid) else { continue }
+            if corePaths.contains(path) {
                 coreOrphans.append(pid)
-            } else if path.hasSuffix(proxySuffix) {
+            } else if proxyPaths.contains(path) {
                 proxyOrphans.append(pid)
             }
         }
@@ -74,16 +81,18 @@ struct LanviaApp {
             if targets.allSatisfy({ kill($0, 0) != 0 && errno == ESRCH }) { break }
             usleep(50_000)
         }
-        // 仅对仍卡死的旧内核补发 SIGKILL；不对 proxyGuard 发 SIGKILL，防止打断其归还系统代理。
-        for pid in coreOrphans where kill(pid, 0) == 0 {
-            _ = kill(pid, SIGKILL)
+        // 发 SIGKILL 前再次复核 uid、ppid==1 与绝对路径，防止 PID 复用误杀无关进程；绝不对 proxyGuard 发 SIGKILL。
+        for pid in coreOrphans {
+            if let path = inspectOrphan(pid), corePaths.contains(path) {
+                _ = kill(pid, SIGKILL)
+            }
         }
     }
     #endif
 }
 
 @MainActor
-final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
     let core = Core()
     let navigation = Navigation()
     lazy var auth = Authentication(core:core)
@@ -144,10 +153,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         core.updated = { [weak self] in self?.sync() }
         core.changedTraffic = { [weak self] in self?.statusText() }
         core.updates.safe = { [weak self] in self?.canInstallUpdate == true }
+        core.updates.safeExplicit = { [weak self] in self?.canInstallUpdateExplicit == true }
         core.updates.notice = { [weak self] text in self?.core.notice=text }
         core.updates.didFinishUpdate = { [weak self] in self?.core.onApplicationUpdated() }
         core.firstState = { [weak self] in
-            self?.core.inspectService()
+            self?.core.inspectService(probeHealth: true)
             self?.core.inspectCertificateTrust()
             self?.core.detectStaleLocalProxy()
             self?.workspace.dns.refresh(force: true)
@@ -175,7 +185,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return n.amount+String(n.unit.prefix(1))
         }
         var text=speeds ? "  ↓"+value("down")+" ↑"+value("up"):""
-        if vpn {text+="  VPN "+[VPNPhase.off:"未连",.connecting:"连接中",.otp:core.awaitingMessage ? "待验证码":"待口令",.connected:"已连",.error:"异常"][core.effectivePhase,default:"—"]}
+        if vpn {
+            let shortVPN = [VPNPhase.off:"待命",.connecting:"连中",.otp:"待验证",.connected:"已连",.error:"异常"][core.effectivePhase,default:"—"]
+            text += speeds ? " · VPN \(shortVPN)" : "  VPN \(shortVPN)"
+        }
         if text != button.title {
             button.attributedTitle=NSAttributedString(string:text,attributes:[.font:TypeScale.badge.native])
         }
@@ -262,6 +275,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ notification:Notification) {
         guard !closing,notification.object as? NSWindow === window else {return}
         mainWindowClosed=true
+        navigation.unsavedPort=false
+        window.makeFirstResponder(nil)
         watch()
         // Wait for AppKit to finish closing. A reopen or quit can win this turn.
         DispatchQueue.main.async { [weak self] in
@@ -307,10 +322,24 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
     }
+    private var isEditingVisibleWindow: Bool {
+        guard !mainWindowClosed, window.isVisible else { return false }
+        return navigation.unsavedPort || window.firstResponder is NSTextView
+    }
     var canInstallUpdate:Bool {
         !closing && !workspace.sleeping && core.readyToRestart && !auth.isPresenting &&
-        !navigation.unsavedPort && navigation.editor==nil && window.attachedSheet==nil && NSApp.modalWindow==nil &&
-        !statusMenu.isOpen && !statusPopover.isOpen && !(window.firstResponder is NSTextView)
+        !isEditingVisibleWindow && navigation.editor==nil && window.attachedSheet==nil && NSApp.modalWindow==nil &&
+        !statusMenu.isOpen && !statusPopover.isOpen
+    }
+    var canInstallUpdateExplicit: Bool {
+        !closing && !workspace.sleeping && core.readyToRestartExplicit && !auth.isPresenting &&
+        navigation.editor == nil && window.attachedSheet == nil && NSApp.modalWindow == nil
+    }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(checkUpdate) {
+            return core.wifiPause == nil && !core.updates.handingOff
+        }
+        return true
     }
     func applicationShouldHandleReopen(_ sender:NSApplication,hasVisibleWindows flag:Bool)->Bool {
         show()
@@ -392,7 +421,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func helpGuide() {show();navigation.edit(.help)}
     @objc func shortcuts() {show();navigation.edit(.shortcuts)}
     @objc func checkUpdate() {
-        navigation.settingsSearch="应用更新"
+        guard core.wifiPause == nil else { return }
+        navigation.settingsSearch=""
         navigation.show(.settings)
         core.updates.check(manual:true)
     }

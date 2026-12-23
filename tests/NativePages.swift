@@ -148,9 +148,10 @@ extension NativeChecks {
             samples.append(elapsed)
         }
         let list=menu.items
-        try check(list.contains{$0.title=="系统代理" && $0.state == .off} && list.contains{$0.title=="TUN" && $0.state == .off},"system and tun state")
+        try check(list.contains{$0.title=="系统代理" && $0.state == .off} && list.contains{$0.title=="TUN 接管" && $0.state == .off},"system and tun state")
         try check(list.first{$0.title.hasPrefix("代理模式")}?.submenu?.items.first?.state == .on,"checked rule mode")
-        try check(!list.contains{$0.title.hasPrefix("默认出口")} && list.contains{$0.title.hasPrefix("其他流量　")},"menu follows MATCH")
+        let overflowGroups=list.first{$0.title.hasPrefix("更多策略组")}?.submenu?.items ?? []
+        try check(!list.contains{$0.title.hasPrefix("默认出口")} && (list.contains{$0.title.hasPrefix("其他流量　")} || overflowGroups.contains{$0.title.hasPrefix("其他流量　")}),"menu follows MATCH")
         guard let nodes=list.first(where:{$0.title.hasPrefix("节点选择　")})?.submenu,
               let tokyo=nodes.items.first(where:{RegionFlag.cleanTitle($0.title)=="东京 01"}),
               let osaka=nodes.items.first(where:{RegionFlag.cleanTitle($0.title)=="大阪 03"}) else {throw Failure.check("missing member menu")}
@@ -282,8 +283,8 @@ extension NativeChecks {
         try check(rows[1].output=="直连" && rows[2].output=="直连","site and LAN using actual rules "+rows.map{$0.output}.joined(separator:" "))
         try check(c.fallback.strings("path")==[c.groups[2].id,g.id,c.nodes[1].id] && !c.usesSelection,"nested MATCH path")
         try check(!CompanyScope(c).active && CompanyScope(c).status=="未配置 VPN","unconfigured scope")
-        try check(!NetworkSetup.repairable("tun_other_tunnel") && !NetworkSetup.repairable("tun_dns_scope") && NetworkSetup.repairable("tun_identity"),"repair only for service errors")
-        try check(NetworkSetup.summary("approval").contains("登录项") && NetworkSetup.summary("missing").contains("应用程序"),"settings guidance")
+        try check(!NetworkSetup.repairable("tun_other_tunnel") && !NetworkSetup.repairable("tun_dns_scope") && NetworkSetup.repairable("tun_identity") && NetworkSetup.repairable("tun_outdated"),"repair only for service errors")
+        try check(NetworkSetup.summary("absent").contains("管理员授权") && NetworkSetup.summary("missing").contains("应用程序"),"settings guidance")
         c.choose("DIRECT",in:c.groups[2].id)
         try await wait("independent MATCH"){c.choice=="DIRECT"}
         try check(c.groupValue(g)==c.nodes[1].id && c.groupPath(c.groups[2].id)==[c.groups[2].id,"DIRECT"],"select groups independent")

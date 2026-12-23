@@ -98,8 +98,15 @@ struct StatsPage:View {
     func observe(){nav.observe(.stats,["period":period])}
     private func stat(_ r:CounterRow)->some View {
         let fraction=min(1,Double(r.amount)/Double(max(1,selection.bytes)))
+        let isNode = dimension == "node"
+        let nodeEntry = isNode ? (core.index.entries[r.id] ?? [:]) : [:]
         return HStack(spacing:12){
-            Text(r.label).cell().help(r.label)
+            HStack(spacing: 6) {
+                if isNode {
+                    RegionFlagView(region: nodeEntry.string("region"), name: r.label, size: 13, fallbackSymbol: AppSymbol.international, fallbackColor: Ink.soft)
+                }
+                Text(isNode ? RegionFlag.cleanTitle(r.label) : r.label)
+            }.cell().help(r.label)
             HStack {
                 ProgressView(value:fraction).tint(Ink.blue)
                 Text(Format.decimal(fraction*100)+"%").font(TypeScale.note.font).foregroundStyle(Ink.soft).frame(width:54,alignment:.trailing)

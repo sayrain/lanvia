@@ -7,27 +7,27 @@ struct ProxyPage:View {
     @ViewState private var search=""
     @ViewState private var source=""
     @ViewState private var kind=""
-    @ViewState private var region=""
     @ViewState private var availability=""
     @ViewState private var order=""
     @ViewState private var stars=false
-    @ViewState private var gridView=true
     @ViewState private var offset=0
     @ViewState private var candidates:[Fields]=[]
-    @ViewState private var confirm=false
     private let limit=72
     var group:Fields {core.groups.first{$0.id==nav.selectedGroup} ?? [:]}
     var member:String {core.groupValue(group)}
-    var filters:[String] {[nav.selectedGroup,search,source,kind,region,availability,order,String(stars)]}
+    var filters:[String] {[nav.selectedGroup,search,source,kind,availability,order,String(stars)]}
     var noWork:Bool {core.busyJobs.isEmpty}
     var body:some View {
         if core.nodes.isEmpty {
-            EmptyState("point.3.connected.trianglepath.dotted","还没有可用的代理节点","导入含有节点的 Clash 配置。订阅中的手选、延迟优选和故障转移策略组会一起出现。","管理订阅"){nav.page = .subscriptions}
+            EmptyState(AppSymbol.international,"还没有可用的代理节点","导入含有节点的 Clash 配置。订阅中的手选、延迟优选和故障转移策略组会一起出现。","管理订阅"){nav.page = .subscriptions}
         } else {
             VStack(alignment:.leading,spacing:12) {
+                if core.mode == "direct" {
+                    Hint("当前为直连模式，代理策略暂不接管流量；你的策略组选择会完整保留。")
+                }
                 choices
                 filtersBar
-                if !gridView {
+                if !nav.proxyGrid {
                     HeaderLine {
                         Text("").cell(23)
                         Text("节点或策略组").cell()
@@ -42,7 +42,7 @@ struct ProxyPage:View {
                     EmptyState("magnifyingglass","没有匹配的成员","可放宽筛选，或查看其他策略组。","清除筛选"){reset()}
                 } else {
                     ScrollView {
-                        if gridView {
+                        if nav.proxyGrid {
                             LazyVGrid(columns:[GridItem(.adaptive(minimum:214,maximum:306),spacing:11)],spacing:11) {
                                 ForEach(candidates.dropFirst(offset).prefix(limit),id:\.id) {row in
                                     memberCard(row)
@@ -55,11 +55,21 @@ struct ProxyPage:View {
                                 }
                             }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:6,elevated:true)
                         }
-                    }.id("\(offset)-\(gridView)")
+                    }.id("\(offset)-\(nav.proxyGrid)")
                 }
                 HStack {
-                    Text(core.preferences.string("probeMode")=="url-test" ? "HTTP 204 端到端真延迟 · 点击延迟胶囊可单测":"首跳握手延迟 · 点击延迟胶囊可单测（设置可切 HTTP 204）")
-                        .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1)
+                    Menu {
+                        Button("HTTP 204 端到端真延迟") { core.setPreference("probeMode", "url-test") }
+                        Button("首跳握手延迟") { core.setPreference("probeMode", "first-hop") }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("测速方式：\(core.preferences.string("probeMode") == "url-test" ? "端到端 204" : "首跳握手")")
+                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                        }
+                        .font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .help("点击切换测速方式；点击任意节点延迟胶囊可单独重测")
                     Spacer(minLength:0)
                     Text("共 \(candidates.count) 项").font(TypeScale.note.font).foregroundStyle(Ink.soft)
                     PageBar(start:offset,count:limit,total:candidates.count){offset=$0}
@@ -74,10 +84,10 @@ struct ProxyPage:View {
             .onChange(of:nav.selectedGroup){reset()}
             .onChange(of:filters){offset=0;compute()}
             .onChange(of:core.revision){compute()}
-            .confirmationDialog("测试筛选结果中的 \(batchIDs.count) 个节点？",isPresented:$confirm,titleVisibility:.visible) {
-                Button("开始测速"){core.probe(batchIDs)}.disabled(batchIDs.isEmpty)
-                Button("取消",role:.cancel){}
-            } message:{Text(core.preferences.string("probeMode")=="url-test" ? "将通过节点隧道请求 204 连通性测速，最多同时测试 6 个。":"仅与所选节点建立首跳连接，最多同时测试 6 个，不访问测速网站。")}
+            .onChange(of:nav.proxyProbeSignal) { _, _ in
+                guard noWork, !batchIDs.isEmpty else { return }
+                core.probe(batchIDs)
+            }
         }
     }
     var choices:some View {
@@ -155,12 +165,6 @@ struct ProxyPage:View {
                 } else if !otherGroup.isEmpty && otherGroup != group.id && core.mode != "direct" {
                     LinkButton("查看兜底组"){nav.selectedGroup=otherGroup}
                 }
-                Button {confirm=true} label:{Label("一键测速",systemImage:"bolt.fill")}
-                    .buttonStyle(PrimaryButtonStyle(compact:true)).disabled(!noWork || batchIDs.isEmpty)
-                Picker("视图样式",selection:$gridView) {
-                    Image(systemName:"square.grid.2x2").tag(true).help("卡片网格")
-                    Image(systemName:"list.bullet").tag(false).help("列表视图")
-                }.pickerStyle(.segmented).labelsHidden().frame(width:68)
             }
         }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:13,elevated:true)
     }
@@ -246,11 +250,6 @@ struct ProxyPage:View {
                         Text("UDP").font(TypeScale.caption.font).foregroundStyle(Ink.teal)
                             .padding(.horizontal,5).padding(.vertical,2)
                             .background(Ink.teal.opacity(0.11),in:RoundedRectangle(cornerRadius:4,style:.continuous))
-                    }
-                    if !region.isEmpty {
-                        Text(region).font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
-                            .padding(.horizontal,5).padding(.vertical,2)
-                            .background(Ink.subtle,in:RoundedRectangle(cornerRadius:4,style:.continuous))
                     }
                 } else if nested {
                     Text(Format.kind(r.string("kind"))+" · "+core.pathLabel(Array(core.groupPath(id).dropFirst())))
@@ -349,7 +348,7 @@ struct ProxyPage:View {
         }
     }
     var batchIDs:[String]{candidates.filter{ !$0.string("feed").isEmpty && $0.strings("members").isEmpty }.map(\.id)}
-    func reset(){search="";source="";kind="";region="";availability="";order="";stars=false}
+    func reset(){search="";source="";kind="";availability="";order="";stars=false}
     func compute(){
         if !nav.selectedGroup.isEmpty && group.isEmpty {nav.selectedGroup=""}
         let base=group.isEmpty ? core.nodes:group.strings("members").map{core.index.entries[$0] ?? ["id":$0,"name":core.name($0)]}
@@ -359,7 +358,6 @@ struct ProxyPage:View {
             if stars && !favorites.bool(row.id) {return false}
             if !source.isEmpty && row.string("feed") != source {return false}
             if !kind.isEmpty && Format.transport(row) != kind {return false}
-            if !region.isEmpty && row.string("region") != region {return false}
             if !row.includes(search,"name","region","kind") && !core.name(row.string("feed")).localizedCaseInsensitiveContains(search) {return false}
             let outcome=health.object(row.id)
             let status=outcome.isEmpty ? "unknown":outcome.string("error").isEmpty ? "available":"failed"

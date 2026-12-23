@@ -29,7 +29,6 @@ struct ConnectionsPage:View {
     @ViewState private var ascending=false
     @ViewState private var selected=0
     @ViewState private var closeID=0
-    @ViewState private var closeAllPrompt=false
     @ViewState private var offset=0
     @ViewState private var serial=0
     private let limit=100
@@ -40,17 +39,7 @@ struct ConnectionsPage:View {
     var context:[String] {[route,network,dimension,order,String(ascending)]}
     var body:some View {
         let rows=base.rows(aggregated ? "groups":"connections")
-        let rate=meter.snapshot.object("rate")
-        let downVal=Format.value(rate.number("down"))
-        let upVal=Format.value(rate.number("up"))
         VStack(alignment:.leading,spacing:12) {
-            // 顶部 4 格实时连接 KPI 概览卡片
-            HStack(spacing:10) {
-                Pair("实时下载","\(downVal.amount) \(downVal.unit)/s",Ink.blue).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
-                Pair("实时上传","\(upVal.amount) \(upVal.unit)/s",Ink.teal).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
-                Pair("活跃连接","\(meter.snapshot.number("active")) 条",Ink.primary).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
-                Pair("企业 VPN",core.phase == .connected ? "已连接" : "未连接",core.phase == .connected ? Ink.indigo : Ink.soft).cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:11,elevated:true)
-            }
             HStack(spacing:10) {
                 FinderField("搜索应用、目标、#规则编号或节点",$nav.connectionSearch)
                 Options("出口",$route,[("","全部出口"),("DIRECT","直连"),("PROXY","代理"),("VPN","企业 VPN")],114)
@@ -58,7 +47,6 @@ struct ConnectionsPage:View {
                 Options("聚合方式",$dimension,[("","不聚合"),("app","按应用"),("target","按目标"),("node","按节点"),("feed","按订阅"),("group","按策略"),("rule","按规则"),("exit","按出口"),("network","按协议")],107)
                 Options("排序",$order,sorts,105)
                 IconButton(ascending ? "arrow.up":"arrow.down",ascending ? "升序":"降序"){ascending.toggle()}
-                Button("全部断开",role:.destructive){closeAllPrompt=true}.disabled(meter.snapshot.number("active")==0)
             }
             VStack(alignment:.leading,spacing:6) {
                 if aggregated {
@@ -114,7 +102,7 @@ struct ConnectionsPage:View {
             Button("取消",role:.cancel){}
             Button("关闭连接",role:.destructive){core.send("close",["connection":closeID])}
         } message:{Text("连接会立即中断，应用可能自行重新连接。")}
-        .confirmationDialog("断开全部 \(meter.snapshot.number("active")) 个活跃连接？",isPresented:$closeAllPrompt,titleVisibility:.visible) {
+        .confirmationDialog("断开全部 \(meter.snapshot.number("active")) 个活跃连接？",isPresented:$nav.closeConnectionsPrompt,titleVisibility:.visible) {
             Button("断开全部连接",role:.destructive){core.closeAllConnections()}
             Button("取消",role:.cancel){}
         } message:{Text("切换节点或修改分流规则后，断开旧连接可让应用立即按新路径重连。")}

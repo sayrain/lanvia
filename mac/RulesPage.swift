@@ -20,31 +20,23 @@ struct RulesPage:View {
     }
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
-            // 顶部可视化优先级流向条：与内核 policy.MatchSession 实际执行顺序保持严格一致。
-            VStack(alignment:.leading,spacing:6) {
-                HStack(spacing:6) {
-                    if core.mode == "rule" {
-                        flowStage("1. 公司 VPN", tag: "company", color: Ink.indigo)
-                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                        flowStage("2. 本地规则", tag: "local", color: Ink.blue)
-                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                        flowStage("3. 局域网", tag: "system", color: Ink.soft)
-                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                        flowStage("4. 订阅规则", tag: "subscription", color: Ink.soft)
-                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                        flowStage("5. 兜底匹配", tag: "", color: Ink.soft)
-                    } else {
-                        flowStage("1. 公司 VPN", tag: "company", color: Ink.indigo)
-                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                        flowStage("2. 局域网", tag: "system", color: Ink.soft)
-                        Image(systemName:"arrow.right").font(.system(size:9,weight:.semibold)).foregroundStyle(Ink.soft.opacity(0.6))
-                        flowStage("3. \(Format.kind(core.mode))模式", tag: "", color: Ink.blue)
-                    }
-                    Spacer(minLength:0)
+            // 顶部只读匹配顺序图例：与内核 policy.MatchSession 严格一致，不再与下方筛选器重复打架。
+            HStack(spacing:8) {
+                Text("匹配顺序：").font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                if core.mode == "rule" {
+                    Text("企业 VPN → 本地规则 → 局域网 → 订阅规则 → 兜底")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.primary).lineLimit(1)
+                } else {
+                    Text("企业 VPN → 局域网 → \(Format.kind(core.mode))模式")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.primary).lineLimit(1)
                 }
+                Spacer(minLength:8)
                 Text(explanation)
                     .font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
-            }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:12,elevated:true)
+            }
+            .padding(.horizontal,12).padding(.vertical,8)
+            .background(Ink.page,in:RoundedRectangle(cornerRadius:10,style:.continuous))
+            .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(Ink.stroke,lineWidth:1))
 
             HStack(spacing:12) {
                 Picker("来源",selection:$nav.rulesSource) {
@@ -135,24 +127,12 @@ struct RulesPage:View {
         } else if !search.isEmpty {
             EmptyState("magnifyingglass","没有匹配的规则","试试更短的名称或显示全部来源。","清除筛选"){search="";warning=false;nav.rulesSource=""}
         } else if nav.rulesSource=="subscription" {
-            EmptyState("tray","暂无订阅规则","启用含有 rules 的订阅，保留其中的先后顺序。","管理订阅"){nav.page = .subscriptions}
+            EmptyState(AppSymbol.subscription,"暂无订阅规则","启用含有 rules 的订阅，保留其中的先后顺序。","管理订阅"){nav.page = .subscriptions}
         } else if nav.rulesSource=="gateway" || nav.rulesSource=="company" {
-            EmptyState("building.2","尚无公司网络范围","手动添加的范围与本次网关授权只在 VPN 已连接时生效。","管理公司范围…"){nav.edit(.company)}
+            EmptyState(AppSymbol.vpn,"尚无公司网络范围","手动添加的范围与本次网关授权只在 VPN 已连接时生效。","管理公司范围…"){nav.edit(.company)}
         } else {
-            EmptyState("slider.horizontal.3","暂无本地规则","可以添加一条规则，或从 Clash 配置中只导入规则。","添加规则…"){nav.edit(.rule)}
+            EmptyState(AppSymbol.rules,"暂无本地规则","可以添加一条规则，或从 Clash 配置中只导入规则。","添加规则…"){nav.edit(.rule)}
         }
-    }
-    private func flowStage(_ label:String, tag:String, color:Color)->some View {
-        let selected = !tag.isEmpty && nav.rulesSource == tag
-        return Button {
-            nav.rulesSource = selected ? "" : tag
-        } label: {
-            Text(label).font(TypeScale.caption.font)
-                .foregroundStyle(selected ? .white : color)
-                .padding(.horizontal,8).padding(.vertical,4)
-                .background(selected ? color : color.opacity(0.10),in:RoundedRectangle(cornerRadius:6,style:.continuous))
-                .contentShape(Rectangle())
-        }.buttonStyle(.plain)
     }
 
     func row(_ r:Fields)->some View {

@@ -316,7 +316,7 @@ enum NativeChecks {
                 @MainActor func login() async throws {
                     let menu=d.statusMenu.menu
                     try await openMenu(d)
-                    guard let entry=menu.items.first(where:{$0.title=="连接企业 VPN…" || $0.title=="重新连接企业 VPN…"}),entry.isEnabled else {throw Failure.check("no native VPN command")}
+                    guard let entry=menu.items.first(where:{$0.title=="连接…" || $0.title=="重新连接…"}),entry.isEnabled else {throw Failure.check("no native VPN command")}
                     menu.performActionForItem(at:menu.index(of:entry))
                     try await wait("credential panel") {d.auth.qaPanel?.isVisible == true}
                     try check(!d.window.isVisible && NSApp.activationPolicy() == .accessory && d.item.isVisible,

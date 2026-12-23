@@ -139,11 +139,11 @@ enum Vault {
                         }
                     }
                 }
-                guard fchmod(fd, 0o600) == 0, fsync(fd) == 0, close(fd) == 0 else {
-                    closed = true
+                guard fchmod(fd, 0o600) == 0, fsync(fd) == 0 else {
                     throw Issue.access
                 }
                 closed = true
+                guard close(fd) == 0 else { throw Issue.access }
                 guard rename(tempURL.path, url.path) == 0 else { throw Issue.access }
             } catch {
                 cleanup()
@@ -513,7 +513,8 @@ enum Message {
         case "tun_lost": return "网络服务连接已中断，TUN 已关闭。请稍后重新开启 TUN。"
         case "tun_path_changed": return "当前网络路径未能恢复。TUN 已停止，网络稳定后可重新开启。"
         case "tun_permission": return "macOS 未允许本次网络设置更改。请重新开启 TUN 并完成系统授权。"
-        case "tun_identity": return "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「修复服务…」重新关联。"
+        case "tun_identity": return "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「更新服务…」重新同步。"
+        case "tun_outdated": return "已安装的后台网络服务版本过旧，与当前 Lanvia 协议不兼容。请点「更新服务…」同步更新。"
         case "tun_service_down": return "已登记的后台网络服务没有响应，会影响 TUN 与系统代理免密切换。可稍后重试或点「修复服务…」。"
         case "tun_service_busy": return "网络服务仍被另一个 Lanvia 会话使用。请等原会话结束后重试。"
         case "tun_unavailable": return "此版本无法使用 TUN 网络组件。请检查应用是否完整。"
@@ -568,21 +569,32 @@ private final class Wire {
             try? input.fileHandleForWriting.write(contentsOf: block)
         }
     }
-    func receive(_ callback: @escaping (Fields) -> Void) {
+    func receive(_ callback: @escaping (Fields) -> Void, onBroken: @escaping () -> Void) {
         let stream = output.fileHandleForReading
         DispatchQueue.global(qos: .userInitiated).async { [self] in
+            var broken = false
             while true {
                 let chunk = stream.availableData
                 if chunk.isEmpty { break }
                 buffer.append(chunk)
                 while let i = buffer.firstIndex(of: 10) {
                     let frame = buffer.prefix(upTo: i)
-                    guard let obj = try? JSONSerialization.jsonObject(with: frame) as? Fields else { return }
+                    guard let obj = try? JSONSerialization.jsonObject(with: frame) as? Fields else {
+                        broken = true
+                        try? stream.close()
+                        break
+                    }
                     callback(obj)
                     buffer.removeSubrange(...i)
                 }
-                if buffer.count > 64 * 1024 * 1024 { try? stream.close(); break }
+                if broken { break }
+                if buffer.count > 64 * 1024 * 1024 {
+                    broken = true
+                    try? stream.close()
+                    break
+                }
             }
+            if broken { onBroken() }
         }
     }
     func finish() {
@@ -617,7 +629,13 @@ final class Core: ObservableObject {
         case staleProxy
         case proxyInterrupted
     }
-    @Published var notice = ""
+    @Published var notice = "" {
+        didSet {
+            if !notice.isEmpty { noticeToken &+= 1 }
+        }
+    }
+    @Published private(set) var noticeToken = 0
+    func dismissNotice() { notice = "" }
     @Published var issue = "" {
         didSet { issueKind = .none }
     }
@@ -680,6 +698,11 @@ final class Core: ObservableObject {
     @Published var loginStatus = "unknown"
     @Published var serviceState = "unknown"
     @Published var serviceNeedsMetadataRefresh = false
+    @Published var leakCheck: Fields = [:]
+    @Published var leakChecking = false
+    @Published var hideLeakIP = false
+    var serviceInspectGeneration = 0
+    var attemptedAutoServiceUpgrade = false
     // 单次会话复用系统网络偏好授权，供未安装系统级后台网络服务时的系统代理兜底路径使用。
     var networkGrant: TunnelGrant?
     private var cachedMaster: String?
@@ -809,11 +832,27 @@ final class Core: ObservableObject {
             residualPort: state.number("sysProxyResidualPort")
         )
     }
+    private var hasActiveManagedTraffic: Bool {
+        // 全部接管通路与本地监听均已关闭时，关窗后台停采遗留的陈旧 active 计数不应阻塞后续自动更新。
+        guard tun || systemProxy || state.bool("sysProxy") || !proxy.isEmpty || isBusy else { return false }
+        return traffic.number("active") > 0
+    }
     var readyToRestart:Bool {
-        ready && wifiPause == nil && !stopping && !draining && !certificateInstalling && completions.isEmpty && !recovery && !needsProxyRecovery &&
+        ready && wifiPause == nil && !stopping && !draining && !certificateInstalling && !networkServiceChanging &&
+        completions.isEmpty && !recovery && !needsProxyRecovery &&
         !isBusy && busyJobs.isEmpty && !tun && !tunChanging && !systemProxy &&
         !proxyChanging && !state.bool("sysProxy") && !state.bool("sysProxyChanging") &&
-        proxyGuard==nil && proxy.isEmpty && traffic.number("active")==0
+        proxyGuard==nil && proxy.isEmpty && !hasActiveManagedTraffic
+    }
+    /// 用户主动点击「立即重启更新」时的安全放行条件：
+    /// 若因旧版不兼容后台服务导致代理恢复态卡住，允许显式重启进入新版自救。
+    var readyToRestartExplicit: Bool {
+        guard ready, wifiPause == nil, !stopping, !draining, !certificateInstalling, !networkServiceChanging,
+              !isBusy, busyJobs.isEmpty, !tun, !tunChanging, !systemProxy,
+              !proxyChanging, !state.bool("sysProxy"), !state.bool("sysProxyChanging"),
+              proxyGuard == nil else { return false }
+        if !needsProxyRecovery { return proxy.isEmpty && !hasActiveManagedTraffic }
+        return serviceOutdated || state.string("sysProxyFailure") == "proxy_unconfirmed"
     }
     var lastError: String { (isBusy || vpnMatchesSelectedProfile) ? Message.vpnFailure(vpn) : "" }
 
@@ -847,12 +886,18 @@ final class Core: ObservableObject {
         }
         do {
             try process.run()
-            wire.receive { [weak self, weak child = process] frame in
+            wire.receive({ [weak self, weak child = process] frame in
                 DispatchQueue.main.async {
                     guard let self, self.process === child else { return }
                     self.receive(frame)
                 }
-            }
+            }, onBroken: { [weak self, weak child = process] in
+                DispatchQueue.main.async {
+                    guard let self, let child, self.process === child else { return }
+                    if child.isRunning { child.terminate() }
+                    else { self.ended() }
+                }
+            })
         } catch { launchFailed() }
     }
     private func launchFailed() {
@@ -880,7 +925,11 @@ final class Core: ObservableObject {
         }
         samples.removeAll()
         traffic = [:]
+        let pendingCompletions = completions
         completions.removeAll()
+        for handler in pendingCompletions.values {
+            handler(["error": "core"])
+        }
         requestingTunnel = false
         tunnelStep = ""
         networkServiceChanging = false
@@ -1078,7 +1127,6 @@ final class Core: ObservableObject {
             if first {
                 if needsProxyRecovery && !nextServiceRecovery { setIssue(proxyRecoveryMessage, kind: .proxyRecovery) }
                 if f.bool("recovered") { issue = Message.text("review_recovery") }
-                inspectService(probeHealth: true)
                 firstState?()
                 if wifiPause?.phase == .starting { restoreAfterWiFi() }
             }
@@ -1108,7 +1156,7 @@ final class Core: ObservableObject {
             // 验证码输入、重发、后台服务健康探测及系统代理自动降级类错误由各自回调处理，不覆盖主窗口全局错误条。
             let op = f.string("op")
             if op == "initialize", !f.string("error").isEmpty, wifiPause?.phase == .starting { wire.finish() }
-            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" && op != "wifiCheck" {
+            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" && op != "serviceUpgrade" && op != "wifiCheck" {
                 issue = Message.text(f.string("error"))
             }
             let handler = completions.removeValue(forKey:f.string("ticket"))

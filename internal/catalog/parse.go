@@ -306,11 +306,21 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 			if v.Value != "false" && v.Value != "true" {
 				return node, false
 			}
-		case "tfo", "mptcp", "udp-over-tcp", "aead", "xudp", "global-padding", "authenticated-length":
+		case "tfo", "mptcp", "aead", "xudp", "global-padding", "authenticated-length":
 			if v.Value != "" && v.Value != "false" && v.Value != "true" {
 				return node, false
 			}
-		case "client-fingerprint", "ip-version", "packet-encoding", "interface-name", "routing-mark", "dialer-proxy", "udp-over-tcp-version":
+		case "udp-over-tcp":
+			// 尚未实现 UDP-over-TCP 封装：仅放行未启用项，显式启用时拒绝导入避免静默降级。
+			if v.Value != "" && v.Value != "false" {
+				return node, false
+			}
+		case "dialer-proxy":
+			// 尚未实现链式跳板代理：显式指定前置代理时拒绝导入，防止静默退化为单跳直连暴露出口 IP。
+			if v.Value != "" {
+				return node, false
+			}
+		case "client-fingerprint", "ip-version", "packet-encoding", "interface-name", "routing-mark", "udp-over-tcp-version":
 			if len(v.Value) > 128 {
 				return node, false
 			}

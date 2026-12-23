@@ -35,27 +35,74 @@ struct WiFiPauseView: View {
     @EnvironmentObject var core: Core
     let pause: WiFiPause
     var body: some View {
-        VStack(spacing: 12) {
+        let isOffline = pause.problem == .offline
+        VStack(spacing: 14) {
             if pause.phase == .waiting {
-                Image(systemName: "wifi.exclamationmark").font(.largeTitle).foregroundStyle(.secondary)
-                Text(pause.title).font(.headline)
-                Text("Lanvia 已断开，其他应用可能直接联网。请先在系统弹窗或浏览器中完成 Wi-Fi 登录。")
-                    .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
-                if pause.vpn {
-                    Text("企业 VPN 需重新连接。").foregroundStyle(.secondary)
+                IconBadge(
+                    symbol: isOffline ? "wifi.slash" : AppSymbol.wifi,
+                    color: Ink.amber,
+                    size: 46,
+                    iconSize: 20,
+                    cornerRadius: 13,
+                    active: true
+                )
+                VStack(spacing: 5) {
+                    Text(pause.title).font(TypeScale.dialog.font).foregroundStyle(Ink.primary)
+                    Text(isOffline
+                         ? "已暂停网络接管以免影响排查。请检查 Wi-Fi 连接或在网络恢复后点击重试。"
+                         : "已暂停网络接管。请先在系统弹窗或浏览器中完成 Wi-Fi 认证，完成后再恢复接管。")
+                        .font(TypeScale.note.font)
+                        .foregroundStyle(Ink.soft)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if pause.vpn {
+                        Text("恢复后企业 VPN 需重新连接。")
+                            .font(TypeScale.caption.font).foregroundStyle(Ink.soft)
+                    }
                 }
-                Button("打开 Wi-Fi 登录页") { core.openWiFiLogin() }
-                    .buttonStyle(.borderedProminent)
-                Button(pause.resumeTitle) { core.resumeAfterWiFi(restore: true) }
-                    .buttonStyle(.bordered)
-                if pause.tunnel || pause.systemProxy {
-                    Button("保持断开，返回 Lanvia") { core.resumeAfterWiFi(restore: false) }
-                        .buttonStyle(.link)
+                VStack(spacing: 8) {
+                    if isOffline {
+                        Button { core.resumeAfterWiFi(restore: true) } label: {
+                            Text(pause.resumeTitle).frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        HStack(spacing: 8) {
+                            Button { core.openWiFiLogin() } label: {
+                                Text("打开 Wi-Fi 登录页").frame(maxWidth: .infinity)
+                            }
+                            if pause.tunnel || pause.systemProxy {
+                                Button { core.resumeAfterWiFi(restore: false) } label: {
+                                    Text("保持断开返回").frame(maxWidth: .infinity)
+                                }
+                            }
+                        }
+                    } else {
+                        Button { core.openWiFiLogin() } label: {
+                            Text("打开 Wi-Fi 登录页").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PrimaryButtonStyle())
+                        HStack(spacing: 8) {
+                            Button { core.resumeAfterWiFi(restore: true) } label: {
+                                Text(pause.resumeTitle).frame(maxWidth: .infinity)
+                            }
+                            if pause.tunnel || pause.systemProxy {
+                                Button { core.resumeAfterWiFi(restore: false) } label: {
+                                    Text("保持断开返回").frame(maxWidth: .infinity)
+                                }
+                            }
+                        }
+                    }
                 }
+                .padding(.top, 2)
             } else {
                 ProgressView(pause.status + "…")
+                    .padding(.vertical, 24)
             }
-        }.frame(maxWidth: 380).padding()
+        }
+        .frame(maxWidth: 372)
+        .cardSurface(fill: Ink.page, border: Ink.stroke, cornerRadius: 14, padding: 22, elevated: true)
+        .padding()
     }
 }
 
@@ -67,7 +114,7 @@ struct WiFiPauseView: View {
         issueKind == .proxyInterrupted && state.string("sysProxyFailure") == "proxy_interrupted"
     }
     var canPauseForWiFi: Bool {
-        canToggleNetwork && !shuttingDown && !state.bool("sysProxyChanging") && !certificateInstalling
+        canToggleNetwork && !shuttingDown && !state.bool("sysProxyChanging") && !certificateInstalling && !needsProxyRecovery && staleProxyPort == 0
     }
 
     func pauseForWiFi(_ problem: WiFiProblem, hadTunnel: Bool = false) {

@@ -1,5 +1,17 @@
 # Lanvia（岚渡）验收记录
 
+## 0.13.0 发布验收记录
+
+2026-12-23 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书
+
+- **升级机制与后台网络服务同步更新**：新增 `LV_PROTO_REV = 2` 协议代次协商、`launchd` + 二进制 SHA-256 摘要比对以及 `LV_UPGRADE` 五重强验签防降级自更新；通过 `tests/upgrade_check.c` 单元测试（覆盖路径穿越、符号链接拒绝、非有效签名、防降级拦截与原子替换）及 `internal/engine/upgrade_regression_test.go`（覆盖协议版本检测、旧服务不阻塞重启、退场流量刷新、Wi-Fi 并发探测与纯内网 VPN 保护）。同时加固特权安装流程消除用户态临时 plist 提权风险，并改为下载校验就绪后由用户可控重启更新。
+- **全链路安全与可靠性回归**：通过 `tests/proxy_txn.c`（全启用服务持久化与运行态代理残留交叉核查）、`internal/catalog/security_regression_test.go`（拒绝未实现 `dialer-proxy` 与 `udp-over-tcp` 防止静默退化直连）、`internal/forward/direct_happy_test.go`（`NeedsIP` 命中 `DIRECT` 多 IP 回退）、`mac/Core.swift` fd 泄漏与 `Wire.receive` 解码容错及 `cleanupOrphanProcesses` 精确路径校验回归。
+- **主界面出口 IP 与防泄漏检测验证**：新增 Go 全离线协议回环单测 `internal/engine/leakcheck_test.go`（启动本地 TLS Trace、TCP 53 / UDP 53 / DoH 443 DNS、RFC 5389 STUN UDP 与 SOCKS5 TCP+UDP 代理回环服务器，含 `-race` 竞态验证，覆盖仅系统代理 WebRTC 泄漏风险、TUN 全项无泄漏、TCP 53 屏蔽自动回退 DoH 443、DNS 泄漏检出、不支持 UDP 节点防回退、直连模式及并发防重入）以及 Swift 原生 `--offline-routes` 零外联默认态、IPv4/IPv6 隐私打码、国家旗帜本地化、派生过期态与安全复制验证。
+- **全量原生界面、菜单栏与交互验证**：通过 `native-test`、`measure-test`、`offline-routes-test`、`offline-auth-test`、`components-test`、`uninstall-test`、`update-checks`、`update-test`（11 项自动更新与回滚演练）及 88 张全新原生截图与 38 组浅/深色同尺寸零跳动核查（96 组前景背景最低对比度 `4.67∶1`），后台待命核心 CPU `0.0001%`、物理内存 `9.72 MiB`，回环隧道双向各 20 MiB 传输通过。
+- **打包与校验**：`./toolchains/verify test`、`make release-check`、固定证书签名 DMG、7 个公开 Release 附件及 Ed25519 本地与线上 `--online` 验签全部通过。
+
+---
+
 ## 0.12.1 发布验收记录
 
 2026-12-23 · 构建 24 · Apple Silicon / macOS / arm64 · `Lanvia Code Signing` 固定证书

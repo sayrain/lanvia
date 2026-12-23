@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"net"
 	"net/netip"
 	"strings"
@@ -98,8 +97,8 @@ func TestDormantAndActiveRoutesOnOfficeLAN(t *testing.T) {
 				t.Fatal(err)
 			}
 			device := &fixtureDevice{lost: make(chan struct{}), closed: make(chan struct{})}
-			e.requestDevice = func(string, []byte) (capture.Device, error) { return device, nil }
-			c := command{Op: "tun", On: true, Digest: strings.Repeat("a", 40), Authorization: base64.StdEncoding.EncodeToString(make([]byte, 32))}
+			e.requestDevice = func(string) (capture.Device, error) { return device, nil }
+			c := command{Op: "tun", On: true, Digest: strings.Repeat("a", 40)}
 			if _, err := e.handle(c); err != deferred {
 				t.Fatal(err)
 			}

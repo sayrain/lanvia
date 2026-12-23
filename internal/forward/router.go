@@ -341,6 +341,7 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 	}
 	var exitResolvedNode string
 	var exitResolvedIPs []netip.Addr
+	var resolvedIPs []netip.Addr
 	var exitResolvedNoName bool
 	var exitResolvedNoV4 bool
 	var exitResolveFailed bool
@@ -372,6 +373,7 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 		if err == nil && len(ips) > 0 {
 			d.IP = ips[0].Unmap()
 			d.Resolved = true
+			resolvedIPs = ips
 			result = plan.Table.MatchSession(d, link != nil, state.Grants)
 			if trace != nil {
 				trace.IPs = ips
@@ -519,7 +521,10 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 					trace.Method = "lan"
 				}
 			}
-			ips := []netip.Addr{d.IP}
+			ips := resolvedIPs
+			if len(ips) == 0 {
+				ips = []netip.Addr{d.IP}
+			}
 			if !d.Resolved {
 				var e error
 				ips, e = resolve()

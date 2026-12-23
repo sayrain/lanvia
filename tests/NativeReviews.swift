@@ -81,7 +81,7 @@ extension NativeChecks {
         try check(legacy.skipped==7 && legacy.groups.count==7 && legacy.groups[.mode] != nil && legacy.groups[.port] != nil &&
                   SubscriptionReview.Section.local.action==nil && SubscriptionReview.Section.control.action==nil,"historic record, no unsafe action")
         SubscriptionReview.Section.port.open(nav,feed:f)
-        try check(nav.page == .settings && nav.settingsSearch=="系统代理转发端口","port settings link")
+        try check(nav.page == .settings && nav.settingsSearch=="本地代理端口","port settings link")
         SubscriptionReview.Section.dns.open(nav,feed:f)
         try check(nav.editor == .lan,"DNS settings link")
         nav.dismiss()

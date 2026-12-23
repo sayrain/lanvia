@@ -65,7 +65,7 @@ struct SubscriptionReview {
         @MainActor func open(_ nav:Navigation,feed:Fields) {
             switch self {
             case .port,.logs,.tun:
-                nav.settingsSearch=self == .port ? "系统代理转发端口":(self == .logs ? "内存日志条数":"TUN")
+                nav.settingsSearch=self == .port ? "本地代理端口":(self == .logs ? "内存日志条数":"TUN")
                 nav.show(.settings)
             case .mode,.groups,.settings:nav.show(.proxy)
             case .dns:nav.edit(.lan)

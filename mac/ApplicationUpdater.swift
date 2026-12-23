@@ -42,8 +42,12 @@ private final class UpdateHandshake:@unchecked Sendable {
     @Published private(set) var busy=false
     @Published private(set) var enabled:Bool
     @Published private(set) var handingOff=false
+    @Published private(set) var readyVersion=""
+    @Published private(set) var bannerDismissed=false
+    var hasReadyUpdate: Bool { !readyVersion.isEmpty && stage != nil && !handingOff }
     let supported:Bool
     var safe:()->Bool = {false}
+    var safeExplicit:()->Bool = {false}
     var notice:(String)->Void = {_ in}
     var didFinishUpdate:(()->Void)?
     // AppKit spins a nested event loop for terminateLater. Enter it from
@@ -79,10 +83,68 @@ private final class UpdateHandshake:@unchecked Sendable {
         defaults.set(value,forKey:preference)
         if !value {
             cancel()
+            discardStaged()
             status="已关闭启动时检查。仍可手动检查并更新。"
         } else {
-            status="下次打开时将检查、安装并重启。"
+            status="下次打开时将检查更新，就绪后由你确认重启。"
         }
+    }
+    func deferBanner() {
+        bannerDismissed = true
+    }
+    private func discardStaged() {
+        stage?.discard()
+        stage = nil
+        readyVersion = ""
+        bannerDismissed = false
+    }
+    /// 由用户在顶部条、菜单栏或设置页主动点击「立即重启更新」触发平滑交接。
+    func installNow() {
+        #if LANVIA_QA && !LANVIA_UPDATE_TEST
+        return
+        #else
+        guard !closing, !handingOff, let transaction = stage, !readyVersion.isEmpty else { return }
+        guard safe() || safeExplicit() else {
+            notice("请先断开企业 VPN 或关闭正在进行的网络接管操作，再重启更新。")
+            return
+        }
+        guard job == nil else { return }
+        let version = readyVersion
+        busy = true
+        status = "即将更新至 \(version) 并重启…"
+        job = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if !self.handingOff {
+                    self.installer?.cancel()
+                    self.installer = nil
+                    self.busy = false
+                }
+                self.job = nil
+            }
+            do {
+                let child = UpdateHandshake()
+                self.installer = child
+                try await child.prepare(transaction)
+                try Task.checkCancellation()
+                guard self.safe() || self.safeExplicit() else {
+                    child.cancel()
+                    self.installer = nil
+                    self.status = "\(version) 已就绪，可随时重启更新。"
+                    self.notice("有新操作正在进行，已暂缓重启更新。")
+                    return
+                }
+                try child.handoff()
+                self.handingOff = true
+                Self.terminateAfterTurn()
+            } catch {
+                if !Task.isCancelled {
+                    self.status = ((error as? UpdateFailure) ?? .storage).message
+                    self.notice(self.status)
+                }
+            }
+        }
+        #endif
     }
     // Only a new process started by a pending installation should return
     // control to its installer on a definitive failure before the first state.
@@ -128,6 +190,10 @@ private final class UpdateHandshake:@unchecked Sendable {
         return
         #else
         guard supported,!closing,!handingOff,job==nil,manual || enabled else {return}
+        if manual && hasReadyUpdate {
+            // 手动检查时若已有就绪版本，允许继续拉取远端清单确认是否有更新版本。
+            bannerDismissed = false
+        }
         let now=ContinuousClock().now
         if !manual,let lastCheck,lastCheck.duration(to:now) < .seconds(60) {return}
         lastCheck=now
@@ -140,8 +206,7 @@ private final class UpdateHandshake:@unchecked Sendable {
         closing=true
         if !handingOff {
             cancel()
-            stage?.discard()
-            stage=nil
+            discardStaged()
         }
     }
     func cancel(){
@@ -160,12 +225,14 @@ private final class UpdateHandshake:@unchecked Sendable {
         #endif
     }
     private func perform(manual:Bool) async {
+        var keepStaged = false
         defer {
             if !handingOff {
                 installer?.cancel()
                 installer=nil
-                if let stage {stage.discard()}
-                self.stage=nil
+                if !keepStaged {
+                    discardStaged()
+                }
                 busy=false
             }
             job=nil
@@ -183,6 +250,15 @@ private final class UpdateHandshake:@unchecked Sendable {
                 status="上次更新未成功。可手动重试 \(package.version)。"
                 return
             }
+            // 若当前已暂存相同版本，无需重复下载。
+            if readyVersion == package.version, let existing = stage, (try? existing.validateFolder()) != nil {
+                keepStaged = true
+                bannerDismissed = false
+                status = "\(package.version) 已下载校验完成，随时可重启更新。"
+                if manual { notice(status) }
+                return
+            }
+            discardStaged()
             try UpdateStage.checkLocation(location)
             status="正在下载 \(package.version)…"
             let contents=try await fetch(source,package:package)
@@ -193,7 +269,10 @@ private final class UpdateHandshake:@unchecked Sendable {
                 try transaction.stage(contents,manifest:document,source:source,package:package)
             }.value
             stage=transaction
+            readyVersion=package.version
+            bannerDismissed=false
             try Task.checkCancellation()
+            #if LANVIA_UPDATE_TEST
             while true {
                 if !safe() {
                     status="\(package.version) 已就绪。网络连接和编辑操作结束后会自动重启。"
@@ -215,6 +294,12 @@ private final class UpdateHandshake:@unchecked Sendable {
                 Self.terminateAfterTurn()
                 return
             }
+            #else
+            // 正式运行下完成下载与签名校验后不无预警强退，释放检查任务并由用户在顶部条/菜单栏/设置页主动点击「立即重启更新」。
+            keepStaged = true
+            status="\(package.version) 已下载校验完成，随时可重启更新。"
+            if manual { notice(status) }
+            #endif
         } catch {
             if Task.isCancelled {
                 if enabled {status=UpdateFailure.cancelled.message}

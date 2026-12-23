@@ -3,7 +3,6 @@ package engine
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"io"
 	"net"
 	"net/http"
@@ -65,10 +64,10 @@ func TestIndependentIngresses(t *testing.T) {
 			if tc == "commit-failure" {
 				dev.failure = capture.Uplink
 			}
-			e.requestDevice = func(string, []byte) (capture.Device, error) { return dev, nil }
+			e.requestDevice = func(string) (capture.Device, error) { return dev, nil }
 			tunnel := func(on bool) {
 				t.Helper()
-				cmd := command{Op: "tun", On: on, Digest: strings.Repeat("1", 40), Authorization: base64.StdEncoding.EncodeToString(make([]byte, 32))}
+				cmd := command{Op: "tun", On: on, Digest: strings.Repeat("1", 40)}
 				if _, err := e.handle(cmd); (on && err != deferred) || (!on && err != nil) {
 					t.Fatal(err)
 				}

@@ -13,7 +13,7 @@ import (
 // Only fixed destinations on the physical connection. Never follow an
 // intercepted Location, store a cookie or pass the page to the UI.
 func (e *Engine) checkWiFi(c command) (any, error) {
-	if e.doc.Preferences.DisableWiFiCheck || e.sysProxyChanging {
+	if e.doc.Preferences.DisableWiFiCheck || e.sysProxyChanging || e.wifiChecking {
 		return "unknown", nil
 	}
 	dial := e.network.Dial
@@ -23,6 +23,9 @@ func (e *Engine) checkWiFi(c command) (any, error) {
 	if dial == nil {
 		dial = capture.PhysicalDial
 	}
+	vpnState, vpnLink := e.vpn.Snapshot()
+	vpnConnected := vpnLink != nil && vpnState.Phase == "connected"
+	e.wifiChecking = true
 	tag := command{Op: c.Op, Ticket: c.Ticket}
 	go func() {
 		transport := &http.Transport{
@@ -30,7 +33,14 @@ func (e *Engine) checkWiFi(c command) (any, error) {
 			MaxResponseHeaderBytes: 16 << 10,
 		}
 		result := wifiStatus(e.ctx, transport)
-		e.publish(func(e *Engine) { e.reply(tag, nil, result) })
+		// 纯公司内网无公网出口但企业 VPN 已连通时，公网探测超时不代表 Wi-Fi 断网，避免误杀工作中的 VPN。
+		if result == "offline" && vpnConnected {
+			result = "unknown"
+		}
+		e.publish(func(e *Engine) {
+			e.wifiChecking = false
+			e.reply(tag, nil, result)
+		})
 	}()
 	return nil, deferred
 }

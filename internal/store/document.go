@@ -41,7 +41,6 @@ type Preferences struct {
 	ProbeMode        string `json:"probeMode,omitempty"`
 	AutoTakeover     bool   `json:"autoTakeover,omitempty"`
 	DisableWiFiCheck bool   `json:"disableWiFiCheck,omitempty"`
-	ClassicMenu      bool   `json:"classicMenu,omitempty"`
 	PopoverMenu      bool   `json:"popoverMenu,omitempty"`
 	ProxyIPv6        bool   `json:"proxyIPv6,omitempty"`
 }

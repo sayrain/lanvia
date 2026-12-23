@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"net"
 	"net/netip"
 	"strings"
@@ -35,7 +34,7 @@ func TestTUNMovesWithoutRegistration(t *testing.T) {
 			d.lost = make(chan struct{})
 			d.closed = make(chan struct{})
 			attempts := 0
-			e.requestDevice = func(string, []byte) (capture.Device, error) { attempts++; return d, nil }
+			e.requestDevice = func(string) (capture.Device, error) { attempts++; return d, nil }
 			if _, err := e.handle(command{Op: "localRules", Rules: []policy.Rule{{ID: "protected", Kind: "IP-CIDR", Value: "10.21.0.0/16", Target: policy.Enterprise}}}); err != nil {
 				t.Fatal(err)
 			}
@@ -48,7 +47,7 @@ func TestTUNMovesWithoutRegistration(t *testing.T) {
 					t.Fatal("completion missing")
 				}
 			}
-			if _, err := e.handle(command{Op: "tun", On: true, Digest: strings.Repeat("a", 40), Authorization: base64.StdEncoding.EncodeToString(make([]byte, 32))}); err != deferred {
+			if _, err := e.handle(command{Op: "tun", On: true, Digest: strings.Repeat("a", 40)}); err != deferred {
 				t.Fatal(err)
 			}
 			for e.tunChanging {

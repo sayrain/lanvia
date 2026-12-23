@@ -9,7 +9,7 @@
 
 ## 从公开源码构建
 
-v0.9.3 的原有附件保留，后续版本的 GitHub 发布附件不再包含 `lanvia-*-modules.zip`。仅下载项目源码时，先对照同版公开 `SHA256SUMS` 核对 `lanvia-<版本>-source.zip`，解压后进入 `lanvia` 目录。
+GitHub 发布附件不包含离线模块包 `lanvia-*-modules.zip`。仅下载项目源码时，先对照同版公开 `SHA256SUMS` 核对 `lanvia-<版本>-source.zip`，解压后进入 `lanvia` 目录。
 
 ```sh
 make deps

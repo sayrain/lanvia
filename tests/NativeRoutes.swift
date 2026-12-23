@@ -22,6 +22,7 @@ extension NativeChecks {
                     try await checkReviews(c)
                     try await checkStaleProxyCleanAndSettingsEntry(c)
                     try await checkWiFiPause(c)
+                    try await checkUpgradeAndWiFiGuards(c)
                 }
                 try check(!c.tun && c.proxy.isEmpty && !c.systemProxy && !c.state.bool("persistent"),"fixture left isolation")
                 status=0
@@ -66,7 +67,9 @@ extension NativeChecks {
             menu.menuNeedsUpdate(menu.menu)
             let items=menu.menu.items
             try check(!items.contains{$0.title.hasPrefix("默认出口")},"unexpected default override")
-            guard let list=items.first(where:{$0.title.hasPrefix(group+"　")})?.submenu,
+            let overflowItems = items.first(where:{$0.title.hasPrefix("更多策略组")})?.submenu?.items ?? []
+            let allGroupItems = items + overflowItems
+            guard let list=allGroupItems.first(where:{$0.title.hasPrefix(group+"　")})?.submenu,
                   let next=list.items.first(where:{RegionFlag.cleanTitle($0.title)==name}),
                   let previous=list.items.first(where:{RegionFlag.cleanTitle($0.title)==checked}) else {throw Failure.check("menu "+group)}
             try check(previous.state == .on && next.state == .off,"stale menu choice")
@@ -125,9 +128,9 @@ extension NativeChecks {
                   NetworkSetup.tunnelBlocker(.connecting,jobs:false)?.contains("认证")==true &&
                   NetworkSetup.tunnelBlocker(.off,jobs:true)==nil &&
                   NetworkSetup.tunnelBlocker(.off,jobs:false)==nil,"TUN preconditions")
-        try check(menu.menu.item(withTitle:"TUN")?.toolTip==c.tunnelHelp,"TUN menu guidance")
-        try check(NetworkSetup.repairable("tun_identity") && !NetworkSetup.repairable("tun_other_tunnel") && !NetworkSetup.repairable("tun_dns_scope"),"service repair guidance")
-        try check(NetworkSetup.summary("approval").contains("登录项") && NetworkSetup.summary("missing").contains("应用程序"),"service status guidance")
+        try check(menu.menu.item(withTitle:"TUN 接管")?.toolTip==c.tunnelHelp,"TUN menu guidance")
+        try check(NetworkSetup.repairable("tun_identity") && NetworkSetup.repairable("tun_outdated") && !NetworkSetup.repairable("tun_other_tunnel") && !NetworkSetup.repairable("tun_dns_scope"),"service repair guidance")
+        try check(NetworkSetup.summary("absent").contains("管理员授权") && NetworkSetup.summary("missing").contains("应用程序"),"service status guidance")
         // A local numeric exception must not change the subscription's MATCH
         // choice or cause unrelated hostnames to resolve for this rule.
         try select("漏网之鱼","直连","节点选择")
@@ -1055,5 +1058,87 @@ extension NativeChecks {
             c.clearMessages()
             c.staleProxyPort = 0
         }
+    }
+
+    private static func checkUpgradeAndWiFiGuards(_ c: Core) async throws {
+        func stateFrame(recovery: Bool, failure: String) -> Fields {
+            var frame = c.state
+            frame["event"] = "state"
+            frame["proxy"] = ""
+            frame["sysProxy"] = false
+            frame["sysProxyChanging"] = false
+            frame["sysProxyRecovery"] = recovery
+            frame["sysProxyFailure"] = failure
+            frame["sysProxyResidualPort"] = 0
+            return frame
+        }
+        // 1. BUG-04：正在调整后台网络服务期间，readyToRestart 与 readyToRestartExplicit 必须为 false。
+        try check(c.readyToRestart, "idle core should be readyToRestart")
+        c.networkServiceChanging = true
+        try check(!c.readyToRestart && !c.readyToRestartExplicit, "BUG-04: networkServiceChanging must block restart")
+        c.networkServiceChanging = false
+        try check(c.readyToRestart, "clearing networkServiceChanging should restore readyToRestart")
+
+        // 2. BUG-03：全部通路已关闭时，关窗遗留的陈旧 traffic.active > 0 不得永久阻塞自动更新。
+        c.qaReceive(["event": "traffic", "data": ["active": 7, "at": Int(Date().timeIntervalSince1970), "rate": ["up": 0, "down": 0]]])
+        try check(c.readyToRestart, "BUG-03: stale active count with no active transport must not block restart")
+
+        // 3. BUG-02：旧服务不兼容卡在 proxy_unconfirmed 恢复态时，自动重启保守阻塞但允许用户显式重启更新自救。
+        let prevService = c.serviceState
+        let prevTunnelFailure = c.tunnelFailure
+        c.serviceState = "enabled"
+        c.tunnelFailure = "tun_outdated"
+        c.qaReceive(stateFrame(recovery: true, failure: "proxy_unconfirmed"))
+        try check(!c.readyToRestart, "BUG-02: automatic restart should remain conservative during recovery")
+        try check(c.readyToRestartExplicit, "BUG-02: explicit restart must stay unblocked for outdated service recovery")
+
+        // 4. MED-03：代理待恢复或存在残留端口期间，不允许触发 Wi-Fi 暂停。
+        try check(!c.canPauseForWiFi, "MED-03: pending proxy recovery must block Wi-Fi pause")
+        c.qaReceive(stateFrame(recovery: false, failure: ""))
+        c.staleProxyPort = 7891
+        try check(!c.canPauseForWiFi, "MED-03: stale proxy port must block Wi-Fi pause")
+
+        // 清理测试状态
+        c.staleProxyPort = 0
+        c.serviceState = prevService
+        c.tunnelFailure = prevTunnelFailure
+        c.qaReceive(["event": "traffic", "data": ["active": 0, "at": Int(Date().timeIntervalSince1970), "rate": ["up": 0, "down": 0]]])
+        c.clearMessages()
+
+        // 5. 总览页「出口与防泄漏检测」零后台外联、隐私打码、过期状态派生与安全复制验证。
+        try check(c.leakCheck.isEmpty && !c.leakChecking, "leakCheck must stay idle with zero background traffic")
+        try check(LeakCheckFormatter.maskIP("198.51.100.42") == "198.51.•••.42", "IPv4 masking")
+        try check(LeakCheckFormatter.maskIP("2001:db8:85a3::8a2e:370:7334") == "2001:db8:••••:7334", "IPv6 masking")
+        try check(LeakCheckFormatter.maskIP("") == "", "empty IP masking")
+        let jpLabel = LeakCheckFormatter.regionLabel("jp")
+        try check(jpLabel.contains("🇯🇵") && jpLabel.contains("日本"), "region flag + localized name: \(jpLabel)")
+
+        var copiedText = ""
+        struct CaptureClipboard: ClipboardWriter {
+            let onWrite: (String) -> Void
+            func write(_ text: String) -> Bool { onWrite(text); return true }
+        }
+        defer { c.leakCheck = [:]; c.hideLeakIP = false; c.clearMessages() }
+
+        c.leakCheck = [
+            "mode": c.mode,
+            "nodeID": c.leakCheckCurrentNodeID,
+            "tun": c.tun,
+            "systemProxy": c.systemProxy,
+            "proxyIPv6": c.preferences.bool("proxyIPv6"),
+            "exitIP": ["proxyIP": "198.51.100.42", "proxyLoc": "JP", "status": "safe", "label": "代理已隔离"]
+        ]
+        try check(!c.leakCheckStale, "fresh leakCheck snapshot must not be stale")
+        c.hideLeakIP = true
+        c.copyLeakExitIP(using: CaptureClipboard { copiedText = $0 })
+        try check(copiedText == "198.51.100.42", "copy must place raw exit IP into clipboard")
+        try check(c.notice.contains("198.51.•••.42") && !c.notice.contains("198.51.100.42"), "masked notice must not expose full IP")
+
+        // 切换模式或 IPv6 设置后，派生属性 leakCheckStale 自动变 true
+        c.leakCheck["mode"] = c.mode == "rule" ? "global" : "rule"
+        try check(c.leakCheckStale, "mode mismatch must mark leakCheck stale")
+        c.leakCheck["mode"] = c.mode
+        c.leakCheck["proxyIPv6"] = !c.preferences.bool("proxyIPv6")
+        try check(c.leakCheckStale, "IPv6 setting mismatch must mark leakCheck stale")
     }
 }

@@ -32,9 +32,9 @@ struct LANEditor:View {
     }
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
-            EditorHeader(icon:"desktopcomputer",title:"局域网与内网配置",subtitle:"本机独立保存，更换或更新订阅不会改动这些设置。",accent:Ink.soft)
+            EditorHeader(icon:AppSymbol.lan,title:"局域网与内网配置",subtitle:"本机独立保存，更换或更新订阅不会改动这些设置。",accent:Ink.slateFill)
             HStack(spacing:12) {
-                Toggle("启用局域网直连保护",isOn:$enabled).selectStyle()
+                Toggle("启用局域网识别",isOn:$enabled).selectStyle()
                 Spacer()
                 Text("匹配后").font(TypeScale.note.font).foregroundStyle(Ink.soft)
                 Options("局域网出口",$target,[("DIRECT","直连"),("REJECT","阻断")],94).disabled(!enabled)
@@ -83,13 +83,15 @@ struct LANEditor:View {
                 Hint("已停用局域网识别。未由企业 VPN 接管的目标按普通分流规则处理，可能经订阅节点。",true)
             }
             if incomplete {
-                Hint(enabled ? "请补全域名和 DNS 地址，或移除未填完的行。":"请先勾选「启用局域网规则」，补全或移除未填完的专用 DNS。",true)
+                Hint(enabled ? "请补全域名和 DNS 地址，或移除未填完的行。":"请先勾选「启用局域网识别」，补全或移除未填完的专用 DNS。",true)
             }
+            if !core.issue.isEmpty { Hint(core.issue,true) }
             HStack {
                 LinkButton("恢复默认值"){load(core.state.object("lanDefaults"))}
                 Spacer()
+                Button("取消"){nav.dismiss()}.keyboardShortcut(.cancelAction)
+                Button("保存并生效"){save()}.buttonStyle(PrimaryButtonStyle()).keyboardShortcut(.defaultAction).disabled(pending || incomplete)
             }
-            FormEnd("保存并生效",disabled:pending || incomplete) {save()}
         }.formLayout().onAppear {
             core.issue=""
             generation=core.state.number("generation")

@@ -1,7 +1,7 @@
 import AppKit
+import CryptoKit
 import Foundation
 import Security
-import ServiceManagement
 
 /// The authorization is externalized only for the private pipe. No commands,
 /// user names, passwords or paths are sent to the privileged service.
@@ -33,12 +33,19 @@ final class TunnelGrant {
 }
 
 /// 管理标准系统级 LaunchDaemon（/Library/LaunchDaemons + /Library/PrivilegedHelperTools）。
-/// 彻底摆脱 macOS SMAppService BTM 的历史 ad hoc cdhash 缓存死锁，同时保持 root:wheel 0755 不可被非特权用户篡改的安全边界。
+/// root 提权后不经用户可写临时文件，先写入 root 私有 staging 并二次严格代码签名校验，再原子替换加载，根除 TOCTOU。
 enum SystemDaemon {
     enum Outcome: Sendable {
         case succeeded
         case cancelled
         case failed(String)
+    }
+
+    struct Snapshot: Sendable {
+        let filesInstalled: Bool
+        let loaded: Bool
+        let binaryMatches: Bool
+        let needsMetadataRefresh: Bool
     }
 
     static var label: String { Brand.value("LanviaHelper") }
@@ -53,6 +60,10 @@ enum SystemDaemon {
         !path.isEmpty && !path.contains("'") && !path.contains("\n") && !path.contains("\r") && !path.contains("\0")
     }
 
+    private static func validRequirement(_ req: String) -> Bool {
+        !req.isEmpty && !req.contains("'") && !req.contains("\n") && !req.contains("\r") && !req.contains("\0")
+    }
+
     /// 检查系统级 LaunchDaemon 的两个关键文件是否已作为普通文件安装在 /Library。
     static var filesInstalled: Bool {
         let fm = FileManager.default
@@ -63,6 +74,26 @@ enum SystemDaemon {
             }
         }
         return true
+    }
+
+    private static func sha256(of url: URL) -> Data? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_size > 0, st.st_size <= 32 * 1024 * 1024 else {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+        return Data(SHA256.hash(data: data))
+    }
+
+    /// 只读比对 /Library/PrivilegedHelperTools 下已安装的后台服务与当前应用包内组件字节摘要是否一致。
+    static func binaryMatchesBundled(_ bundled: URL? = nil) -> Bool {
+        guard filesInstalled else { return false }
+        guard let src = bundled ?? (try? Component.network.verifiedURL()),
+              let installedHash = sha256(of: helperURL),
+              let bundledHash = sha256(of: src) else {
+            return false
+        }
+        return installedHash == bundledHash
     }
 
     /// 只读检查 launchd system 域中该服务是否已注册加载（零弹窗、不改系统状态）。
@@ -84,7 +115,7 @@ enum SystemDaemon {
         }
     }
 
-    /// 检查已安装的系统级 LaunchDaemon plist 是否缺少 AssociatedBundleIdentifiers（补齐后系统设置「后台 App 活动」才能关联显示 Lanvia 图标）。
+    /// 检查已安装的系统级 LaunchDaemon plist 是否缺少 AssociatedBundleIdentifiers。
     static var needsMetadataRefresh: Bool {
         guard filesInstalled,
               let data = try? Data(contentsOf: plistURL),
@@ -94,20 +125,48 @@ enum SystemDaemon {
         return !associated.contains(Brand.bundleID)
     }
 
-    /// 构造标准系统 LaunchDaemon plist（指向 root:wheel 0755 的 /Library/PrivilegedHelperTools/<label>，并关联主应用 Bundle ID 以正确显示后台图标）。
-    private static func plistData(label: String) throws -> Data {
-        let doc: [String: Any] = [
-            "Label": label,
-            "Program": "/Library/PrivilegedHelperTools/\(label)",
-            "AssociatedBundleIdentifiers": [Brand.bundleID],
-            "MachServices": [label: true],
-            "RunAtLoad": false,
-            "KeepAlive": false
-        ]
-        return try PropertyListSerialization.data(fromPropertyList: doc, format: .xml, options: 0)
+    /// 后台线程一次性采集系统服务只读快照，避免主线程同步阻塞调用 launchctl print。
+    static func readSnapshot(bundled: URL?) -> Snapshot {
+        let installed = filesInstalled
+        guard installed else {
+            return Snapshot(filesInstalled: false, loaded: false, binaryMatches: false, needsMetadataRefresh: false)
+        }
+        let loaded = isLoadedInLaunchd()
+        let matches = binaryMatchesBundled(bundled)
+        let metadata = needsMetadataRefresh
+        return Snapshot(filesInstalled: true, loaded: loaded, binaryMatches: matches, needsMetadataRefresh: metadata)
     }
 
-    /// 通过原生 osascript 管理员授权对话框执行固定 shell 命令，不经过任何外部脚本或字符串插值转义风险。
+    /// 构造纯 ASCII 安全 plist 文本（仅含经严格正则校验的 label 与 bundleID，供 root heredoc 直接落盘，消除用户态临时文件 TOCTOU）。
+    private static func plistXML(label: String, bundleID: String) -> String {
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(label)</string>
+            <key>Program</key>
+            <string>/Library/PrivilegedHelperTools/\(label)</string>
+            <key>AssociatedBundleIdentifiers</key>
+            <array>
+                <string>\(bundleID)</string>
+            </array>
+            <key>MachServices</key>
+            <dict>
+                <key>\(label)</key>
+                <true/>
+            </dict>
+            <key>RunAtLoad</key>
+            <false/>
+            <key>KeepAlive</key>
+            <false/>
+        </dict>
+        </plist>
+        """
+    }
+
+    /// 通过原生 osascript 管理员授权对话框执行固定 shell 命令。
     private static func runPrivileged(_ command: String) -> Outcome {
         let task = Process()
         let errPipe = Pipe()
@@ -140,38 +199,43 @@ enum SystemDaemon {
         }
     }
 
-    /// 将已通过强签名校验的包内 lanvia-network 安装到 /Library/PrivilegedHelperTools 与 /Library/LaunchDaemons 并引导启动。
-    static func install(verifiedBinary: URL) -> Outcome {
+    /// 在 root 上下文先安装二进制至仅 root 可写 staging 并执行 codesign 二次强验签，通过后再原子覆盖并写入 plist、加载 launchd。
+    static func install(verifiedBinary: URL, strictRequirement: String) -> Outcome {
         let serviceLabel = label
-        guard validLabel(serviceLabel), validPath(verifiedBinary.path) else {
-            return .failed("无效的服务标识或组件路径。")
+        let bundleID = Brand.bundleID
+        guard validLabel(serviceLabel), validLabel(bundleID),
+              validPath(verifiedBinary.path), validRequirement(strictRequirement) else {
+            return .failed("无效的服务标识、组件路径或签名约束。")
         }
-        let tempPlist = FileManager.default.temporaryDirectory
-            .resolvingSymlinksInPath()
-            .appendingPathComponent("lanvia-daemon-\(UUID().uuidString).plist")
-        guard validPath(tempPlist.path) else {
-            return .failed("临时路径不可用。")
-        }
-        do {
-            let data = try plistData(label: serviceLabel)
-            try data.write(to: tempPlist, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: tempPlist.path)
-        } catch {
-            try? FileManager.default.removeItem(at: tempPlist)
-            return .failed("无法生成后台服务配置文件。")
-        }
-        defer { try? FileManager.default.removeItem(at: tempPlist) }
 
         let targetBin = "/Library/PrivilegedHelperTools/\(serviceLabel)"
+        let stagingBin = "/Library/PrivilegedHelperTools/\(serviceLabel).install.staging"
         let targetPlist = "/Library/LaunchDaemons/\(serviceLabel).plist"
-        let cmd = [
-            "/bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons",
-            "(/bin/launchctl bootout 'system/\(serviceLabel)' >/dev/null 2>&1 || true)",
-            "/usr/bin/install -m 0755 -o root -g wheel '\(verifiedBinary.path)' '\(targetBin)'",
-            "/usr/bin/install -m 0644 -o root -g wheel '\(tempPlist.path)' '\(targetPlist)'",
-            "/bin/launchctl enable 'system/\(serviceLabel)'",
-            "(/bin/launchctl bootstrap system '\(targetPlist)' || (/bin/sleep 0.5 && /bin/launchctl bootstrap system '\(targetPlist)'))"
-        ].joined(separator: " && ")
+        let stagingPlist = "/Library/LaunchDaemons/\(serviceLabel).plist.staging"
+        let xml = plistXML(label: serviceLabel, bundleID: bundleID)
+
+        let cmd = """
+        set -e
+        /bin/mkdir -p /Library/PrivilegedHelperTools /Library/LaunchDaemons
+        /bin/rm -f '\(stagingBin)' '\(stagingPlist)'
+        /usr/bin/install -m 0700 -o root -g wheel '\(verifiedBinary.path)' '\(stagingBin)'
+        if ! /usr/bin/codesign --verify --strict -R='\(strictRequirement)' '\(stagingBin)' >/dev/null 2>&1; then
+            /bin/rm -f '\(stagingBin)'
+            echo '后台组件二次代码签名校验失败' >&2
+            exit 42
+        fi
+        /bin/chmod 0755 '\(stagingBin)'
+        /bin/cat <<'LANVIA_DAEMON_PLIST_EOF' > '\(stagingPlist)'
+        \(xml)
+        LANVIA_DAEMON_PLIST_EOF
+        /usr/sbin/chown root:wheel '\(stagingPlist)'
+        /bin/chmod 0644 '\(stagingPlist)'
+        (/bin/launchctl bootout 'system/\(serviceLabel)' >/dev/null 2>&1 || true)
+        /bin/mv -f '\(stagingBin)' '\(targetBin)'
+        /bin/mv -f '\(stagingPlist)' '\(targetPlist)'
+        /bin/launchctl enable 'system/\(serviceLabel)'
+        (/bin/launchctl bootstrap system '\(targetPlist)' || (/bin/sleep 0.5 && /bin/launchctl bootstrap system '\(targetPlist)'))
+        """
         return runPrivileged(cmd)
     }
 
@@ -197,17 +261,24 @@ extension Core {
     var tunChanging: Bool { requestingTunnel || state.bool("tunChanging") }
     var tunnelIssue: String { Message.text(tunnelFailure) }
     var tunnelBlocker:String? {NetworkSetup.tunnelBlocker(phase,jobs:!busyJobs.isEmpty)}
-    var tunnelHelp:String {tunnelBlocker ?? "通过虚拟网卡接管 TCP 和 UDP。可与系统代理同时使用，需要安装一次后台网络服务。"}
+    var tunnelHelp:String {tunnelBlocker ?? "通过虚拟网卡接管全部应用 TCP/UDP 流量。可与系统代理独立并行使用。"}
     var tunnelProgress:String {
         if state.bool("tunRefreshing") {return "更新网络中"}
         if !tunnelStep.isEmpty {return tunnelStep}
         return state.bool("tunChanging") ? "启动中":""
     }
+    var serviceOutdated: Bool {
+        serviceState == "enabled" && (tunnelFailure == "tun_outdated" || tunnelFailure == "tun_identity")
+    }
     var serviceSummary:String {
         if canRepairService {
-            return tunnelFailure=="tun_identity"
-                ? "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「修复服务…」更新系统服务。"
-                : "后台网络服务没有响应，会影响 TUN 与系统代理免密切换。可稍后重试或点「修复服务…」。"
+            if tunnelFailure == "tun_outdated" {
+                return "已安装的后台网络服务版本过旧，与当前 Lanvia 协议不兼容。请点「更新服务…」同步更新。"
+            }
+            if tunnelFailure == "tun_identity" {
+                return "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「更新服务…」重新同步。"
+            }
+            return "后台网络服务暂时没有响应，会影响 TUN 与系统代理免密切换。可稍后重试或点「修复服务…」。"
         }
         if serviceState == "enabled" && serviceNeedsMetadataRefresh {
             return "后台网络服务已就绪。点「更新服务信息…」可补齐系统设置「后台 App 活动」中的 Lanvia 图标。"
@@ -233,16 +304,9 @@ extension Core {
         return (try? Component.network.verifiedURL()) != nil
     }
 
-    func openLoginItems() {
-        SMAppService.openSystemSettingsLoginItems()
-    }
-
-    // 主动只读检查后台服务安装状态与 XPC 签名/存活，不修改任何网络或代理配置。
+    // 主动只读检查后台服务安装状态、摘要一致性与 XPC 协议代次，不修改任何网络或代理配置。
     func refreshService() {
         inspectService(probeHealth: true, manual: true)
-        if serviceState != "enabled" {
-            notice = serviceSummary
-        }
     }
 
     // Reuse a single session authorization. The first call prompts; later calls
@@ -256,36 +320,117 @@ extension Core {
         return token
     }
 
+    /// 异步只读探测后台网络服务安装状态、launchd 加载态及二进制摘要匹配性，绝不阻塞主线程 UI。
     func inspectService(probeHealth: Bool = false, manual: Bool = false) {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
         serviceState = "absent"
         serviceNeedsMetadataRefresh = false
         #else
-        let previous = serviceState
-        if SystemDaemon.filesInstalled {
-            if SystemDaemon.isLoadedInLaunchd() {
-                serviceState = "enabled"
-            } else {
-                // 文件已安装但 launchd 未加载（例如被手动 bootout），标记为 enabled + 可修复状态引导一键重拉。
-                serviceState = "enabled"
-                if tunnelFailure.isEmpty { tunnelFailure = "tun_service_down" }
+        serviceInspectGeneration &+= 1
+        let gen = serviceInspectGeneration
+        let bundled = hasBundledService ? (try? Component.network.verifiedURL()) : nil
+        Task.detached(priority: .userInitiated) {
+            let snap = SystemDaemon.readSnapshot(bundled: bundled)
+            await MainActor.run { [weak self] in
+                guard let self, self.serviceInspectGeneration == gen else { return }
+                self.applyServiceSnapshot(snap, hasBundled: bundled != nil, probeHealth: probeHealth, manual: manual)
             }
-            serviceNeedsMetadataRefresh = SystemDaemon.needsMetadataRefresh
-        } else {
-            serviceState = hasBundledService ? "absent" : "missing"
-            serviceNeedsMetadataRefresh = false
-        }
-        if serviceState == "enabled" && ["absent", "approval"].contains(previous) {
-            if issue == NetworkSetup.summary(previous) { issue = "" }
-            notice = "后台网络服务已就绪，TUN 与系统代理均可免密切换。"
-        }
-        if probeHealth && serviceState == "enabled" {
-            probeServiceHealth(manual: manual)
         }
         #endif
     }
 
-    /// 经只读 XPC（LV_IDENTIFY）探测已安装的后台网络服务是否在线且与当前应用版本证书签名一致。
+    private func applyServiceSnapshot(_ snap: SystemDaemon.Snapshot, hasBundled: Bool, probeHealth: Bool, manual: Bool) {
+        let previous = serviceState
+        if snap.filesInstalled {
+            serviceState = "enabled"
+            serviceNeedsMetadataRefresh = snap.needsMetadataRefresh
+            if !snap.loaded {
+                if tunnelFailure.isEmpty || tunnelFailure == "tun_outdated" {
+                    tunnelFailure = "tun_service_down"
+                }
+            } else if !snap.binaryMatches {
+                tunnelFailure = "tun_outdated"
+            } else if tunnelFailure == "tun_service_down" {
+                clearTunnelFailure()
+            }
+        } else {
+            serviceState = hasBundled ? "absent" : "missing"
+            serviceNeedsMetadataRefresh = false
+            if NetworkSetup.repairable(tunnelFailure) {
+                clearTunnelFailure()
+            }
+        }
+
+        // 仅在文件已安装、launchd 已加载且二进制摘要与包内一致时才允许提示「已就绪」。
+        let healthyLocally = snap.filesInstalled && snap.loaded && snap.binaryMatches && !NetworkSetup.repairable(tunnelFailure)
+        if healthyLocally && previous == "absent" {
+            if issue == NetworkSetup.summary(previous) { issue = "" }
+            notice = "后台网络服务已就绪，TUN 与系统代理均可免密切换。"
+        }
+
+        if serviceState == "enabled" && !snap.binaryMatches && snap.loaded {
+            // 新版主程序首次发现已安装服务字节不一致：优先静默走受控五重验签自更新（0.13.0+ 支持），
+            // 旧版服务不认识 LV_UPGRADE 时优雅保持 tun_outdated 并引导一键授权更新。
+            if !attemptedAutoServiceUpgrade && !manual {
+                attemptSilentServiceUpgrade()
+                updated?()
+                return
+            }
+            if manual {
+                issue = serviceSummary
+            }
+            updated?()
+            return
+        }
+
+        if probeHealth && serviceState == "enabled" {
+            probeServiceHealth(manual: manual)
+        } else if manual {
+            if serviceState != "enabled" {
+                notice = serviceSummary
+            } else if canRepairService {
+                issue = serviceSummary
+            } else {
+                notice = serviceSummary
+            }
+        }
+        updated?()
+    }
+
+    /// 尝试经已安装的 0.13.0+ 后台网络服务执行受控五重强验签防降级自更新（零密码弹窗）。
+    /// 若运行中服务为 0.12.x 旧版或校验不适用，静默回退至 tun_outdated 引导用户点「更新服务…」。
+    private func attemptSilentServiceUpgrade() {
+        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        guard ready, serviceState == "enabled", !networkServiceChanging, !tun, !tunChanging,
+              !state.bool("sysProxy"), !proxyChanging, !needsProxyRecovery else { return }
+        guard (try? Component.network.verifiedURL()) != nil else { return }
+        attemptedAutoServiceUpgrade = true
+        networkServiceChanging = true
+        send("serviceUpgrade", ["digest": Component.network.digest]) { [weak self] reply in
+            guard let self else { return }
+            self.networkServiceChanging = false
+            let code = reply.string("error")
+            if code.isEmpty {
+                // 自更新已原子替换并令旧进程退场，稍等 launchd 按需切至新版后再做一次完整健康核验。
+                self.clearTunnelFailure()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self else { return }
+                    self.notice = "后台网络服务已自动同步更新。"
+                    self.inspectService(probeHealth: true, manual: false)
+                }
+            } else {
+                // 旧版服务不支持 LV_UPGRADE 或未启用证书签名：保持明确 tun_outdated 状态，绝不伪报就绪。
+                self.tunnelFailure = "tun_outdated"
+                if self.issue.isEmpty {
+                    self.issue = Message.text("tun_outdated")
+                }
+                self.updated?()
+            }
+        }
+        #endif
+    }
+
+    /// 经只读 XPC（LV_IDENTIFY）探测已安装的后台网络服务是否在线、签名匹配且协议代次兼容。
     func probeServiceHealth(manual: Bool = false) {
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         guard ready, serviceState == "enabled", !networkServiceChanging, !tunChanging, !proxyChanging else {
@@ -311,9 +456,11 @@ extension Core {
                 if manual { self.notice = self.serviceSummary }
             } else if NetworkSetup.repairable(code) {
                 self.tunnelFailure = code
-                if self.issue.isEmpty || manual || self.issue == Message.text("tun_identity") || self.issue == Message.text("tun_service_down") {
+                if self.issue.isEmpty || manual || NetworkSetup.repairable(self.tunnelFailure) {
                     self.issue = Message.text(code)
                 }
+            } else if code == "tun_service_busy" {
+                if manual { self.notice = Message.text(code) }
             } else if manual {
                 self.notice = self.serviceSummary
             }
@@ -322,38 +469,47 @@ extension Core {
         #endif
     }
 
-    /// 自动更新重启站稳后仅执行只读健康探测，绝不擅自卸载已安装的后台服务。
+    /// 自动更新重启站稳后执行只读快照 + 协议代次/摘要检查，必要时静默触发受控自更新。
     func onApplicationUpdated() {
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
+        attemptedAutoServiceUpgrade = false
         inspectService(probeHealth: true)
         #endif
     }
 
-    // 由用户显式确认后安装、修复或移除标准系统级 LaunchDaemon；启动、唤醒或网络切换绝不擅自改动系统服务。
-    func manageNetworkService(register:Bool,repair:Bool=false) {
+    // 由用户显式确认后安装、更新、修复或移除标准系统级 LaunchDaemon；启动、唤醒或网络切换绝不擅自弹窗。
+    func manageNetworkService(register: Bool, repair: Bool = false, onReady: ((Bool) -> Void)? = nil) {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
-        issue=Message.text("tun_unavailable")
+        issue = Message.text("tun_unavailable")
+        onReady?(false)
         #else
-        guard !tunChanging,!tun,!state.bool("sysProxy"),!proxyChanging,!networkServiceChanging else {
-            issue="请先关闭正在使用的 TUN 或系统代理，再调整后台网络服务。"
+        guard !tunChanging, !tun, !state.bool("sysProxy"), !proxyChanging, !networkServiceChanging else {
+            issue = "请先关闭正在使用的 TUN 或系统代理，再调整后台网络服务。"
+            onReady?(false)
             return
         }
-        inspectService()
-        if repair && serviceState != "enabled" {
-            // 若当前未检测到启用态但用户点了修复，也允许直接走全新安装，避免卡在无效状态。
-        }
-        if register && !repair && serviceState == "enabled" && !canRepairService {
+        if register && !repair && serviceState == "enabled" && !canRepairService && !serviceNeedsMetadataRefresh {
             notice = serviceSummary
+            onReady?(true)
             return
         }
         if !register && !SystemDaemon.filesInstalled {
             notice = "后台网络服务尚未安装。"
+            onReady?(false)
             return
         }
         var verifiedBinary: URL?
+        var strictReq = ""
         if register {
-            do { verifiedBinary = try Component.network.verifiedURL() }
-            catch { issue = "网络组件签名校验失败，请重新安装完整的 Lanvia 应用。"; return }
+            do {
+                let url = try Component.network.verifiedURL()
+                strictReq = try Component.network.strictRequirement(for: url)
+                verifiedBinary = url
+            } catch {
+                issue = "网络组件签名校验失败，请重新安装完整的 Lanvia 应用。"
+                onReady?(false)
+                return
+            }
         }
         clearMessages()
         networkServiceChanging = true
@@ -363,7 +519,7 @@ extension Core {
             let outcome: SystemDaemon.Outcome
             if register, let binary = verifiedBinary {
                 outcome = await Task.detached(priority: .userInitiated) {
-                    SystemDaemon.install(verifiedBinary: binary)
+                    SystemDaemon.install(verifiedBinary: binary, strictRequirement: strictReq)
                 }.value
             } else {
                 outcome = await Task.detached(priority: .userInitiated) {
@@ -373,23 +529,32 @@ extension Core {
             switch outcome {
             case .succeeded:
                 clearTunnelFailure()
-                inspectService()
-                if register && serviceState == "enabled" {
+                let bundled = try? Component.network.verifiedURL()
+                let snap = await Task.detached(priority: .userInitiated) {
+                    SystemDaemon.readSnapshot(bundled: bundled)
+                }.value
+                applyServiceSnapshot(snap, hasBundled: bundled != nil, probeHealth: false, manual: false)
+                if register && serviceState == "enabled" && !canRepairService {
                     notice = repair
-                        ? "后台网络服务已更新并重新加载，TUN 与系统代理现已恢复免密切换。"
-                        : "后台网络服务已安装就绪，TUN 与系统代理现已支持免密秒切。"
+                        ? "后台网络服务已同步更新，TUN 与系统代理现已就绪。"
+                        : "后台网络服务已安装就绪，TUN 与系统代理现已支持免密切换。"
                     probeServiceHealth()
+                    onReady?(true)
                 } else if !register {
                     notice = "已移除后台网络服务（你的订阅、规则与 VPN 凭据均已保留）。系统代理仍可独立开启。"
+                    onReady?(true)
                 } else {
                     issue = "服务文件已写入，但 launchd 尚未激活。请点击「重新检查」或重试。"
+                    onReady?(false)
                 }
             case .cancelled:
                 inspectService()
+                onReady?(false)
             case .failed(let detail):
                 inspectService()
                 let action = register ? "安装" : "移除"
                 issue = "未能\(action)后台网络服务（\(detail)）。请确认管理员权限后重试。"
+                onReady?(false)
             }
             updated?()
         }
@@ -407,40 +572,60 @@ extension Core {
         guard enabled != tun else {return}
         if let message=tunnelBlocker {issue=message;return}
         clearMessages()
-        clearTunnelFailure()
-        requestingTunnel=true
         if !enabled {
+            clearTunnelFailure()
+            requestingTunnel=true
             tunnelStep="关闭中"
             send("tun", ["on":false]) { [weak self] _ in self?.finishTunnelRequest() }
             return
         }
+        // 首次开启 TUN 且后台服务未安装或版本过旧时，直接在当前页面弹出原生引导 Sheet，无需跳去设置页再返回。
+        if serviceState == "absent" || serviceOutdated {
+            if let navigation {
+                navigation.edit(.tunSetup)
+            } else {
+                notice = serviceOutdated
+                    ? "后台网络服务版本过旧，请先更新服务后再开启 TUN。"
+                    : "首次开启 TUN 需先安装一次后台网络服务，完成后即可免密秒切。"
+            }
+            onStarted?(false)
+            return
+        }
+        clearTunnelFailure()
+        requestingTunnel=true
         tunnelStep="检查路由"
         send("tunPreflight") { [weak self] reply in
             guard let self,self.requestingTunnel else {return}
             if let code=reply["error"] as? String {
                 if code.hasPrefix("tun_") {self.reportTunnelFailure(code)}
                 self.finishTunnelRequest()
+                onStarted?(false)
                 return
             }
-            self.inspectService()
             guard self.serviceState=="enabled" else {
                 self.finishTunnelRequest()
-                self.notice = self.serviceState == "absent"
-                    ? "首次使用 TUN 请先点击「设置服务…」，输入一次管理员密码完成安装后即可长期免密使用。"
-                    : self.serviceSummary
-                navigation?.settingsSearch="TUN"
-                navigation?.show(.settings)
+                if self.serviceState == "absent", let navigation {
+                    navigation.edit(.tunSetup)
+                } else {
+                    self.notice = self.serviceSummary
+                }
+                onStarted?(false)
                 return
             }
             guard (try? Component.network.verifiedURL()) != nil else {
                 self.finishTunnelRequest()
                 self.issue="Lanvia 网络组件没有通过签名校验。请重新安装完整应用。"
+                onStarted?(false)
                 return
             }
-            // 系统级 LaunchDaemon 已就绪，直接经固定证书强签名 XPC 启动 TUN，无需重复弹出系统授权密码框。
             self.tunnelStep="启动中"
             self.send("tun",["on":true,"digest":Component.network.digest]) { [weak self] r in
-                if let code=r["error"] as? String,code.hasPrefix("tun_"){self?.reportTunnelFailure(code)}
+                if let code=r["error"] as? String,code.hasPrefix("tun_"){
+                    self?.reportTunnelFailure(code)
+                    if code == "tun_outdated", let navigation {
+                        navigation.edit(.tunSetup)
+                    }
+                }
                 self?.finishTunnelRequest()
                 onStarted?(r["error"] == nil)
             }
@@ -455,7 +640,7 @@ extension Core {
 }
 
 enum NetworkSetup {
-    static let connectedHint="VPN 已连接，尚未接管流量。点击开启 TUN 或系统代理即可接管公司与应用流量。"
+    static let connectedHint="VPN 已连接，尚未接管流量。开启 TUN 或系统代理即可接管公司与应用流量。"
     static func tunnelBlocker(_ phase:VPNPhase,jobs:Bool)->String? {
         switch phase {
         case .connecting,.otp:return "企业 VPN 正在认证。请等认证完成后再切换 TUN。"
@@ -464,12 +649,13 @@ enum NetworkSetup {
     }
     static func summary(_ state:String)->String {
         switch state {
-        case "enabled":return "后台网络服务已就绪。TUN 与系统代理均支持免密秒切。"
+        case "enabled":return "后台网络服务已就绪，TUN 与系统代理均支持免密切换。"
         case "absent":return "开启 TUN 需安装一次系统级后台网络服务（需管理员授权一次），安装后 TUN 与系统代理均可免密切换；未安装时系统代理仍可独立开启。"
-        case "approval":return "已提交后台网络服务申请。请到「系统设置 → 通用 → 登录项与扩展」允许 Lanvia 在后台运行。"
         case "missing":return "未找到后台网络服务文件。请从「应用程序」打开完整的 Lanvia。"
-        default:return "暂时无法读取服务状态，请点「重新检查」。"
+        default:return "正在检查后台网络服务状态…"
         }
     }
-    static func repairable(_ code:String)->Bool {["tun_identity","tun_service_down"].contains(code)}
+    static func repairable(_ code:String)->Bool {
+        ["tun_identity","tun_service_down","tun_outdated","tun_unavailable"].contains(code)
+    }
 }

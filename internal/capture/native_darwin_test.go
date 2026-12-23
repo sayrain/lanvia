@@ -47,11 +47,14 @@ func TestNativeReadinessChecks(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{"", "0", strings.Repeat("a", 39) + `" or true`} {
-		if _, e := Request(bad, make([]byte, 32)); e != Permission {
+		if _, e := Request(bad); e != Permission {
 			t.Fatal("invalid digest")
 		}
+		if e := UpgradeService(bad); e != Permission {
+			t.Fatal("invalid digest for upgrade")
+		}
 	}
-	if _, e := Request(strings.Repeat("a", 40), nil); e != Permission {
-		t.Fatal("empty authorization")
+	if _, e := Request(strings.Repeat("a", 40)); e != Permission {
+		t.Fatal("empty bundleID must fail")
 	}
 }

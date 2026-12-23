@@ -1,10 +1,10 @@
 # Lanvia（岚渡）发布前检查
 
-0.12.1（构建 24）是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 修复版。重点核对 Wi-Fi 登录与断网期间的代理释放、保留监听和手动恢复。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.0 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 正式版本，重点升级后台网络服务协议协商与受控自更新机制、修复特权安装 TOCTOU 隐患、消除升级阻塞，并全面精修原生 macOS 界面、菜单栏与统一矢量图标体系。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
 
-## v0.12.1 本地验证
+## v0.13.0 本地验证
 
-- 对照[本机记录](TEST-REPORT.md)检查原生回归测试、应用签名、更新包与安装镜像。
+- 对照[本机记录](TEST-REPORT.md)检查原生回归测试、应用签名、后台自更新安全校验、更新包与安装镜像。
 - 对照[Wi-Fi 现场验收步骤](DEVELOPMENT.md#wi-fi-登录与断网)核实真实认证网络和系统弹窗。隔离测试使用模拟网关，不覆盖实际网卡配置。
 
 ## v0.12.0 已核对的本地项目
@@ -44,5 +44,5 @@
 4. 从最终候选源码重新完成独立构建、测试和实机安装验证。检查版本与变更记录、许可、SBOM、卸载说明、文档链接及回滚方案。正式签名构建须同步更新当前只接受 ad hoc 的测试，改为严格验证指定团队与证书要求，禁止略过校验。
 5. 准备带 Developer ID 的版本时，按最终身份从内到外签署。内核签名变化时重新生成服务端要求和所有组件哈希，再签主包与镜像。核对 Hardened Runtime、最小权限和注册行为。依照 [Apple 公证指引](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)完成公证和票据验证，在干净设备测试实际下载路径。最终封装后重新生成与验证所有散列。
 6. 仅在离线环境使用受保护的私钥生成签名清单。核对更新版本、构建号、最低系统版本、回退防护、更新公钥和恢复路径，不上传密钥。密钥丢失或泄露时停止发布，按[恢复步骤](UPDATES.md)处理。
-7. v0.9.3 之后的版本只在本地完整交付目录保留离线依赖包 `lanvia-*-modules.zip`，禁止上传到 GitHub。保留 v0.9.3 已发布的 8 个附件及原校验值。分别核对[本地离线重建和公开源码构建](DEVELOPMENT.md)，确认公开源码可按 `go.mod`、`go.sum` 获取并校验依赖。
+7. 离线依赖包 `lanvia-*-modules.zip` 仅保留在本地完整交付目录，禁止上传到 GitHub。分别核对[本地离线重建和公开源码构建](DEVELOPMENT.md)，确认公开源码可按 `go.mod`、`go.sum` 获取并校验依赖。
 8. 上传前核对发布说明、标签和[公开附件清单](UPDATES.md#github-发布附件)。只上传 7 个文件。公开 `SHA256SUMS` 必须恰好列出其余 6 个文件，不能混用本地完整交付的校验文件。发布后检查 Latest 入口、签名清单、下载件散列和对应源码。用 `.build/verify-update dist/Lanvia.app --online` 核对实际更新链。

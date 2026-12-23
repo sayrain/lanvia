@@ -7,6 +7,7 @@
 #include "Contract.h"
 
 #define LV_MAX_PROXY_SERVICES 4
+#define LV_MAX_INSPECT_SERVICES 32
 
 typedef struct {
     CFStringRef service;
@@ -65,6 +66,9 @@ typedef struct {
     // 用于区分持久化落盘（SCPreferencesCommitChanges）与已应用生效（SCPreferencesApplyChanges）。
     // 返回非空 *cfgOut 时遵循 Copy 语义，由调用方 CFRelease。
     enum lv_proto_status (*live_proxies_get)(void *ctx, CFDictionaryRef *cfgOut);
+    // 可选：只读枚举 SCPreferences 中所有已启用的网络服务 ID（返回的每项遵循 Retain/Copy 语义，由调用方 CFRelease），
+    // 用于无内存记录核查时覆盖切换网卡后的非主网卡与断网态残留检查。
+    unsigned (*list_services)(void *ctx, void *prefs, CFStringRef out[], unsigned maxCount);
 } lv_sc_ops;
 
 enum lv_restore_one_result {
@@ -496,7 +500,7 @@ static inline enum lv_recover_outcome lv_proxy_txn_inspect_without_record(
     const lv_sc_ops *ops, const CFStringRef services[], unsigned serviceCount, uint16_t expectedPort, uint16_t *residualPortOut
 ) {
     if (residualPortOut) *residualPortOut = 0;
-    if (!ops || serviceCount == 0) return LV_RECOVER_UNCONFIRMED;
+    if (!ops || (serviceCount == 0 && !ops->list_services)) return LV_RECOVER_UNCONFIRMED;
     if (serviceCount > LV_MAX_PROXY_SERVICES) serviceCount = LV_MAX_PROXY_SERVICES;
 
     void *prefs = ops->prefs_create(ops->ctx);
@@ -506,14 +510,40 @@ static inline enum lv_recover_outcome lv_proxy_txn_inspect_without_record(
         return LV_RECOVER_UNCONFIRMED;
     }
 
+    // 合并传入主服务与持久化配置中全部已启用服务，避免切网后漏检非主网卡残留或断网时误报 unconfirmed。
+    CFStringRef targets[LV_MAX_INSPECT_SERVICES] = {0};
+    bool owned[LV_MAX_INSPECT_SERVICES] = {0};
+    unsigned targetCount = 0;
+    for (unsigned i = 0; i < serviceCount && targetCount < LV_MAX_INSPECT_SERVICES; i++) {
+        if (!services[i] || lv_service_in_list(services[i], targets, targetCount)) continue;
+        targets[targetCount] = services[i];
+        owned[targetCount] = false;
+        targetCount++;
+    }
+    if (ops->list_services) {
+        CFStringRef enumerated[LV_MAX_INSPECT_SERVICES] = {0};
+        unsigned listed = ops->list_services(ops->ctx, prefs, enumerated, LV_MAX_INSPECT_SERVICES);
+        if (listed > LV_MAX_INSPECT_SERVICES) listed = LV_MAX_INSPECT_SERVICES;
+        for (unsigned i = 0; i < listed; i++) {
+            if (!enumerated[i]) continue;
+            if (targetCount < LV_MAX_INSPECT_SERVICES && !lv_service_in_list(enumerated[i], targets, targetCount)) {
+                targets[targetCount] = enumerated[i];
+                owned[targetCount] = true;
+                targetCount++;
+            } else {
+                CFRelease(enumerated[i]);
+            }
+        }
+    }
+
     bool sawResidual = false;
     bool sawExternal = false;
     bool sawError = false;
     uint16_t residualPort = 0;
 
-    for (unsigned i = 0; i < serviceCount; i++) {
+    for (unsigned i = 0; i < targetCount; i++) {
         void *proto = NULL;
-        enum lv_proto_status pst = ops->proto_open(ops->ctx, prefs, services[i], &proto, NULL);
+        enum lv_proto_status pst = ops->proto_open(ops->ctx, prefs, targets[i], &proto, NULL);
         if (pst == LV_PROTO_ERROR) {
             sawError = true;
             continue;
@@ -532,6 +562,10 @@ static inline enum lv_recover_outcome lv_proxy_txn_inspect_without_record(
             lv_proxy_inspect_dict(cur, expectedPort, &sawResidual, &residualPort, &sawExternal);
         }
         ops->proto_close(ops->ctx, proto);
+    }
+
+    for (unsigned i = 0; i < targetCount; i++) {
+        if (owned[i] && targets[i]) CFRelease(targets[i]);
     }
 
     ops->prefs_unlock(ops->ctx, prefs);

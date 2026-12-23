@@ -243,6 +243,17 @@ static enum lv_proto_status ops_live_proxies_get(void *ctx, CFDictionaryRef *cfg
     return LV_PROTO_OK;
 }
 
+static unsigned ops_list_services(void *ctx, void *prefs, CFStringRef out[], unsigned maxCount) {
+    (void)prefs;
+    mock_store *m = (mock_store *)ctx;
+    unsigned n = 0;
+    for (unsigned i = 0; i < m->svcCount && n < maxCount; i++) {
+        if (!m->svcs[i].exists || !m->svcs[i].enabled) continue;
+        out[n++] = (CFStringRef)CFRetain(m->svcs[i].id);
+    }
+    return n;
+}
+
 static lv_sc_ops make_ops(mock_store *m) {
     return (lv_sc_ops){
         .ctx = m,
@@ -258,6 +269,7 @@ static lv_sc_ops make_ops(mock_store *m) {
         .proto_get = ops_proto_get,
         .proto_set = ops_proto_set,
         .live_proxies_get = ops_live_proxies_get,
+        .list_services = ops_list_services,
     };
 }
 
@@ -799,6 +811,46 @@ static void test_recover_outcome_matrix_and_restart_residual(void) {
     mock_free(&m);
 }
 
+// MED-02：切网后非主网卡持久化残留不能漏检；断网（无主服务）且全部持久化与运行态均干净时不误报 unconfirmed。
+static void test_non_primary_service_residual_and_offline_clean(void) {
+    mock_store m = {0};
+    m.consoleOK = true;
+    mock_add_svc(&m, CFSTR("SVC-WIFI"), true, NULL);
+    mock_add_svc(&m, CFSTR("SVC-ETH"), true, NULL);
+    lv_sc_ops ops = make_ops(&m);
+    lv_proxy_host_ops host = make_host(&m, &ops);
+
+    // 1. 先在 SVC-ETH 上开启系统代理，再切主网卡为 SVC-WIFI（干净），模拟后台服务重启丢内存记录。
+    const CFStringRef ethOnly[1] = { CFSTR("SVC-ETH") };
+    mock_set_primary(&m, ethOnly, 1);
+    lv_proxy_service svc = {0};
+    assert(lv_proxy_svc_handle_request(&svc, &host, LV_API, LV_PROXY_ENABLE, (void *)0xD1, true, 17910) == LV_OK);
+    assert(lv_proxy_intact(m.svcs[1].committed, 17910));
+
+    // 主网卡切换为干净的 SVC-WIFI，SVC-ETH 仍留有 17910 持久化代理，且服务重启后内存记录清空。
+    const CFStringRef wifiOnly[1] = { CFSTR("SVC-WIFI") };
+    mock_set_primary(&m, wifiOnly, 1);
+    lv_proxy_service restarted = {0};
+    enum lv_recover_outcome outcome = LV_RECOVER_UNCONFIRMED;
+    uint16_t residualPort = 0;
+    assert(lv_proxy_svc_handle_request_detail(&restarted, &host, LV_API, LV_PROXY_RECOVER, (void *)0xD2, true, 17910, &outcome, &residualPort) == LV_OK);
+    assert(outcome == LV_RECOVER_NO_RECORD_RESIDUAL && residualPort == 17910);
+
+    // 2. 清理 SVC-ETH 配置并模拟彻底断网（primaryCount == 0）：必须确认 clean 而非误报 unconfirmed。
+    CFRelease(m.svcs[1].committed); m.svcs[1].committed = NULL;
+    CFRelease(m.svcs[1].draft); m.svcs[1].draft = NULL;
+    CFRelease(m.svcs[1].applied); m.svcs[1].applied = NULL;
+    mock_set_primary(&m, NULL, 0);
+    outcome = LV_RECOVER_UNCONFIRMED;
+    residualPort = 0;
+    assert(lv_proxy_svc_handle_request_detail(&restarted, &host, LV_API, LV_PROXY_RECOVER, (void *)0xD3, true, 17910, &outcome, &residualPort) == LV_OK);
+    assert(outcome == LV_RECOVER_NO_RECORD_CLEAN && residualPort == 0);
+
+    lv_proxy_state_clear(&svc.txn);
+    assert(m.openPrefs == 0 && m.lockedPrefs == 0);
+    mock_free(&m);
+}
+
 int main(void) {
     test_release_faults_preserve_records();
     test_read_failure_preserves_records_vs_deleted_service();
@@ -808,6 +860,7 @@ int main(void) {
     test_service_background_recovery_and_full_lifecycle();
     test_partial_conflict_and_old_restore_failure();
     test_recover_outcome_matrix_and_restart_residual();
+    test_non_primary_service_residual_and_offline_clean();
     printf("Proxy transaction & service integration fault-injection · create/lock/read/set/commit/apply/rollback/migrate/conflict/recovery/notify/outcome passed\n");
     return 0;
 }

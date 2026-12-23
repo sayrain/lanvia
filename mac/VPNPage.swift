@@ -12,13 +12,12 @@ struct VPNPage:View {
     private var connected:Bool {core.phase == .connected}
     var body:some View {
         if core.profiles.isEmpty {
-            EmptyState("lock.shield","添加企业 VPN","按需连接公司网络。外出也能同时访问国内外网与公司内网，支持随时热切 TUN 不掉线。","添加配置…"){nav.edit(.profile)}
+            EmptyState(AppSymbol.vpn,"添加企业 VPN","按需连接公司网络。外出也能同时访问国内外网与公司内网，支持随时热切 TUN 不掉线。","添加配置…"){nav.edit(.profile)}
         } else {
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
                     controls
                     scope
-                    lanSynergyCard
                 }.padding(.bottom,18)
             }
         }
@@ -28,10 +27,14 @@ struct VPNPage:View {
         let bytes=meter.snapshot.object("totals").object("exit:VPN")
         return VStack(alignment:.leading,spacing:14) {
             HStack(spacing:10) {
-                Image(systemName:connected ? "lock.shield.fill":"lock.shield").font(.system(size:20,weight:.semibold))
-                    .foregroundStyle(connected ? Ink.indigo : Ink.soft)
-                    .frame(width:38,height:38)
-                    .background((connected ? Ink.indigo : Ink.soft).opacity(0.13),in:RoundedRectangle(cornerRadius:10,style:.continuous))
+                IconBadge(
+                    symbol: connected ? AppSymbol.vpnActive : AppSymbol.vpn,
+                    color: connected ? Ink.indigo : Ink.soft,
+                    size: 36,
+                    iconSize: 17,
+                    cornerRadius: 10,
+                    active: connected
+                )
                 if core.profiles.count>1 && !core.isBusy {
                     ChoiceMenu("配置",selection:Binding(get:{core.current.id},set:{core.send("current",["id":$0])}),value:core.current.label) {
                         ForEach(core.profiles,id:\.id) {p in Text(p.label).tag(p.id) }
@@ -41,12 +44,10 @@ struct VPNPage:View {
                 }
                 Pill(core.phaseLabel,connected ? Ink.indigo : core.effectivePhase == .off ? Ink.soft : Ink.amber)
                 if core.vpn.bool("test") && core.isBusy {Pill("测试登录",Ink.blue)}
-                if connected {Pill("物理网卡已绑定 · 支持热切 TUN",Ink.teal)}
                 Spacer(minLength:0)
                 if core.phase == .otp {Button("取消"){core.send("disconnect")}}
                 if connected {Button("重新认证…"){nav.signIn(profile,"reconnect")}}
                 if !core.isBusy {
-                    Button("编辑…"){nav.edit(.profile,profile)}
                     Button("测试登录…"){nav.signIn(profile,"test")}
                 }
                 if connected {
@@ -55,9 +56,10 @@ struct VPNPage:View {
                     VPNAction(profile:profile)
                 }
                 Menu {
+                    Button("编辑配置…"){nav.edit(.profile,profile)}.disabled(core.isBusy)
                     Button("输入凭据连接…"){nav.signIn(profile,"manual")}.disabled(core.isBusy)
                     Button("复制配置"){core.send("copyProfile",["id":profile.id])}.disabled(core.isBusy)
-                    Button("编辑或删除…"){nav.edit(.profile,profile)}.disabled(core.isBusy)
+                    Divider()
                     Button("清除已存凭据…"){confirmed=true}.disabled(core.isBusy)
                 } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton).fixedSize().help("更多配置操作")
                     .confirmationDialog("移除此配置已保存的密码或私钥？",isPresented:$confirmed,titleVisibility:.visible) {
@@ -144,25 +146,6 @@ struct VPNPage:View {
         }
         .frame(maxWidth:.infinity,alignment:.leading)
         .cardSurface(fill:Ink.subtle,border:Ink.stroke.opacity(0.7),cornerRadius:9,padding:11,elevated:false)
-    }
-
-    var lanSynergyCard:some View {
-        let lan = core.policy.object("lan")
-        let enabled = lan.bool("enabled")
-        let netCount = lan.strings("networks").count
-        let domCount = lan.strings("domains").count
-        let dnsCount = lan.rows("resolvers").count
-        return HStack(spacing:10) {
-            Image(systemName:"desktopcomputer").font(.system(size:14,weight:.medium)).foregroundStyle(Ink.soft)
-                .frame(width:30,height:30).background(Ink.soft.opacity(0.11),in:RoundedRectangle(cornerRadius:8,style:.continuous))
-            VStack(alignment:.leading,spacing:2) {
-                Text("局域网协同").font(TypeScale.emphasis.font)
-                Text(enabled ? "本地局域网直连已开启（\(netCount) 网段 · \(domCount) 域名 · 专用 DNS \(dnsCount) 条）" : "本地局域网识别已停用")
-                    .font(TypeScale.note.font).foregroundStyle(Ink.soft).lineLimit(1).truncationMode(.middle)
-            }
-            Spacer(minLength:6)
-            LinkButton("调整局域网配置",arrow:true){nav.edit(.lan)}
-        }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:13,elevated:true)
     }
 
     var scope:some View {

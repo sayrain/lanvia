@@ -4,23 +4,30 @@ struct BalanceView:View {
     let feed:Fields
     var body:some View {
         let quota=Quota(feed)
-        VStack(alignment:.leading,spacing:10) {
-            HStack {
+        let nodes=feed.number("nodes")
+        let latestAt=feed.rows("history").first.map { Format.date($0.known("at"), short: true) } ?? ""
+        VStack(alignment:.leading,spacing:9) {
+            VStack(alignment:.leading,spacing:2) {
                 Text(feed.label).help(feed.label).font(TypeScale.emphasis.font).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                Pill("服务商数据",Ink.soft)
+                Text("\(nodes) 个节点" + (latestAt.isEmpty ? "" : " · \(latestAt) 同步"))
+                    .font(TypeScale.caption.font).foregroundStyle(Ink.soft).lineLimit(1)
             }
             if let portion=quota.fraction {
-                HStack(spacing:4) {
-                    Text("剩余").font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                    Text(Format.size(quota.left)).font(TypeScale.emphasis.font).foregroundStyle(quota.warning ? Ink.amber:Ink.primary)
-                    Text("/ "+Format.size(quota.total)).font(TypeScale.note.font).foregroundStyle(Ink.soft)
-                }.lineLimit(1)
                 ProgressView(value:portion).tint(quota.warning ? Ink.amber:Ink.blue)
-            } else {
-                Text("套餐余量暂无数据").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                HStack(spacing:4) {
+                    Text("余 \(Format.size(quota.left)) / \(Format.size(quota.total))")
+                        .font(TypeScale.caption.font.monospacedDigit())
+                        .foregroundStyle(quota.warning ? Ink.amber:Ink.primary)
+                    Spacer(minLength:4)
+                    if let days=quota.days {
+                        Text(days < 1 ? "已到期" : "余 \(days) 天")
+                            .font(TypeScale.caption.font).foregroundStyle(quota.warning ? Ink.amber:Ink.soft)
+                    }
+                }.lineLimit(1)
+            } else if let days=quota.days {
+                Text(days < 1 ? "订阅已到期" : "剩余 \(days) 天")
+                    .font(TypeScale.note.font).foregroundStyle(quota.warning ? Ink.amber:Ink.soft)
             }
-            Text(quota.expiry).font(TypeScale.note.font).foregroundStyle(quota.warning ? Ink.amber:Ink.soft)
         }
     }
 }
@@ -32,10 +39,14 @@ struct Overview:View {
     var body:some View {
         GeometryReader { geometry in
             let compact = geometry.size.height < 620 || geometry.size.width < 760
-            let graphHeight: CGFloat = compact ? 108 : 148
+            let showLeakCard = !core.nodes.isEmpty || core.networkActive || !core.leakCheck.isEmpty
+            let graphHeight: CGFloat = compact ? 96 : (showLeakCard ? 114 : 148)
             ScrollView {
-                VStack(alignment:.leading,spacing:compact ? 12 : 16) {
+                VStack(alignment:.leading,spacing:compact ? 11 : 14) {
                     RouteSummary(compact:compact)
+                    if showLeakCard {
+                        LeakCheckCard(compact:compact)
+                    }
                     HStack(alignment:.top,spacing:14) {
                         VStack(alignment:.leading,spacing:compact ? 8 : 12) {
                             HStack {

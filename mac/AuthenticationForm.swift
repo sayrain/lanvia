@@ -30,6 +30,7 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     /// 仅在一次性验证码/动态口令阶段同步短暂展示字符供 6 格 OTP 视图渲染，提交或重试时立即清零；永不发布登录密码。
     @Published var otpPreview=""
     @Published var freeformCode=false
+    @Published var secretFocused=false
     private let initialUsername:String
     private var prefilledSecret:Bool
     var accept:(()->Void)?
@@ -71,6 +72,12 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
         (field.cell as? NSTextFieldCell)?.sendsActionOnEndEditing=false
     }
     var initial:NSTextField { !isToken && accountLogin && user.stringValue.isEmpty ? user:secret }
+    func controlTextDidBeginEditing(_ obj:Notification) {
+        if (obj.object as? NSTextField) === secret { secretFocused = true }
+    }
+    func controlTextDidEndEditing(_ obj:Notification) {
+        if (obj.object as? NSTextField) === secret { secretFocused = false }
+    }
     func controlTextDidChange(_ obj:Notification) {
         if let view=obj.object as? NSTextField {
             if view===secret {
@@ -188,16 +195,19 @@ struct AuthenticationView:View {
     }
     var body:some View {
         VStack(spacing:16) {
-            // 顶部居中安全盾牌徽章与身份上下文胶囊
+            // 顶部居中安全盾牌徽章与身份上下文胶囊（与全应用 AppSymbol.vpn 严格统一）
             VStack(spacing:8) {
-                Image(systemName:form.isToken ? "key.viewfinder":"lock.shield.fill")
-                    .font(.system(size:22,weight:.semibold))
-                    .foregroundStyle(Ink.indigo)
-                    .frame(width:50,height:50)
-                    .background(Ink.indigo.opacity(0.12),in:RoundedRectangle(cornerRadius:14,style:.continuous))
+                IconBadge(
+                    symbol: form.isToken ? "key.horizontal" : AppSymbol.vpn,
+                    color: Ink.indigo,
+                    size: 48,
+                    iconSize: 21,
+                    cornerRadius: 13,
+                    active: true
+                )
                 Text(title).font(TypeScale.title.font).fixedSize().accessibilityAddTraits(.isHeader)
                 HStack(spacing:6) {
-                    Image(systemName:"building.2").font(.system(size:11,weight:.medium)).foregroundStyle(Ink.soft)
+                    Image(systemName:AppSymbol.vpn).font(.system(size:11,weight:.medium)).foregroundStyle(Ink.indigo)
                     Text(verbatim:contextText).font(TypeScale.caption.font).foregroundStyle(Ink.soft)
                         .lineLimit(1).truncationMode(.middle)
                 }
@@ -257,7 +267,7 @@ struct AuthenticationView:View {
                     .frame(width:AuthMetrics.contentWidth)
 
                     HStack {
-                        Text(form.accountLogin ? "记住密码（本机加密存储）":"记住本机私钥（本机加密存储）")
+                        Text(form.accountLogin ? "记住密码":"记住本机私钥")
                             .font(TypeScale.note.font).foregroundStyle(Ink.primary)
                         Spacer()
                         Toggle("",isOn:$form.remember).labelsHidden().selectStyle()
@@ -309,8 +319,9 @@ struct AuthenticationView:View {
         return HStack(spacing:7) {
             ForEach(0..<6,id:\.self) { idx in
                 let filled = idx < chars.count
-                let active = !form.waiting && idx == min(chars.count, 5) && chars.count < 6
-                let focusedBorder = !form.waiting && idx == min(chars.count, 5)
+                let isFocused = form.secretFocused || form.secret.currentEditor() != nil
+                let active = isFocused && !form.waiting && idx == min(chars.count, 5) && chars.count < 6
+                let focusedBorder = isFocused && !form.waiting && idx == min(chars.count, 5)
                 ZStack {
                     RoundedRectangle(cornerRadius:10,style:.continuous)
                         .fill(filled ? Ink.subtle : Ink.page)
@@ -371,7 +382,7 @@ struct AuthenticationView:View {
                     HStack(spacing:5) {
                         Image(systemName:"exclamationmark.circle.fill").font(.system(size:11)).foregroundStyle(Ink.amber)
                         Text(form.message).font(TypeScale.caption.font).foregroundStyle(Ink.amber)
-                            .multilineTextAlignment(.center).lineLimit(2)
+                            .multilineTextAlignment(.center).fixedSize(horizontal:false,vertical:true)
                     }
                     .padding(.horizontal,10).padding(.vertical,4)
                     .background(Ink.amber.opacity(0.10),in:RoundedRectangle(cornerRadius:7,style:.continuous))

@@ -7,6 +7,7 @@ struct SubscriptionPage:View {
     @ViewState private var search=""
     @ViewState private var removal:Fields=[:]
     @ViewState private var dropTargeted=false
+    @ViewState private var showAllHistory=false
     var shown:[Fields] {core.feeds.filter{$0.includes(search,"name","source")}}
     var current:Fields {shown.first{$0.id==nav.selectedFeed} ?? shown.first ?? [:]}
     private var enabledCount:Int {core.feeds.filter{$0.bool("enabled")}.count}
@@ -112,11 +113,14 @@ struct SubscriptionPage:View {
         return VStack(alignment:.leading,spacing:11) {
             // 顶部：语义图标徽章 + 订阅名/来源 + 状态胶囊/开关
             HStack(alignment:.center,spacing:10) {
-                Image(systemName:remote ? "cloud.fill" : "doc.text.fill")
-                    .font(.system(size:14,weight:.semibold))
-                    .foregroundStyle(enabled ? .white : Ink.soft)
-                    .frame(width:32,height:32)
-                    .background(enabled ? Ink.blueFill : Ink.subtle,in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                IconBadge(
+                    symbol: remote ? AppSymbol.subscription : "doc.text",
+                    color: enabled ? Ink.blue : Ink.soft,
+                    size: 32,
+                    iconSize: 15,
+                    cornerRadius: 9,
+                    active: enabled
+                )
                 VStack(alignment:.leading,spacing:2) {
                     HStack(spacing:5) {
                         Text(f.label).font(TypeScale.emphasis.font).foregroundStyle(Ink.primary).lineLimit(1).truncationMode(.tail)
@@ -331,8 +335,9 @@ struct SubscriptionPage:View {
                 if history.isEmpty {
                     Text("暂无更新记录").font(TypeScale.note.font).foregroundStyle(Ink.soft)
                 } else {
+                    let visibleCount = showAllHistory ? history.count : min(3, history.count)
                     VStack(spacing:0) {
-                        ForEach(history.indices,id:\.self) { i in
+                        ForEach(0..<visibleCount,id:\.self) { i in
                             let h=history[i]
                             let ok=h.string("result")=="ok"
                             HStack(spacing:12) {
@@ -343,8 +348,17 @@ struct SubscriptionPage:View {
                                     .fixedSize(horizontal:false,vertical:true)
                                 Spacer()
                             }.padding(.vertical,6)
-                            if i < history.count - 1 { Hairline().opacity(0.45) }
+                            if i < visibleCount - 1 { Hairline().opacity(0.45) }
                         }
+                    }
+                    if history.count > 3 {
+                        Button { showAllHistory.toggle() } label: {
+                            HStack(spacing: 4) {
+                                Text(showAllHistory ? "收起同步记录" : "展开全部 \(history.count) 条记录")
+                                Image(systemName: showAllHistory ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
+                            }
+                            .font(TypeScale.note.font).foregroundStyle(Ink.blue)
+                        }.buttonStyle(.plain).padding(.top, 2)
                     }
                 }
             }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:12,padding:15,elevated:true)
@@ -382,25 +396,28 @@ struct SubscriptionCompatibility:View {
     var body:some View {
         let report=SubscriptionReview(feed)
         let skipped=report.skipped
-        let warning=skipped>0 || (report.certificate != nil && !report.strict)
-        let title="已导入 \(feed.number("nodes")) 个节点"
+        let hasDroppedContent = report.groups[.nodes] != nil || report.groups[.rules] != nil
+        let hasCertNotice = report.certificate != nil && !report.strict
+        let warning = hasDroppedContent || hasCertNotice
+        let title = hasDroppedContent || hasCertNotice ? "已导入 \(feed.number("nodes")) 个节点" : "导入说明"
         let certificate=report.strict ? "严格验证已开启":(report.count>0 ? "\(report.count) 个节点跳过证书验证":"")
-        let flags=[skipped>0 ? "未采用 \(skipped) 项":"",certificate].filter{!$0.isEmpty}
+        let flags=[skipped>0 ? (hasDroppedContent ? "未采用 \(skipped) 项" : "已自动忽略 \(skipped) 项本机杂项"):"",certificate].filter{!$0.isEmpty}
         let summary=flags.isEmpty ? (warning ? "证书待检查":"已识别设置"):flags.joined(separator:" · ")
+        let accentColor: Color = warning ? Ink.amber : (report.strict ? Ink.teal : Ink.soft)
         VStack(alignment:.leading,spacing:12) {
             Button {expanded.toggle()} label:{
                 HStack(spacing:9) {
-                    Image(systemName:warning ? "exclamationmark.triangle":"checkmark.shield").foregroundStyle(warning ? Ink.amber:Ink.teal)
-                    Text(title).font(TypeScale.emphasis.font)
-                    Text(summary).foregroundStyle(warning ? Ink.amber:Ink.teal)
+                    Image(systemName:warning ? "exclamationmark.triangle":(report.strict ? "checkmark.shield" : "info.circle")).foregroundStyle(accentColor)
+                    Text(title).font(warning ? TypeScale.emphasis.font : TypeScale.note.font).foregroundStyle(warning ? Ink.primary : Ink.soft)
+                    Text(summary).font(TypeScale.note.font).foregroundStyle(warning ? Ink.amber : Ink.soft)
                     Spacer(minLength:8)
-                    Text(expanded ? "收起详情":"检查与处理").font(TypeScale.action.font).foregroundStyle(Ink.blue)
+                    Text(expanded ? "收起":"查看").font(TypeScale.action.font).foregroundStyle(Ink.blue)
                     Image(systemName:expanded ? "chevron.up":"chevron.down")
                         .font(.system(size:11,weight:.medium)).foregroundStyle(Ink.blue)
-                }.padding(.horizontal,12).padding(.vertical,10)
+                }.padding(.horizontal,12).padding(.vertical,warning ? 10 : 8)
                     .frame(maxWidth:.infinity,alignment:.leading)
                     .background(hovering ? Ink.active : (warning ? Ink.amber.opacity(0.08) : Ink.page),in:RoundedRectangle(cornerRadius:10,style:.continuous))
-                    .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(warning ? Ink.amber.opacity(0.45) : Ink.teal.opacity(0.35),lineWidth:1))
+                    .overlay(RoundedRectangle(cornerRadius:10,style:.continuous).strokeBorder(warning ? Ink.amber.opacity(0.42) : Ink.stroke,lineWidth:1))
                     .contentShape(Rectangle())
             }.buttonStyle(.plain).onHover{hovering=$0}
                 .accessibilityIdentifier("subscription-compatibility-toggle")

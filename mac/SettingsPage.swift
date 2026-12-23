@@ -12,7 +12,7 @@ private struct Setting<Content:View>:View {
     }
     var body:some View {
         let filter=nav.settingsSearch.clean
-        if filter.isEmpty || (filter.uppercased()=="TUN" ? title.contains("TUN"):(title+" "+note).localizedCaseInsensitiveContains(filter)) {
+        if filter.isEmpty || (title+" "+note).localizedCaseInsensitiveContains(filter) {
             VStack(spacing:0) {
                 HStack(spacing:20) {
                     VStack(alignment:.leading,spacing:3) {
@@ -33,7 +33,7 @@ private enum Confirmation:String,Identifiable {
     var description:String {
         switch self {
         case .register:return "安装 Lanvia 系统级后台网络服务？首次安装需要管理员授权一次；安装后日常开关 TUN 与系统代理均免密秒切，后续同证书升级也无需重复授权，且不会自动开启接管。"
-        case .repair:return "重新安装并加载当前版本的后台网络服务？将更新系统守护进程并同步系统设置中的应用图标（不会影响你的订阅、规则与 VPN 凭据），完成后 TUN 与系统代理均可免密切换。"
+        case .repair:return "同步更新并重新加载当前版本的后台网络服务？不会影响你的订阅、规则与 VPN 凭据，完成后 TUN 与系统代理均可免密切换。"
         case .unregister:return "移除 Lanvia 的后台网络服务？将停用并删除系统守护进程（不会删除你的配置、订阅或 VPN 凭据）。下次使用 TUN 需重新安装。"
         case .previous:return "回到上一次保存的本机配置？当前配置将成为上一版。"
         case .undo:return "撤销上一次配置修改？流量记录、登录项和已清理的凭据无法撤销。"
@@ -69,12 +69,17 @@ private struct UpdateSettings:View {
                     ProgressView().controlSize(.small)
                     Button("取消"){updates.cancel()}.disabled(updates.handingOff)
                 }
+            } else if updates.hasReadyUpdate {
+                HStack(spacing:8) {
+                    Button("重新检查"){updates.check(manual:true)}.disabled(!updates.supported)
+                    Button("立即重启更新"){updates.installNow()}.buttonStyle(PrimaryButtonStyle())
+                }
             } else {
-                Button("检查并更新"){updates.check(manual:true)}.disabled(!updates.supported)
+                Button("检查更新"){updates.check(manual:true)}.disabled(!updates.supported)
             }
         }
-        Setting("启动时自动更新","打开时从 GitHub 检查应用更新。验证通过后自动安装并重启，有连接或编辑时暂缓。") {
-            Toggle("启动时自动更新",isOn:Binding(get:{updates.enabled},set:{updates.setEnabled($0)}))
+        Setting("启动时自动检查更新","打开时从 GitHub 检查并下载校验新版本，就绪后由你确认重启更新。") {
+            Toggle("启动时自动检查更新",isOn:Binding(get:{updates.enabled},set:{updates.setEnabled($0)}))
                 .labelsHidden().selectStyle().disabled(!updates.supported || updates.handingOff)
         }
     }
@@ -88,12 +93,14 @@ struct SettingsPage:View {
     @ViewState private var stagedKey=""
     @ViewState private var staged=""
     @ViewState private var port=""
+    @ViewState private var customPort=false
+    @ViewState private var showRetentionAdvanced=false
     var prefs:Fields {core.preferences}
     var locked:Bool {core.isBusy || !core.busyJobs.isEmpty || core.tunChanging}
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
             if nav.settingsSearch.clean.isEmpty {
-                healthSummaryStrip
+                actionableBanner
             }
             ScrollView {
                 VStack(alignment:.leading,spacing:16) {
@@ -114,43 +121,58 @@ struct SettingsPage:View {
                 }.padding(.bottom,18)
             }.id(nav.settingsSearch)
         }
-        .onAppear{port=String(prefs.number("port"));inspect();nav.observe(.settings,["section":"stats","period":"today"])}
-        .onChange(of:prefs.number("port")){port=String(prefs.number("port"));nav.unsavedPort=false}
-        .onChange(of:port){nav.unsavedPort=Int(port) != prefs.number("port")}
+        .onAppear{
+            let currentPort = prefs.number("port")
+            customPort = currentPort > 0
+            port = currentPort > 0 ? String(currentPort) : "7890"
+            inspect()
+            nav.observe(.settings,["section":"stats","period":"today"])
+        }
+        .onChange(of:prefs.number("port")){ _, currentPort in
+            customPort = currentPort > 0
+            port = currentPort > 0 ? String(currentPort) : "7890"
+            nav.unsavedPort = false
+        }
+        .onChange(of:port){ _, _ in
+            nav.unsavedPort = customPort && Int(port) != prefs.number("port")
+        }
         .onDisappear{nav.unsavedPort=false}
         .confirmationDialog(prompt == .cleanStale ? core.cleanStaleProxyConfirmationText : (prompt?.description ?? "确认修改？"),isPresented:Binding(get:{prompt != nil},set:{if !$0 {prompt=nil}}),titleVisibility:.visible,presenting:prompt){value in
-            Button(value.action,role:value == .register || value == .repair || value == .proxy || value == .cleanStale ? nil:.destructive){perform(value)}
+            Button(value == .repair && core.serviceOutdated ? "更新服务" : value.action,role:value == .register || value == .repair || value == .proxy || value == .cleanStale ? nil:.destructive){perform(value)}
             Button("取消",role:.cancel){}
         }
     }
-    /// 顶部系统健康就绪状态摘要条：打开设置即刻一眼确认证书、后台服务与加密存储状态。
-    private var healthSummaryStrip:some View {
-        let serviceOK = core.serviceState == "enabled" && !core.canRepairService
-        return HStack(spacing:16) {
-            if CertificateTrust.available {
-                Button { if !core.certificateTrusted { core.installCodeSigningCertificate() } } label: {
-                    healthBadge(ok: core.certificateTrusted, text: core.certificateTrusted ? "签名证书已信任" : "待信任签名证书")
-                }.buttonStyle(.plain)
-            }
-            Button {
-                if !serviceOK {
-                    if core.serviceState == "absent" { prompt = .register }
-                    else if core.canRepairService { prompt = .repair }
-                    else { core.refreshService() }
+    /// 仅在真正存在需要用户介入的系统状态（后台服务需同步更新/修复、或签名证书待信任）时展示醒目引导卡，健康状态下保持页面克制清爽。
+    @ViewBuilder private var actionableBanner:some View {
+        let needsServiceAction = core.canRepairService
+        let needsCertAction = CertificateTrust.available && !core.certificateTrusted
+        if needsServiceAction {
+            HStack(spacing:12) {
+                IconBadge(symbol:AppSymbol.tun,color:Ink.amber,size:34,iconSize:15,cornerRadius:9,active:true)
+                VStack(alignment:.leading,spacing:2) {
+                    Text(core.serviceOutdated ? "后台网络服务需同步更新" : "后台网络服务需修复")
+                        .font(TypeScale.emphasis.font).foregroundStyle(Ink.amber)
+                    Text(core.serviceSummary).font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                        .fixedSize(horizontal:false,vertical:true)
                 }
-            } label: {
-                healthBadge(ok: serviceOK, text: serviceOK ? "后台服务免密就绪" : (core.canRepairService ? "后台服务需修复" : "后台服务未安装"))
-            }.buttonStyle(.plain)
-            healthBadge(ok: true, text: "本机 0600 加密存储")
-            Spacer(minLength:0)
-        }.cardSurface(fill:Ink.page,border:Ink.stroke,cornerRadius:11,padding:12,elevated:true)
-    }
-    private func healthBadge(ok:Bool, text:String)->some View {
-        HStack(spacing:6) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .font(.system(size:13,weight:.medium))
-                .foregroundStyle(ok ? Ink.teal : Ink.amber)
-            Text(text).font(TypeScale.note.font).foregroundStyle(ok ? Ink.primary : Ink.amber)
+                Spacer(minLength:8)
+                Button(core.serviceOutdated ? "更新服务…" : "修复服务…"){ prompt = .repair }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(core.networkServiceChanging || core.tunChanging || core.proxyChanging)
+            }.cardSurface(fill:Ink.amber.opacity(0.06),border:Ink.amber.opacity(0.32),cornerRadius:12,padding:13,elevated:false)
+        } else if needsCertAction {
+            HStack(spacing:12) {
+                IconBadge(symbol:"checkmark.shield",color:Ink.blue,size:34,iconSize:15,cornerRadius:9,active:true)
+                VStack(alignment:.leading,spacing:2) {
+                    Text("安装签名证书以启用后续免密升级").font(TypeScale.emphasis.font).foregroundStyle(Ink.primary)
+                    Text("只需管理员授权一次；安装后版本升级将保持固定应用身份，后台服务可自动同步更新。")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                }
+                Spacer(minLength:8)
+                Button("安装证书…"){ core.installCodeSigningCertificate() }
+                    .buttonStyle(PrimaryButtonStyle())
+                    .disabled(core.certificateInstalling)
+            }.cardSurface(fill:Ink.blue.opacity(0.06),border:Ink.blue.opacity(0.28),cornerRadius:12,padding:13,elevated:false)
         }
     }
     @ViewBuilder private func sectionCard<Content:View>(_ title:String, @ViewBuilder content:()->Content)->some View {
@@ -217,11 +239,11 @@ struct SettingsPage:View {
                 if core.networkServiceChanging {ProgressView().controlSize(.small)}
                 else {
                     switch core.serviceState {
-                    case "absent":Button("设置服务…"){prompt = .register}.buttonStyle(PrimaryButtonStyle())
-                    case "approval":Button("打开登录项与扩展…"){core.openLoginItems()}.buttonStyle(PrimaryButtonStyle())
+                    case "absent":Button("安装服务…"){prompt = .register}.buttonStyle(PrimaryButtonStyle())
                     case "enabled":
-                        if core.canRepairService {Button("修复服务…"){prompt = .repair}.buttonStyle(PrimaryButtonStyle())}
-                        else {
+                        if core.canRepairService {
+                            Button(core.serviceOutdated ? "更新服务…" : "修复服务…"){prompt = .repair}.buttonStyle(PrimaryButtonStyle())
+                        } else {
                             StatusMark("已就绪",Ink.teal)
                             if core.serviceNeedsMetadataRefresh {
                                 Button("更新服务信息…"){prompt = .repair}.disabled(serviceBusy)
@@ -230,12 +252,10 @@ struct SettingsPage:View {
                     default: EmptyView()
                     }
                     LinkButton("重新检查"){core.refreshService()}
-                    if ["enabled","approval"].contains(core.serviceState) {
+                    if core.serviceState == "enabled" {
                         Menu {
-                            if core.serviceState == "enabled" {
-                                Button("重新关联 / 修复服务…"){prompt = .repair}
-                                    .disabled(serviceBusy)
-                            }
+                            Button("同步更新 / 修复服务…"){prompt = .repair}
+                                .disabled(serviceBusy)
                             Button("移除网络服务…",role:.destructive){prompt = .unregister}
                                 .disabled(serviceBusy)
                         } label:{Image(systemName:"ellipsis.circle")}.menuStyle(.borderlessButton)
@@ -264,36 +284,59 @@ struct SettingsPage:View {
                 Text("HTTP 204").tag("url-test")
             }.pickerStyle(.segmented).labelsHidden()
         }
-        Setting("系统代理转发端口","默认 0 优先使用 7890（占用时自动顺延）。可指定 1024–65535。当前"+(core.proxy.isEmpty ? "未监听。":"监听 "+core.proxy+"，下次开启时生效。")){
-            HStack {
-                TextField("0",text:$port).frame(width:84)
-                Button("保存"){
-                    if let n=Int(port), n==0 || (1024...65535).contains(n) {
-                        core.setPreference("port",n){r in
-                            if r["error"]==nil {core.notice="已保存端口，下次开启系统代理时使用。"}
+        Setting("本地代理端口",
+                customPort
+                    ? "自定义固定端口（1024–65535）。当前" + (core.proxy.isEmpty ? "未监听。" : "监听 \(core.proxy)，下次开启生效。")
+                    : "自动分配端口（优先 7890，占用时自动顺延）。当前" + (core.proxy.isEmpty ? "未监听。" : "监听 \(core.proxy)。")) {
+            HStack(spacing:8) {
+                Picker("端口模式", selection: Binding(get: { customPort }, set: { next in
+                    customPort = next
+                    if !next {
+                        nav.unsavedPort = false
+                        if prefs.number("port") != 0 {
+                            core.setPreference("port", 0) { r in
+                                if r["error"] == nil { core.notice = "已切换为自动端口（优先 7890）。" }
+                            }
                         }
-                    } else {core.issue=Message.text("port")}
-                }.disabled(Int(port)==prefs.number("port"))
+                    } else if Int(port) == nil || Int(port) == 0 {
+                        port = "7890"
+                    }
+                })) {
+                    Text("自动 (7890)").tag(false)
+                    Text("自定义").tag(true)
+                }.pickerStyle(.segmented).labelsHidden().frame(width:160)
+                if customPort {
+                    TextField("7890",text:$port).frame(width:72)
+                    Button("保存"){
+                        if let n=Int(port), (1024...65535).contains(n) {
+                            core.setPreference("port",n){r in
+                                if r["error"]==nil {core.notice="已保存固定端口 \(n)，下次开启系统代理时生效。"}
+                            }
+                        } else {core.issue=Message.text("port")}
+                    }.disabled(Int(port)==prefs.number("port"))
+                }
             }
         }
-        Setting("恢复系统代理",
-                core.hasServiceProxyRecovery ? core.proxyRecoveryMessage
-                : core.hasRecovery && !core.systemProxy ? core.proxyRecoveryMessage
-                : core.staleProxyPort > 0 && !core.systemProxy ? "检测到失效的本机代理残留（127.0.0.1:\(core.staleProxyPort)，无人监听）。"
-                : "退出时自动释放并仅恢复 Lanvia 接管的字段。"){
-            if core.hasServiceProxyRecovery {
-                if core.canCleanStaleProxy {
-                    HStack(spacing:8) {
-                        Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canCleanStaleProxy)
-                        Button("重试恢复…"){prompt = .proxy}.disabled(!core.canRetryProxyRecovery)
+        if core.needsProxyRecovery || (core.staleProxyPort > 0 && !core.systemProxy) || !nav.settingsSearch.clean.isEmpty {
+            Setting("恢复系统代理",
+                    core.hasServiceProxyRecovery ? core.proxyRecoveryMessage
+                    : core.hasRecovery && !core.systemProxy ? core.proxyRecoveryMessage
+                    : core.staleProxyPort > 0 && !core.systemProxy ? "检测到失效的本机代理残留（127.0.0.1:\(core.staleProxyPort)，无人监听）。"
+                    : "当前无待恢复记录，退出时会自动还原系统代理。"){
+                if core.hasServiceProxyRecovery {
+                    if core.canCleanStaleProxy {
+                        HStack(spacing:8) {
+                            Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canCleanStaleProxy)
+                            Button("重试恢复…"){prompt = .proxy}.disabled(!core.canRetryProxyRecovery)
+                        }
+                    } else {
+                        Button("重试恢复…"){prompt = .proxy}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canRetryProxyRecovery)
                     }
+                } else if core.staleProxyPort > 0 && !core.hasRecovery && !core.systemProxy {
+                    Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canCleanStaleProxy)
                 } else {
-                    Button("重试恢复…"){prompt = .proxy}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canRetryProxyRecovery)
+                    Button("重试恢复…"){prompt = .proxy}.disabled(core.systemProxy || !core.canRetryProxyRecovery)
                 }
-            } else if core.staleProxyPort > 0 && !core.hasRecovery && !core.systemProxy {
-                Button("清理残留…"){prompt = .cleanStale}.buttonStyle(PrimaryButtonStyle()).disabled(!core.canCleanStaleProxy)
-            } else {
-                Button("重试恢复…"){prompt = .proxy}.disabled(core.systemProxy || !core.canRetryProxyRecovery)
             }
         }
         Setting("公司网络范围","VPN 连接后优先，其余时间遵循规则。历史授权 \(core.state.number("learnedCount")) 条。",divider:false){
@@ -304,23 +347,34 @@ struct SettingsPage:View {
         }
     }
     @ViewBuilder var storage:some View {
+        let retentionSummary = "保留 \(prefs.number("days")) 天 · 预算 \(prefs.number("space")) MB · 日志 \(prefs.number("logs")) 条"
         Setting("保存流量统计","默认存储加密的日汇总及累计值，不保存连接明细。当前使用 "+Format.size(meter.snapshot.number("historySize"))+"。"){
             Toggle("保存历史",isOn:Binding(get:{prefs.bool("history")},set:{if $0 {core.setPreference("history",true)} else {prompt = .history}})).labelsHidden().selectStyle()
         }
         Setting("统计范围","默认保留应用、节点、订阅和出口。缩小范围后会移除对应分项。") {
             Options("统计范围",binding("scope"),[("all","全部维度"),("exits","仅出口和总量"),("summary","仅总量")],162)
         }
+        if nav.settingsSearch.clean.isEmpty {
+            CollapsibleSection("高级与保留设置", summary: retentionSummary, isExpanded: $showRetentionAdvanced) {
+                retentionControls
+            }.padding(.vertical, 8)
+            Hairline().opacity(0.65)
+        } else {
+            retentionControls
+        }
+        Setting("清理流量与日志","同时清除本机累计统计。此操作不可撤销。",divider:false){
+            Button("清除记录…",role:.destructive){prompt = .clear}
+        }
+    }
+    @ViewBuilder private var retentionControls:some View {
         Setting("统计保留时间","默认 31 天。按本地自然日滚动，累计总量单独保存。"){
             numberOptions("days",[1,7,14,31,90,180,366]," 天")
         }
         Setting("统计文件预算","默认 8 MB。达到预算后优先移除早期日期的明细。"){
             numberOptions("space",[1,2,4,8,16,32]," MB")
         }
-        Setting("内存日志条数","默认保留最近 500 条事件摘要，选 0 停止记录。"){
+        Setting("内存日志条数","默认保留最近 500 条事件摘要，选 0 停止记录。",divider:!nav.settingsSearch.clean.isEmpty){
             numberOptions("logs",[0,100,500,1000,2000,5000]," 条")
-        }
-        Setting("清理流量与日志","同时清除本机累计统计。此操作不可撤销。",divider:false){
-            Button("清除记录…",role:.destructive){prompt = .clear}
         }
     }
     @ViewBuilder var backups:some View {

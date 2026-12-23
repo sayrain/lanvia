@@ -15,13 +15,14 @@ int main(void) {
     const char *invalid[]={"", "utun", "eth0", "utun-1", "utun0/foo", "utun55 -a", "utun1\n", "utun333333333333"};
     for(size_t i=0;i<sizeof(invalid)/sizeof(invalid[0]);i++) assert(!lv_interface(invalid[i],"utun"));
     unsigned count=0;
-    for (unsigned v=0; v<3; v++) for(unsigned op=0; op<8; op++)
+    for (unsigned v=0; v<3; v++) for(unsigned op=0; op<=LV_UPGRADE+1; op++)
     for (unsigned state=0;state<3;state++)for (unsigned mask=0;mask<8;mask++) {
         bool owner=mask&1, console=mask&2, granted=mask&4;
         bool want= v==1 && ((op==LV_PREPARE && state==LV_IDLE && console && granted)
             || (op==LV_COMMIT && state==LV_READY && console && owner)
             || (op==LV_RELEASE && state!=LV_IDLE && owner)
             || (op==LV_IDENTIFY && state==LV_IDLE && console)
+            || (op==LV_UPGRADE && state==LV_IDLE && console)
             || (op==LV_REFRESH && state==LV_ACTIVE && console && owner));
         assert((lv_allowed(v,op,state,owner,console,granted)==LV_OK)==want);
         count++;

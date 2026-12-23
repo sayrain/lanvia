@@ -34,11 +34,11 @@ enum Page:String, CaseIterable, Identifiable {
     var icon:String {
         switch self {
         case .overview: return "square.grid.2x2"
-        case .proxy: return "point.3.connected.trianglepath.dotted"
-        case .subscriptions: return "tray"
+        case .proxy: return "globe"
+        case .subscriptions: return "square.stack.3d.up"
         case .vpn: return "lock.shield"
-        case .rules: return "slider.horizontal.3"
-        case .connections: return "arrow.left.arrow.right"
+        case .rules: return "arrow.triangle.branch"
+        case .connections: return "waveform.path.ecg"
         case .stats: return "chart.bar"
         case .logs: return "doc.text.magnifyingglass"
         case .settings: return "gearshape"
@@ -47,7 +47,7 @@ enum Page:String, CaseIterable, Identifiable {
 }
 
 enum Editor:String, Identifiable {
-    case profile, company, lan, feed, subscription, certificates, conflicts, routing, rule, match, diagnostics, backup, restore, shortcuts, subscriptionExport, help
+    case profile, company, lan, feed, subscription, certificates, conflicts, routing, rule, match, diagnostics, backup, restore, shortcuts, subscriptionExport, help, tunSetup
     var id:String { rawValue }
 }
 
@@ -82,6 +82,9 @@ final class Navigation:ObservableObject {
     }
     @Published var selectedFeed = ""
     @Published var selectedGroup = ""
+    @Published var proxyGrid = true
+    @Published var proxyProbeSignal = 0
+    @Published var closeConnectionsPrompt = false
     var pendingNode = ""
     func inspectPolicy(group:String,node:String="") {
         selectedGroup=group

@@ -45,6 +45,10 @@ service-test:
 	.build/physical-test
 	xcrun clang -std=c17 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -fblocks tests/proxy_txn.c -framework CoreFoundation -o .build/proxy-txn-test
 	.build/proxy-txn-test
+	python3 -c 'import plistlib, pathlib; pathlib.Path(".build/upgrade-info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier":"local.lanvia.qa.upgrade","CFBundleVersion":"25","LanviaProtoRev":2}))'
+	xcrun clang -std=c17 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -Wl,-sectcreate,__TEXT,__info_plist,.build/upgrade-info.plist tests/upgrade_check.c -framework CoreFoundation -framework Security -o .build/upgrade-test
+	codesign --force --sign - --timestamp=none --options runtime --identifier local.lanvia.qa.upgrade .build/upgrade-test
+	.build/upgrade-test "$$PWD/.build/upgrade-test" "identifier \"local.lanvia.qa.upgrade\" and cdhash H\"$$(codesign -dvvv .build/upgrade-test 2>&1 | sed -n 's/^CDHash=//p')\"" 'identifier "local.lanvia.qa.upgrade" and cdhash H"0000000000000000000000000000000000000000"'
 	xcrun clang -std=gnu17 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -fblocks -fsyntax-only internal/capture/peer_darwin.c
 	xcrun clang -std=c17 -mmacosx-version-min=15.0 -Wall -Wextra -Werror -fblocks tests/xpc.c -o .build/xpc-test
 	codesign --force --sign - --timestamp=none --options runtime --identifier local.lanvia.qa.xpc .build/xpc-test

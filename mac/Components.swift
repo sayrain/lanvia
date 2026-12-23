@@ -16,6 +16,28 @@ enum Component: String {
         return values?[rawValue] ?? ""
     }
 
+    /// 构造严格代码签名要求：证书签名构建同时锚定证书叶指纹与精确 CDHash，ad hoc 构建锚定精确 CDHash。
+    func strictRequirement(for url: URL) throws -> String {
+        guard digest.utf8.count == 40, digest.allSatisfy({ $0.isHexDigit }) else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else {
+            throw CocoaError(.executableNotLoadable)
+        }
+        var infoCF: CFDictionary?
+        if SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+           let info = infoCF as? [String: Any],
+           let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], !certs.isEmpty {
+            let fp = (Bundle.main.object(forInfoDictionaryKey: "LanviaCodeSigningFingerprint") as? String ?? "").lowercased()
+            guard fp.utf8.count == 40, fp.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
+                throw CocoaError(.executableNotLoadable)
+            }
+            return "identifier \"\(identifier)\" and certificate leaf = H\"\(fp)\" and cdhash H\"\(digest)\""
+        }
+        return "identifier \"\(identifier)\" and cdhash H\"\(digest)\""
+    }
+
     func verifiedURL() throws -> URL {
         let file: String
         switch self {
@@ -29,27 +51,14 @@ enum Component: String {
         guard url.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path,
               !file.contains("/"), !file.isEmpty,
               (try url.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])).isRegularFile == true,
-              url.resolvingSymlinksInPath().path == Bundle.main.bundleURL.resolvingSymlinksInPath().appendingPathComponent(self == .core ? "Contents/MacOS" : "Contents/Helpers").appendingPathComponent(file).path,
-              digest.utf8.count == 40, digest.allSatisfy({$0.isHexDigit}) else { throw CocoaError(.executableNotLoadable) }
-
-        var code: SecStaticCode?
-        var requirement: SecRequirement?
-        var text = "identifier \"\(identifier)\" and cdhash H\"\(digest)\""
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code else {
+              url.resolvingSymlinksInPath().path == Bundle.main.bundleURL.resolvingSymlinksInPath().appendingPathComponent(self == .core ? "Contents/MacOS" : "Contents/Helpers").appendingPathComponent(file).path else {
             throw CocoaError(.executableNotLoadable)
         }
-        // 若子组件为证书签名，同时锚定 Info.plist 中声明的固定叶证书指纹。
-        var infoCF: CFDictionary?
-        if SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
-           let info = infoCF as? [String: Any],
-           let certs = info[kSecCodeInfoCertificates as String] as? [SecCertificate], !certs.isEmpty {
-            let fp = (Bundle.main.object(forInfoDictionaryKey: "LanviaCodeSigningFingerprint") as? String ?? "").lowercased()
-            guard fp.utf8.count == 40, fp.allSatisfy({ $0.isHexDigit && !$0.isUppercase }) else {
-                throw CocoaError(.executableNotLoadable)
-            }
-            text = "identifier \"\(identifier)\" and certificate leaf = H\"\(fp)\" and cdhash H\"\(digest)\""
-        }
-        guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
+        let text = try strictRequirement(for: url)
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
               let requirement, SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess else {
             throw CocoaError(.executableNotLoadable)
         }

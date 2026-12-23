@@ -29,8 +29,8 @@ struct MatchEditor:View {
     }
     var body:some View {
         VStack(alignment:.leading,spacing:15) {
-            EditorHeader(icon:diagnostics ? "stethoscope":"arrow.triangle.branch",title:diagnostics ? "本机网络诊断":"规则匹配测试",
-                         subtitle:"输入目标域名或 IP。预判只查当前规则，不发起 DNS 或网络请求。")
+            EditorHeader(icon:diagnostics ? AppSymbol.diagnostics : AppSymbol.rules,title:diagnostics ? "本机网络诊断":"规则匹配测试",
+                         subtitle:diagnostics ? "自动汇总本机接管、后台服务与四路分流体检；也可在下方测试任意目标。":"输入目标域名或 IP。预判只查当前规则，不发起 DNS 或网络请求。")
             if diagnostics {system}
             HStack {
                 TextField("域名或 IP，不含路径",text:$host)
@@ -58,7 +58,10 @@ struct MatchEditor:View {
         }.formLayout()
         .onAppear{
             core.issue=""
-            core.inspectService()
+            core.inspectService(probeHealth: diagnostics)
+            if diagnostics {
+                checkup = core.state.rows("projections").map { RoutePreview($0, core: core) }
+            }
             if valid {evaluate(false)}
         }
         .onChange(of:[host,process,port,network]){if !busy {sequence+=1;trace=[:];answer=[:]}}
@@ -70,14 +73,16 @@ struct MatchEditor:View {
     var system:some View {
         VStack(alignment:.leading,spacing:8) {
             HStack {
-                GroupTitle("本机状态")
+                GroupTitle("本机四路体检")
                 Spacer()
-                LinkButton("一键四路体检"){
+                LinkButton("刷新体检"){
+                    core.inspectService(probeHealth: true)
                     checkup = core.state.rows("projections").map { RoutePreview($0, core: core) }
                 }
             }
+            KeyValue("后台服务",core.serviceOutdated ? "版本过旧（需同步更新）" : (core.canRepairService ? "需修复" : (core.serviceState == "enabled" ? "已就绪 · 协议兼容" : "未安装")))
             KeyValue("系统代理",core.hasServiceProxyRecovery ? (core.proxy.isEmpty ? "待恢复（监听已停）" : "待恢复 · "+core.proxy) : core.systemProxy ? "已接管 · "+core.proxy : core.hasRecovery ? "上次接管待恢复" : "Lanvia 未接管")
-            KeyValue("TUN",core.tun ? core.state.string("tun")+(core.preferences.bool("proxyIPv6") ? " · IPv4 / IPv6 · Fake-IP":" · 代理固定 IPv4 · Fake-IP"):"未开启 · "+core.serviceSummary)
+            KeyValue("TUN",core.tun ? core.state.string("tun")+(core.preferences.bool("proxyIPv6") ? " · IPv4 / IPv6 · Fake-IP":" · 代理固定 IPv4 · Fake-IP"):"未开启")
             KeyValue("企业 VPN",core.phaseLabel+(core.phase == .connected ? " · DNS "+core.vpn.strings("dns").joined(separator:"、"):""))
             if !checkup.isEmpty {
                 Hairline().padding(.vertical,2)

@@ -53,7 +53,7 @@ func (e *Engine) handle(c command) (any, error) {
 	active, _ := e.vpn.Snapshot()
 	busy := active.Phase == "connected" || active.Phase == "otp" || active.Phase == "connecting"
 	handshaking := active.Phase == "otp" || active.Phase == "connecting"
-	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect", "serviceCheck"}, c.Op) {
+	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect", "serviceCheck", "serviceUpgrade"}, c.Op) {
 		return nil, vpn.Busy
 	}
 	switch c.Op {
@@ -74,6 +74,30 @@ func (e *Engine) handle(c command) (any, error) {
 		check, hash := e.identifyService, c.Digest
 		go func() {
 			err := check(hash)
+			e.publish(func(e *Engine) {
+				if err != nil {
+					code := capture.FailureCode(err)
+					if code != "" {
+						e.reply(tag, errors.New(code), nil)
+						return
+					}
+				}
+				e.reply(tag, err, nil)
+			})
+		}()
+		return nil, deferred
+	case "serviceUpgrade":
+		if e.session != nil || e.sysProxy != nil || e.tunChanging || e.sysProxyChanging || e.hasPendingSysProxyRecovery() {
+			return nil, vpn.Busy
+		}
+		digest, err := hex.DecodeString(c.Digest)
+		if err != nil || len(digest) != 20 {
+			return nil, capture.Permission
+		}
+		tag := command{Op: c.Op, Ticket: c.Ticket}
+		upgrade, hash := e.upgradeService, c.Digest
+		go func() {
+			err := upgrade(hash)
 			e.publish(func(e *Engine) {
 				if err != nil {
 					code := capture.FailureCode(err)
@@ -166,6 +190,7 @@ func (e *Engine) handle(c command) (any, error) {
 			e.proxy.Close()
 			e.proxy = nil
 			e.book.Log("core", "info", "stopped")
+			e.traffic()
 		}
 		if e.proxy != nil {
 			addr, _ := netip.ParseAddrPort(e.proxy.Addr())
@@ -282,6 +307,8 @@ func (e *Engine) handle(c command) (any, error) {
 		return e.stageRestore(preview, false), nil
 	case "diagnose":
 		return e.diagnose(c)
+	case "leakCheck":
+		return nil, e.runLeakCheck(c)
 	case "previewRules":
 		return e.previewRouting(c.Text)
 	case "reviewTLS":
@@ -641,7 +668,7 @@ func (e *Engine) handle(c command) (any, error) {
 			"history": &p.History, "port": &p.Port, "alerts": &p.Alerts,
 			"hideDock": &p.HideDock, "hideMenu": &p.HideMenu, "showRate": &p.ShowRate,
 			"showVPN": &p.ShowVPN, "hotkey": &p.Hotkey, "appearance": &p.Appearance,
-			"probeMode": &p.ProbeMode, "autoTakeover": &p.AutoTakeover, "classicMenu": &p.ClassicMenu,
+			"probeMode": &p.ProbeMode, "autoTakeover": &p.AutoTakeover,
 			"disableWiFiCheck": &p.DisableWiFiCheck,
 			"popoverMenu":      &p.PopoverMenu, "proxyIPv6": &p.ProxyIPv6,
 		}

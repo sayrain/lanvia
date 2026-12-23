@@ -19,12 +19,14 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <libproc.h>
 #include <os/log.h>
 #include "Contract.h"
 #include "Resolver.h"
 #include "PhysicalPath.h"
 #include "ProxyTransaction.h"
 #include "ProxyXPC.h"
+#include "Upgrade.h"
 #include "../internal/capture/routes_darwin.h"
 
 // 仅输出固定摘要与状态码，不向共享临时路径写入诊断数据。
@@ -35,6 +37,18 @@
 #endif
 #ifndef LV_CLIENT_REQ
 #error "The core signature must be pinned at build time."
+#endif
+#ifndef LV_SELF_REQ
+#define LV_SELF_REQ ""
+#endif
+#ifndef LV_CORE_NAME
+#define LV_CORE_NAME "lanvia-core"
+#endif
+#ifndef LV_HELPER_NAME
+#define LV_HELPER_NAME "lanvia-network"
+#endif
+#ifndef LV_HELPER_BUILD
+#define LV_HELPER_BUILD 0
 #endif
 
 #define LV_DNS_KEY CFSTR("State:/Network/Service/" LV_SERVICE "/DNS")
@@ -365,6 +379,23 @@ static enum lv_proto_status sc_live_proxies_get(void *ctx, CFDictionaryRef *cfgO
     else CFRelease(live);
     return LV_PROTO_OK;
 }
+static unsigned sc_list_services(void *ctx, void *prefs, CFStringRef out[], unsigned maxCount) {
+    (void)ctx;
+    if (!prefs || !out || maxCount == 0) return 0;
+    CFArrayRef all = SCNetworkServiceCopyAll((SCPreferencesRef)prefs);
+    if (!all) return 0;
+    unsigned count = 0;
+    CFIndex total = CFArrayGetCount(all);
+    for (CFIndex i = 0; i < total && count < maxCount; i++) {
+        SCNetworkServiceRef svc = (SCNetworkServiceRef)CFArrayGetValueAtIndex(all, i);
+        if (!svc || !SCNetworkServiceGetEnabled(svc)) continue;
+        CFStringRef sid = SCNetworkServiceGetServiceID(svc);
+        if (!sid || CFStringGetLength(sid) == 0 || CFStringGetLength(sid) > 128) continue;
+        out[count++] = (CFStringRef)CFRetain(sid);
+    }
+    CFRelease(all);
+    return count;
+}
 
 static const lv_sc_ops kLiveSC = {
     .ctx = NULL,
@@ -380,6 +411,7 @@ static const lv_sc_ops kLiveSC = {
     .proto_get = sc_proto_get,
     .proto_set = sc_proto_set,
     .live_proxies_get = sc_live_proxies_get,
+    .list_services = sc_list_services,
 };
 
 static unsigned collect_primary_services(SCDynamicStoreRef store, CFStringRef out[LV_MAX_PROXY_SERVICES]) {
@@ -514,6 +546,7 @@ static void serve(xpc_connection_t peer,xpc_object_t request) {
     uint64_t op=xpc_dictionary_get_uint64(request,"op");
     bool console=console_user(peer);
     enum lv_status status;
+    bool exitAfterUpgrade = false;
     if (op==LV_PROXY_ENABLE || op==LV_PROXY_RESTORE || op==LV_PROXY_RECOVER) {
         uint64_t port=xpc_dictionary_get_uint64(request,"port");
         enum lv_recover_outcome outcome = LV_RECOVER_UNCONFIRMED;
@@ -522,10 +555,35 @@ static void serve(xpc_connection_t peer,xpc_object_t request) {
         if (status==LV_OK && (op==LV_PROXY_RESTORE || op==LV_PROXY_RECOVER)) {
             lv_proxy_fill_recover_reply(reply, outcome, residualPort);
         }
+    } else if (op==LV_UPGRADE) {
+        status=lv_allowed(api,op,lease.state,lease.peer==peer,console,false);
+        if (status==LV_OK && !lv_proxy_svc_is_idle(&proxy_lease)) {
+            status=LV_BUSY;
+        }
+        if (status==LV_OK) {
+            char callerPath[PROC_PIDPATHINFO_MAXSIZE] = {0};
+            pid_t pid = xpc_connection_get_pid(peer);
+            if (pid <= 1 || proc_pidpath(pid, callerPath, sizeof(callerPath)) <= 0) {
+                status = LV_PERMISSION;
+            } else {
+                status = lv_upgrade_execute(
+                    callerPath, LV_CORE_NAME, LV_HELPER_NAME,
+                    "/Library/PrivilegedHelperTools/" LV_SERVICE,
+                    LV_SELF_REQ, (uint64_t)LV_HELPER_BUILD, (uint64_t)LV_PROTO_REV
+                );
+                if (status == LV_OK) {
+                    exitAfterUpgrade = true;
+                }
+            }
+        }
     } else {
         // 对端已通过 XPC 内核级代码签名校验与当前控制台用户检查，免除重复密码弹窗。
         bool grant=(op==LV_PREPARE && api==LV_API && lease.state==LV_IDLE && console);
         status=lv_allowed(api,op,lease.state,lease.peer==peer,console,grant);
+        if (op==LV_IDENTIFY && (status==LV_OK || status==LV_BUSY)) {
+            xpc_dictionary_set_uint64(reply,"proto",LV_PROTO_REV);
+            xpc_dictionary_set_uint64(reply,"build",(uint64_t)LV_HELPER_BUILD);
+        }
         if (status==LV_OK) {
             if (op==LV_PREPARE) status=prepare(peer,reply);
             if (op==LV_COMMIT) status=commit();
@@ -540,6 +598,16 @@ static void serve(xpc_connection_t peer,xpc_object_t request) {
     xpc_dictionary_set_uint64(reply,"status",status);
     xpc_connection_send_message(peer,reply);
     xpc_release(reply);
+    if (exitAfterUpgrade) {
+        // 等回复送达后优雅退场，交由 launchd 按需拉起已原子替换的新版后台服务。
+        xpc_connection_send_barrier(peer, ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (lease.state == LV_IDLE && lv_proxy_svc_is_idle(&proxy_lease)) {
+                    exit(0);
+                }
+            });
+        });
+    }
 }
 
 int main(int argc,char **argv) {

@@ -3,6 +3,7 @@
 package capture
 
 /*
+#cgo darwin LDFLAGS: -framework SystemConfiguration -framework CoreFoundation
 #include <stdlib.h>
 #include "peer_darwin.h"
 #include "routes_darwin.h"
@@ -206,11 +207,10 @@ func networkRequirement(label, hash string) string {
 	return `identifier "` + label + `" and cdhash H"` + hash + `"`
 }
 
-// Request 在后台服务已通过 SMAppService 一次性批准后直接经强签名 XPC 申请虚拟网卡。
-// ticket 可为空（免密模式）或为兼容旧调用传入 32 字节授权票据。
-func Request(hash string, ticket []byte) (Device, error) {
+// Request 在后台网络服务就绪后直接经强签名 XPC 申请虚拟网卡，并校验服务端协议代次。
+func Request(hash string) (Device, error) {
 	decoded, e := hex.DecodeString(hash)
-	if e != nil || len(decoded) != 20 || (len(ticket) != 0 && len(ticket) != C.LV_AUTH_BYTES) || build.BundleID == "" {
+	if e != nil || len(decoded) != 20 || build.BundleID == "" {
 		return nil, Permission
 	}
 	local, e := routes(0, Physical{})
@@ -223,13 +223,12 @@ func Request(hash string, ticket []byte) (Device, error) {
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
 	var connection C.lv_link
-	var ticketPtr unsafe.Pointer
-	if len(ticket) == C.LV_AUTH_BYTES {
-		ticketPtr = unsafe.Pointer(&ticket[0])
-	}
-	result := C.lv_open(&connection, service, req, ticketPtr)
-	clear(ticket)
+	var proto C.uint
+	result := C.lv_open(&connection, service, req, &proto)
 	if err := status(result); err != nil {
+		if result == C.LV_UNSUPPORTED && proto < C.LV_PROTO_REV {
+			return nil, serviceOutdated
+		}
 		if err == Lost {
 			return nil, serviceDown
 		}
@@ -440,8 +439,12 @@ func RequestSystemProxy(hash string, port uint16) (SystemProxyLease, error) {
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
 	var link C.lv_proxy_link
-	result := C.lv_proxy_open(&link, service, req, C.uint(port))
+	var proto C.uint
+	result := C.lv_proxy_open(&link, service, req, C.uint(port), &proto)
 	if err := status(result); err != nil {
+		if result == C.LV_UNSUPPORTED && proto < C.LV_PROTO_REV {
+			return nil, serviceOutdated
+		}
 		if err == Lost {
 			return nil, serviceDown
 		}
@@ -489,7 +492,7 @@ func RecoverSystemProxy(hash string, expectedPort uint16) (ProxyRecoverResult, e
 	}, nil
 }
 
-// IdentifyService 只读验证已登记的后台网络服务是否存活且代码签名哈希与当前应用版本一致。
+// IdentifyService 只读验证已登记的后台网络服务是否存活、签名匹配且协议代次兼容。
 // 绝不创建虚拟网卡、不改路由或系统代理，也不触发系统密码弹窗。
 func IdentifyService(hash string) error {
 	decoded, e := hex.DecodeString(hash)
@@ -501,8 +504,16 @@ func IdentifyService(hash string) error {
 	req := C.CString(networkRequirement(label, hash))
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
-	result := C.lv_identify(service, req)
+	var proto C.uint
+	var helperBuild C.uint
+	result := C.lv_identify(service, req, &proto, &helperBuild)
 	if result == C.LV_OK || result == C.LV_BUSY {
+		if proto < C.LV_PROTO_REV {
+			return serviceOutdated
+		}
+		if result == C.LV_BUSY {
+			return leaseBusy
+		}
 		return nil
 	}
 	err := status(result)
@@ -510,6 +521,36 @@ func IdentifyService(hash string) error {
 		return serviceDown
 	}
 	return err
+}
+
+// UpgradeService 请求已支持协议代次 >= 2 的后台网络服务执行五重强验签防降级自更新。
+func UpgradeService(hash string) error {
+	decoded, e := hex.DecodeString(hash)
+	if e != nil || len(decoded) != 20 || build.BundleID == "" {
+		return Permission
+	}
+	label := build.BundleID + ".network"
+	service := C.CString(label)
+	req := C.CString(networkRequirement(label, hash))
+	defer C.free(unsafe.Pointer(service))
+	defer C.free(unsafe.Pointer(req))
+	result := C.lv_upgrade(service, req)
+	err := status(result)
+	if err == Lost {
+		return serviceDown
+	}
+	return err
+}
+
+// InspectLiveSystemProxy 只读检查当前系统运行态代理配置（含 __SCOPED__），用于在旧服务协议不兼容或失联时安全脱困。
+func InspectLiveSystemProxy(expectedPort uint16) ProxyRecoverResult {
+	var outcome C.uint
+	var residualPort C.uint
+	C.lv_inspect_live_proxy(C.uint(expectedPort), &outcome, &residualPort)
+	return ProxyRecoverResult{
+		Outcome:      DecodeRecoverOutcome(uint32(outcome)),
+		ResidualPort: uint16(residualPort),
+	}
 }
 
 // primaryPhysicalIndices 从系统路由表读取默认 IPv4/IPv6 对应的物理网卡索引，用于企业 VPN 预绑定物理出口。

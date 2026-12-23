@@ -27,6 +27,52 @@ enum Ink {
     static let bad=pair(0xa52d37,0xff8b8e)
     static let badFill=pair(0xb92b36,0xc93c46)
 }
+
+/// 全应用唯一语义图标与色系表：侧边栏、总览卡片、业务子页、原生菜单栏、控制中心与弹窗严格一一对齐。
+enum AppSymbol {
+    static let overview = "square.grid.2x2"
+    static let international = "globe"
+    static let domestic = "safari"
+    static let lan = "wifi.router"
+    static let vpn = "lock.shield"
+    static let vpnActive = "lock.shield.fill"
+    static let systemProxy = "network"
+    static let tun = "bolt.shield"
+    static let tunActive = "bolt.shield.fill"
+    static let wifi = "wifi"
+    static let wifiAlert = "wifi.exclamationmark"
+    static let terminal = "terminal"
+    static let subscription = "square.stack.3d.up"
+    static let rules = "arrow.triangle.branch"
+    static let activity = "waveform.path.ecg"
+    static let settings = "gearshape"
+    static let refresh = "arrow.triangle.2.circlepath"
+    static let probe = "bolt"
+    static let diagnostics = "stethoscope"
+}
+
+/// 统一原生 macOS 轻盈图标徽章：通透浅底托 + 极细语义描边 + 居中层次化矢量 SF Symbol，
+/// 彻底取代高饱和实心色块与风格各异的零散图标。
+struct IconBadge: View {
+    let symbol: String
+    var color: Color = Ink.blue
+    var size: CGFloat = 32
+    var iconSize: CGFloat = 15
+    var cornerRadius: CGFloat = 9
+    var active: Bool = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        Image(systemName: symbol)
+            .font(.system(size: iconSize, weight: .semibold))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(color)
+            .frame(width: size, height: size)
+            .background(color.opacity(active ? 0.15 : 0.10), in: shape)
+            .overlay(shape.strokeBorder(color.opacity(active ? 0.30 : 0.16), lineWidth: 0.75).allowsHitTesting(false))
+            .accessibilityHidden(true)
+    }
+}
 struct Hairline:View {
     var body:some View { Rectangle().fill(Ink.stroke).frame(height:1).accessibilityHidden(true) }
 }
@@ -400,67 +446,140 @@ struct Hint:View {
 struct IssueStrip:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
+    @ObservedObject var updates:ApplicationUpdater
     @ViewState private var confirmRepair = false
     @ViewState private var confirmRecover = false
     @ViewState private var confirmCleanStale = false
     var body:some View {
-        let value = core.issue.isEmpty ? core.notice:core.issue
-        let error = !core.issue.isEmpty || value==core.lastProbeWarning
-        let needsRepair = core.canRepairService && (value == core.tunnelIssue || value.contains("修复服务"))
-        let needsProxyRecover = core.needsProxyRecovery && core.issueKind == .proxyRecovery
-        let needsCleanStale = core.staleProxyPort > 0 && !core.systemProxy && core.issueKind == .staleProxy
-        let needsCertTrust = !core.certificateTrusted && CertificateTrust.available && value == core.certificatePromptMessage
-        let inlineTunnel=nav.page == .settings && value==core.tunnelIssue &&
-            (nav.settingsSearch.clean.isEmpty || nav.settingsSearch.clean.uppercased()=="TUN" || nav.settingsSearch.clean.contains("服务") || nav.settingsSearch.clean.contains("系统代理"))
-        if !value.isEmpty && !inlineTunnel {
-            let color = (error || needsRepair) ? Ink.amber : Ink.teal
-            HStack(spacing:8) {
-                Image(systemName:(error || needsRepair) ? "exclamationmark.triangle":(needsCertTrust ? "checkmark.shield" : "checkmark.circle"))
-                Text(value).font(TypeScale.note.font).lineSpacing(2).fixedSize(horizontal:false,vertical:true)
-                Spacer(minLength:4)
-                if core.recovery {
-                    LinkButton("核对范围"){nav.edit(.company)}
-                } else if needsRepair {
-                    Button("修复服务…"){confirmRepair = true}
+        VStack(alignment:.leading,spacing:8) {
+            if updates.hasReadyUpdate && !updates.bannerDismissed {
+                HStack(spacing:9) {
+                    Image(systemName:"arrow.up.circle.fill")
+                        .font(.system(size:14,weight:.semibold))
+                        .foregroundStyle(Ink.blue)
+                    Text("Lanvia \(updates.readyVersion) 已下载校验完成，随时可重启更新（不会中断已保存配置与凭据）。")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.primary)
+                        .lineSpacing(2).fixedSize(horizontal:false,vertical:true)
+                    Spacer(minLength:6)
+                    Button("立即重启更新"){ updates.installNow() }
                         .buttonStyle(PrimaryButtonStyle(compact:true))
-                        .disabled(core.networkServiceChanging || core.tunChanging || core.proxyChanging)
-                } else if needsProxyRecover {
-                    Button("恢复系统代理…"){confirmRecover = true}
-                        .buttonStyle(PrimaryButtonStyle(compact:true))
-                        .disabled(!core.canRetryProxyRecovery)
-                } else if needsCleanStale {
-                    Button("清理代理残留…"){confirmCleanStale = true}
-                        .buttonStyle(PrimaryButtonStyle(compact:true))
-                        .disabled(!core.canCleanStaleProxy)
-                } else if core.issueKind == .proxyInterrupted && !core.systemProxy && !core.needsProxyRecovery {
-                    Button("重试系统代理"){core.setSystemProxy(true)}
-                        .disabled(!core.canToggleNetwork)
-                } else if needsCertTrust {
-                    Button("安装签名证书…"){core.installCodeSigningCertificate()}
-                        .buttonStyle(PrimaryButtonStyle(compact:true))
-                        .disabled(core.certificateInstalling)
-                } else if error && (value==core.tunnelIssue || value==Message.text("proxy_conflict") || value==Message.text("proxy_failed")) && nav.page != .settings {
-                    LinkButton("查看诊断"){nav.test(online:true)}
+                        .disabled(updates.busy || updates.handingOff)
+                    Button("稍后"){ updates.deferBanner() }
+                        .buttonStyle(GhostButtonStyle(compact:true))
                 }
-                if !error && core.updates.busy && core.updates.status==value {
-                    LinkButton("稍后更新"){core.updates.cancel()}
-                } else {
-                    IconButton("xmark","关闭提示"){core.clearMessages()}
+                .padding(.horizontal,12).padding(.vertical,7)
+                .background(Ink.blue.opacity(0.08),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(Ink.blue.opacity(0.24),lineWidth:1))
+            }
+
+            let value = core.issue
+            let needsRepair = core.canRepairService && (value == core.tunnelIssue || value.contains("修复服务") || value.contains("更新服务"))
+            let needsProxyRecover = core.needsProxyRecovery && core.issueKind == .proxyRecovery
+            let needsCleanStale = core.staleProxyPort > 0 && !core.systemProxy && core.issueKind == .staleProxy
+            let needsCertTrust = !core.certificateTrusted && CertificateTrust.available && value == core.certificatePromptMessage
+            let inlineTunnel = nav.page == .settings && (value == core.tunnelIssue || needsRepair)
+            if !value.isEmpty && !inlineTunnel {
+                let color = needsCertTrust ? Ink.blue : Ink.amber
+                HStack(spacing:8) {
+                    Image(systemName:needsCertTrust ? "checkmark.shield" : "exclamationmark.triangle")
+                    Text(value).font(TypeScale.note.font).lineSpacing(2).fixedSize(horizontal:false,vertical:true)
+                    Spacer(minLength:4)
+                    if core.recovery {
+                        LinkButton("核对范围"){nav.edit(.company)}
+                    } else if needsRepair {
+                        Button(core.serviceOutdated ? "更新服务…" : "修复服务…"){confirmRepair = true}
+                            .buttonStyle(PrimaryButtonStyle(compact:true))
+                            .disabled(core.networkServiceChanging || core.tunChanging || core.proxyChanging)
+                    } else if needsProxyRecover {
+                        Button("恢复系统代理…"){confirmRecover = true}
+                            .buttonStyle(PrimaryButtonStyle(compact:true))
+                            .disabled(!core.canRetryProxyRecovery)
+                    } else if needsCleanStale {
+                        Button("清理代理残留…"){confirmCleanStale = true}
+                            .buttonStyle(PrimaryButtonStyle(compact:true))
+                            .disabled(!core.canCleanStaleProxy)
+                    } else if core.issueKind == .proxyInterrupted && !core.systemProxy && !core.needsProxyRecovery {
+                        Button("重试系统代理"){core.setSystemProxy(true)}
+                            .disabled(!core.canToggleNetwork)
+                    } else if needsCertTrust {
+                        Button("安装签名证书…"){core.installCodeSigningCertificate()}
+                            .buttonStyle(PrimaryButtonStyle(compact:true))
+                            .disabled(core.certificateInstalling)
+                    } else if (value==core.tunnelIssue || value==Message.text("proxy_conflict") || value==Message.text("proxy_failed")) && nav.page != .settings {
+                        LinkButton("查看诊断"){nav.test(online:true)}
+                    }
+                    IconButton("xmark","关闭提示"){core.issue=""}
+                }.foregroundStyle(color).padding(.horizontal,12).padding(.vertical,7)
+                    .background(color.opacity(0.08),in:RoundedRectangle(cornerRadius:9,style:.continuous))
+                    .overlay(RoundedRectangle(cornerRadius:9,style:.continuous).strokeBorder(color.opacity(0.22),lineWidth:1))
+                    .confirmationDialog("同步更新并重新加载当前版本的后台网络服务？不会影响你的订阅、规则与 VPN 凭据，完成后 TUN 与系统代理均可免密切换。",isPresented:$confirmRepair,titleVisibility:.visible) {
+                        Button(core.serviceOutdated ? "更新服务" : "修复服务"){core.manageNetworkService(register:true,repair:true)}
+                        Button("取消",role:.cancel){}
+                    }
+                    .confirmationDialog("仅恢复上次由 Lanvia 修改且保持不变的系统代理字段？",isPresented:$confirmRecover,titleVisibility:.visible) {
+                        Button("恢复设置"){core.setSystemProxy(false,recover:true)}
+                        Button("取消",role:.cancel){}
+                    }
+                    .confirmationDialog(core.cleanStaleProxyConfirmationText,isPresented:$confirmCleanStale,titleVisibility:.visible) {
+                        Button("清理残留"){core.cleanStaleProxy()}
+                        Button("取消",role:.cancel){}
+                    }
+            }
+        }
+    }
+}
+
+/// 底部浮层轻提示 Toast（2.5 秒自动淡出，不推挤主页面内容）。
+struct NoticeToast: View {
+    @EnvironmentObject var core: Core
+    @Environment(\.colorScheme) private var scheme
+    @ViewState private var visible = false
+
+    var body: some View {
+        Group {
+            if visible && !core.notice.isEmpty {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) { visible = false }
+                    core.dismissNotice()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Ink.teal)
+                        Text(core.notice)
+                            .font(TypeScale.note.font)
+                            .foregroundStyle(scheme == .dark ? Ink.primary : .white)
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 9)
+                    .background(
+                        (scheme == .dark ? Color(nsColor: .windowBackgroundColor).opacity(0.95) : Color(red: 0.11, green: 0.15, blue: 0.21).opacity(0.92)),
+                        in: Capsule()
+                    )
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(scheme == .dark ? 0.14 : 0.10), lineWidth: 0.8))
+                    .shadow(color: Color.black.opacity(0.20), radius: 10, x: 0, y: 4)
                 }
-            }.foregroundStyle(color).padding(.horizontal,12).padding(.vertical,6)
-                .background(color.opacity(0.07),in:RoundedRectangle(cornerRadius:7))
-                .confirmationDialog("重新安装并加载当前版本的后台网络服务？将更新系统守护进程（不会影响你的订阅、规则与 VPN 凭据），完成后 TUN 与系统代理均可免密切换。",isPresented:$confirmRepair,titleVisibility:.visible) {
-                    Button("修复服务"){core.manageNetworkService(register:true,repair:true)}
-                    Button("取消",role:.cancel){}
-                }
-                .confirmationDialog("仅恢复上次由 Lanvia 修改且保持不变的系统代理字段？",isPresented:$confirmRecover,titleVisibility:.visible) {
-                    Button("恢复设置"){core.setSystemProxy(false,recover:true)}
-                    Button("取消",role:.cancel){}
-                }
-                .confirmationDialog(core.cleanStaleProxyConfirmationText,isPresented:$confirmCleanStale,titleVisibility:.visible) {
-                    Button("清理残留"){core.cleanStaleProxy()}
-                    Button("取消",role:.cancel){}
-                }
+                .buttonStyle(.plain)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeOut(duration: 0.2), value: visible)
+        .onChange(of: core.noticeToken) { _, token in
+            guard !core.notice.isEmpty else {
+                visible = false
+                return
+            }
+            visible = true
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2.6))
+                guard core.noticeToken == token else { return }
+                withAnimation(.easeOut(duration: 0.2)) { visible = false }
+                try? await Task.sleep(for: .milliseconds(220))
+                if core.noticeToken == token { core.dismissNotice() }
+            }
+        }
+        .onChange(of: core.notice) { _, next in
+            if next.isEmpty { visible = false }
         }
     }
 }

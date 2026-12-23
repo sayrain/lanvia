@@ -402,7 +402,6 @@ extension Core {
         // 若服务因版本升级签名不匹配或无响应而失败，记录可修复状态并回退独立 ProxyGuard，同时明确提示并引导一键修复服务。
         #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         if !recover {
-            inspectService()
             if serviceState == "enabled" && NetworkSetup.repairable(tunnelFailure) {
                 clearMessages()
                 startProxyViaGuard(recover: false, degradedReason: tunnelFailure)
@@ -634,7 +633,9 @@ extension Core {
                 if self.staleProxyPort != 0 { self.staleProxyPort = 0 }
                 if NetworkSetup.repairable(degradedReason) {
                     self.tunnelFailure = degradedReason
-                    self.notice = "已临时启用独立系统代理。后台网络服务与当前版本不匹配，点「修复服务…」后可恢复免密切换与 TUN。"
+                    self.notice = degradedReason == "tun_outdated"
+                        ? "已临时启用独立系统代理。后台网络服务版本过旧，点「更新服务…」后可恢复免密切换与 TUN。"
+                        : "已临时启用独立系统代理。后台网络服务需要同步更新，点「更新服务…」后可恢复免密切换与 TUN。"
                 }
             }
             if done {

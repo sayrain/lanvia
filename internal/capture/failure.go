@@ -26,6 +26,7 @@ var (
 	interfaceSetup   = &fault{"tun_interface", Unsupported}
 	identity         = &fault{"tun_identity", Permission}
 	serviceDown      = &fault{"tun_service_down", Lost}
+	serviceOutdated  = &fault{"tun_outdated", Unsupported}
 	pathChanged      = &fault{"tun_path_changed", Lost}
 	leaseBusy        = &fault{"tun_service_busy", Conflict}
 	stackSetup       = &fault{"tun_stack", Unsupported}

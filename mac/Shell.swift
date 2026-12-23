@@ -80,10 +80,7 @@ struct Sidebar:View {
             }.padding(.leading,6).padding(.top,44).padding(.bottom,18).accessibilityElement(children:.combine)
             ForEach(Page.primarySidebar) {SidebarRow(page:$0)}
             Spacer(minLength:4)
-            HStack(spacing:6) {
-                SidebarRow(page:.settings)
-                AppearanceQuickToggle(style:.pill).fixedSize()
-            }
+            SidebarRow(page:.settings)
             Hairline().padding(.horizontal,8).padding(.vertical,9)
             VStack(alignment:.leading,spacing:6) {
                 HStack(spacing:7) {
@@ -91,7 +88,7 @@ struct Sidebar:View {
                     Text(status).font(TypeScale.note.font).foregroundStyle(Ink.primary).lineLimit(1)
                     Spacer(minLength:0)
                     if core.phase == .connected {
-                        Image(systemName:"lock.shield.fill").font(.system(size:11)).foregroundStyle(Ink.indigo).help("企业 VPN 已连接")
+                        Image(systemName:AppSymbol.vpnActive).font(.system(size:11)).foregroundStyle(Ink.indigo).help("企业 VPN 已连接")
                     }
                 }
                 SidebarRate()
@@ -130,9 +127,6 @@ struct RootView:View {
             VStack(alignment:.leading,spacing:0) {
                 HStack(spacing:10) {
                     Text(nav.page.isActivity ? "网络活动" : nav.page.label).font(TypeScale.title.font).accessibilityAddTraits(.isHeader)
-                    if nav.page == .overview && core.ready && core.wifiPause == nil {
-                        Pill(core.networkActive ? "通路已接管" : "待命", core.networkActive ? Ink.teal : Ink.soft)
-                    }
                     if nav.page.isActivity {
                         Picker("网络活动",selection:Binding(get:{nav.page},set:{nav.page=$0})) {
                             ForEach(Page.activityTabs) {tab in Text(tab.shortLabel).tag(tab)}
@@ -142,18 +136,21 @@ struct RootView:View {
                     header.font(TypeScale.body.font).disabled(!core.ready || core.wifiPause != nil)
                 }.padding(.horizontal,24).frame(height:60).background(Ink.page)
                 Hairline()
-                VStack(alignment:.leading,spacing:14) {
-                    IssueStrip()
-                    if let pause = core.wifiPause {
-                        WiFiPauseView(pause: pause)
-                            .frame(maxWidth:.infinity,maxHeight:.infinity)
-                    } else if !core.ready {
-                        if core.issue.isEmpty { ProgressView("正在启动内核").frame(maxWidth:.infinity,maxHeight:.infinity) }
-                        else {EmptyState("exclamationmark.shield","未启动网络服务",core.issue)}
-                    } else {
-                        content.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
-                    }
-                }.padding(.horizontal,24).padding(.top,18).padding(.bottom,15)
+                ZStack(alignment:.bottom) {
+                    VStack(alignment:.leading,spacing:14) {
+                        IssueStrip(updates: core.updates)
+                        if let pause = core.wifiPause {
+                            WiFiPauseView(pause: pause)
+                                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                        } else if !core.ready {
+                            if core.issue.isEmpty { ProgressView("正在启动内核").frame(maxWidth:.infinity,maxHeight:.infinity) }
+                            else {EmptyState("exclamationmark.shield","未启动网络服务",core.issue)}
+                        } else {
+                            content.frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
+                        }
+                    }.padding(.horizontal,24).padding(.top,18).padding(.bottom,15)
+                    NoticeToast().padding(.bottom,14)
+                }
             }.background(Ink.canvas).buttonStyle(ActionButtonStyle())
         }.font(TypeScale.body.font).foregroundStyle(Ink.primary).ignoresSafeArea()
         .alert("暂停 Lanvia 并打开 Wi-Fi 登录页？", isPresented: $nav.confirmWiFiLogin) {
@@ -175,30 +172,38 @@ struct RootView:View {
         case .overview:
             ModePicker()
             NetworkSwitches()
-            IconButton("wifi.exclamationmark","登录 Wi-Fi…"){nav.requestWiFiLogin()}
-                .disabled(!core.canPauseForWiFi)
-            IconButton("terminal","复制终端代理命令（⇧⌘C）"){core.copyShellProxy()}
+            HStack(spacing:4) {
+                IconButton(core.wifiPause != nil ? AppSymbol.wifiAlert : AppSymbol.wifi, "登录 Wi-Fi（暂停接管）"){nav.requestWiFiLogin()}
+                    .disabled(!core.canPauseForWiFi)
+                IconButton(AppSymbol.terminal,"复制终端代理命令（⇧⌘C）"){core.copyShellProxy()}
+            }
         case .proxy:
             ModePicker()
+            if !core.nodes.isEmpty {
+                Button { nav.proxyProbeSignal &+= 1 } label: {
+                    Label("一键测速", systemImage: AppSymbol.probe)
+                }
+                .buttonStyle(PrimaryButtonStyle())
+                .disabled(!core.busyJobs.isEmpty)
+                Picker("视图样式", selection: $nav.proxyGrid) {
+                    Image(systemName: "square.grid.2x2").tag(true).help("卡片网格")
+                    Image(systemName: "list.bullet").tag(false).help("列表视图")
+                }.pickerStyle(.segmented).labelsHidden().frame(width: 68)
+            }
         case .subscriptions:
             Button("全部更新"){core.refreshFeeds()}.disabled(!core.canRefresh)
             Button {nav.edit(.feed)} label:{Label("导入订阅",systemImage:"plus")}.buttonStyle(PrimaryButtonStyle())
         case .vpn:
-            Button("局域网配置…"){nav.edit(.lan)}
-            Button("公司网络范围…"){nav.edit(.company)}
             Button {nav.edit(.profile)} label:{Label("添加配置",systemImage:"plus")}.buttonStyle(PrimaryButtonStyle())
         case .rules:
-            Menu {
-                Button("局域网…"){nav.edit(.lan)}
-                Button("公司网络…"){nav.edit(.company)}
-            } label:{ChoiceLabel("内网配置")}.choiceStyle().frame(width:96)
             Button("导入规则…"){nav.edit(.routing)}
             Button("匹配测试"){nav.test()}
             Button {nav.edit(.rule)} label:{Label("添加规则",systemImage:"plus")}.buttonStyle(PrimaryButtonStyle())
         case .connections:
-            ActiveConnections()
+            Button("全部断开", role: .destructive) { nav.closeConnectionsPrompt = true }
+                .disabled(core.meter.snapshot.number("active") == 0)
         case .stats:
-            Text("按应用有效载荷计量").font(TypeScale.note.font).foregroundStyle(Ink.soft)
+            EmptyView()
         case .logs:
             Button("本机诊断…"){nav.test(online:true)}
             Button("导出脱敏日志…"){core.exportLogs()}
@@ -236,6 +241,7 @@ struct RootView:View {
         case .backup,.restore,.subscriptionExport: BackupEditor(kind:editor)
         case .shortcuts: Shortcuts()
         case .help: LocalHelp()
+        case .tunSetup: TUNSetupSheet()
         }
     }
 }

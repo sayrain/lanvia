@@ -39,7 +39,6 @@ type command struct {
 	Ticket        string             `json:"ticket"`
 	ID            string             `json:"id"`
 	Digest        string             `json:"digest"`
-	Authorization string             `json:"authorization"`
 	Key           string             `json:"key"`
 	Profile       vpn.Profile        `json:"profile"`
 	Password      string             `json:"password"`
@@ -128,17 +127,22 @@ type Engine struct {
 	sysProxyPort           uint16
 	staleSysProxies        []capture.SystemProxyLease
 	names                  *capture.Names
-	requestDevice          func(string, []byte) (capture.Device, error)
+	requestDevice          func(string) (capture.Device, error)
 	requestSysProxy        func(string, uint16) (capture.SystemProxyLease, error)
 	recoverSysProxy        func(string, uint16) (capture.ProxyRecoverResult, error)
 	identifyService        func(string) error
-	lastSaved            uint64
-	historySize          int
+	upgradeService         func(string) error
+	inspectLiveProxy       func(uint16) capture.ProxyRecoverResult
+	wifiChecking           bool
+	leakChecking           bool
+	leakConfig             *leakCheckConfig
+	lastSaved              uint64
+	historySize            int
 }
 
 func newEngine(root string, emit func(event)) *Engine {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, recoverSysProxy: capture.RecoverSystemProxy, identifyService: capture.IdentifyService, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
+	return &Engine{probeSlots: make(chan struct{}, 6), requestDevice: capture.Request, requestSysProxy: capture.RequestSystemProxy, recoverSysProxy: capture.RecoverSystemProxy, identifyService: capture.IdentifyService, upgradeService: capture.UpgradeService, inspectLiveProxy: capture.InspectLiveSystemProxy, root: root, emit: emit, doc: store.Default(), health: map[string]catalog.Health{}, running: map[string]bool{}, jobs: make(chan resolution, 48), ctx: ctx, cancel: cancel, first: true}
 }
 func (e *Engine) compile(doc store.Document) (*forward.Plan, error) {
 	table, index, remote, err := doc.Compile(e.health)
@@ -499,8 +503,12 @@ func (e *Engine) vpnEvent() {
 		}
 		e.book.Log("vpn", level, code)
 	}
+	wasConnected := e.lastVPN.Phase == "connected"
 	e.lastVPN = state
 	e.status()
+	if wasConnected && state.Phase != "connected" {
+		e.traffic()
+	}
 }
 func (e *Engine) flush() {
 	if !e.first && e.vault != nil && e.doc.Preferences.History {
