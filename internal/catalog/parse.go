@@ -445,6 +445,27 @@ func parseNode(feed string, n *yaml.Node, remote bool) (Node, bool) {
 	}
 	return node, true
 }
+
+// Only native datagrams are implemented. Report each incompatible node
+// once and never include provider-supplied option values in issue text.
+func unsupportedUDPEncoding(item *yaml.Node) string {
+	if value(item, "xudp") == "true" {
+		return "XUDP"
+	}
+	encoding := lookup(item, "packet-encoding")
+	if encoding == nil || encoding.ShortTag() == "!!null" {
+		return ""
+	}
+	switch strings.ToLower(encoding.Value) {
+	case "", "none":
+		return ""
+	case "xudp":
+		return "XUDP"
+	default:
+		return "UDP"
+	}
+}
+
 func PublicIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if !ip.IsValid() || ip.Zone() != "" || !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
@@ -535,7 +556,10 @@ func Parse(feed, source string, remote bool) (Parsed, error) {
 		if n.Insecure {
 			insecureNodes++
 		}
-		if n.UDP && !n.supportsDatagram() {
+		if label := unsupportedUDPEncoding(item); label != "" {
+			n.UDP = false
+			issues.add(fmt.Sprintf("节点 %d 的 %s 封装不受支持，仅保留 TCP", i+1, label))
+		} else if n.UDP && !n.supportsDatagram() {
 			n.UDP = false
 			issues.add(fmt.Sprintf("节点 %d 的传输仅支持 TCP，已关闭 UDP", i+1))
 		}

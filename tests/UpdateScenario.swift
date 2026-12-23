@@ -39,6 +39,19 @@ import Darwin
         let updates = app.core.updates
         let marker = ProcessInfo.processInfo.environment["LANVIA_RELAUNCH"] ?? ""
         record("start-" + Brand.version)
+        if let nonce=UUID(uuidString:marker) {
+            // Check before the first successful core state can acknowledge startup.
+            let stage=UpdateStage(live:Bundle.main.bundleURL,nonce:nonce)
+            guard (try? stage.live.resourceValues(forKeys:[.isApplicationKey]).isApplication)==true,
+                  (try? stage.replacement.resourceValues(forKeys:[.isApplicationKey]).isApplication)==false,
+                  !FileManager.default.fileExists(atPath:stage.pending.path),
+                  !FileManager.default.fileExists(atPath:stage.folder.appendingPathComponent("Lanvia.app").path),
+                  (try? UpdateSource.load(stage.replacement))?.build == 1 else {
+                record("unexpected-backup")
+                exit(53)
+            }
+            record("protected-backup")
+        }
         if mode == "rollback", UUID(uuidString: marker) != nil { record("failed-start"); exit(71) }
         if mode == "disabled" { updates.setEnabled(false) }
         if mode == "defer", marker.isEmpty { app.navigation.edit(.company) }
@@ -137,7 +150,7 @@ import Darwin
                 }
                 ApplicationUpdater.terminateAfterTurn()
 
-            case "success", "rollback", "badcore", "stale-proxy":
+            case "success", "rollback", "badcore", "stale-proxy", "interrupted":
                 // 等待下载并完成签名与文件树校验，进入等待用户确认态
                 guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
                     record("timeout-stage-" + updates.status)
@@ -145,7 +158,22 @@ import Darwin
                     return
                 }
                 // 关键验证：正式版下载完成后绝不得自行退出，必须停在就绪态等待用户主动点击安装！
+                guard let folder=updates.stagedDirectoryForTest, let payload=updates.stagedPayloadForTest,
+                      payload.pathExtension.isEmpty,
+                      (try? payload.resourceValues(forKeys:[.isApplicationKey]).isApplication)==false,
+                      FileManager.default.fileExists(atPath:payload.appendingPathComponent("Contents/Info.plist").path),
+                      !FileManager.default.fileExists(atPath:folder.appendingPathComponent("Lanvia.app").path) else {
+                    record("unexpected-staged-app")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("staged-payload")
                 try? await Task.sleep(for: .milliseconds(900))
+                if mode == "interrupted" {
+                    // Skip the application termination delegate just this once.
+                    record("interrupted")
+                    _exit(0)
+                }
                 guard updates.hasReadyUpdate && !updates.handingOff else {
                     record("unexpected-auto-handoff")
                     ApplicationUpdater.terminateAfterTurn()
@@ -371,8 +399,13 @@ import Darwin
                     ApplicationUpdater.terminateAfterTurn()
                     return
                 }
-                let tamperTarget = dir.appendingPathComponent("Lanvia.app/Contents/Info.plist")
-                try? Data("corrupted".utf8).write(to: tamperTarget, options: .atomic)
+                guard let payload=updates.stagedPayloadForTest else { exit(51) }
+                let tamperTarget = payload.appendingPathComponent("Contents/Info.plist")
+                let damaged=Data("corrupted".utf8)
+                guard FileManager.default.fileExists(atPath:tamperTarget.path),
+                      (try? damaged.write(to:tamperTarget,options:.atomic)) != nil,
+                      (try? Data(contentsOf:tamperTarget))==damaged else { exit(52) }
+                record("damaged-payload")
                 updates.installNow()
                 guard await waitUntil(10000, { !updates.busy && !updates.hasReadyUpdate && !updates.handingOff }) else {
                     record("installed-corrupted-stage")

@@ -233,7 +233,7 @@ enum NativeChecks {
                 print("Google Sans and PingFang SC · \(TypeScale.allCases.count) roles with equal-width numerals")
                 try check(TypeScale.body.points==13 && TypeScale.note.points==12 && TypeScale.title.points==19 && TypeScale.rate.points==20,"compact typography")
                 try verifyIcons()
-                let suite="local.lanvia.qa."+UUID().uuidString
+                let suite=Brand.bundleID+".updates"
                 guard let defaults=UserDefaults(suiteName:suite) else {throw Failure.check("QA defaults")}
                 let updater=ApplicationUpdater(defaults:defaults)
                 try check(updater.enabled && updater.supported,"launch updates default")

@@ -34,7 +34,11 @@ int main(int argc, char **argv) {
     assert(!lv_upgrade_derive_helper_path("/Applications/Lanvia.app/Contents/MacOS/lanvia-core", "../core", "lanvia-network", out, sizeof(out)));
 
     // 2. O_NOFOLLOW 防符号链接与文件大小边界校验
-    char tmpl[] = "/tmp/lanvia-upgrade-test-XXXXXX";
+    const char *base = getenv("TMPDIR");
+    if (!base || base[0] != '/') base = "/tmp";
+    char tmpl[PATH_MAX];
+    int length = snprintf(tmpl, sizeof(tmpl), "%s/lanvia-upgrade-test-XXXXXX", base);
+    assert(length > 0 && (size_t)length < sizeof(tmpl));
     char *dir = mkdtemp(tmpl);
     assert(dir != NULL);
 

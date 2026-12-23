@@ -78,6 +78,7 @@ import Foundation
             guard try UpdateSource.load(app)==source,try UpdateStage.fingerprint(app)==oldHash
             else {throw UpdateFailure.bundle}
             try stage.verifyReplacement(package,source:source)
+            try stage.claimPending()
             try swap(stage,from:old,to:new)
             swapped=true
             guard try UpdateStage.fingerprint(app)==package.tree else {throw UpdateFailure.bundle}

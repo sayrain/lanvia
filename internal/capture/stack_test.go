@@ -319,6 +319,105 @@ func TestCachedFakeIPReturnsToOrdinaryRules(t *testing.T) {
 	}
 }
 
+func TestEnterpriseDNSOverridesLANResolver(t *testing.T) {
+	_, m := connectedSimulation(t)
+	lan := policy.DefaultLAN()
+	lan.Resolvers = []policy.DomainResolver{
+		{Domain: "office.test", Servers: []string{"192.168.1.53"}},
+		{Domain: "other.test", Servers: []string{"10.23.0.53"}},
+	}
+	table, err := policy.Compile(policy.Config{Scene: policy.Follow, Mode: "rule", LAN: lan,
+		Domains: []string{"corp.office.test"}, Networks: []string{"10.23.0.0/16"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts int
+	r := forward.New(&forward.Plan{Table: table, Network: catalog.Network{
+		Dial: func(_ context.Context, _, addr string) (net.Conn, error) {
+			attempts++
+			if addr != "192.168.1.53:53" {
+				t.Errorf("unexpected physical resolver %s", addr)
+			}
+			return nil, forward.Unavailable
+		},
+		ExchangeDNS: func(context.Context, []byte) ([]byte, error) {
+			t.Error("unexpected fallback to physical DNS")
+			return nil, forward.Unavailable
+		},
+	}}, m, observe.New(observe.Archive{}))
+	names := NewNames()
+	check := func(host string, want int) {
+		t.Helper()
+		for _, typ := range []uint16{64, 65, 16} {
+			attempts = 0
+			q := buildDNSQuery(1, host, typ)
+			if host == "git.corp.office.test" && needsAsyncDNS(r, q) != (want != 0) {
+				t.Errorf("%s type %d: wrong async resolver choice", host, typ)
+			}
+			var answer dnsmessage.Message
+			if answer.Unpack(names.answerCtx(t.Context(), r, q, "")) != nil ||
+				answer.RCode != dnsmessage.RCodeSuccess || len(answer.Answers) != 0 || attempts != want {
+				t.Errorf("%s type %d: physical attempts=%d, want %d, answer=%+v", host, typ, attempts, want, answer)
+			}
+		}
+	}
+	check("git.corp.office.test", 0)
+	if _, err := r.ForwardDNS(t.Context(), "git.corp.office.test", buildDNSQuery(1, "git.corp.office.test", 65)); err == nil || attempts != 0 {
+		t.Error("raw DNS forwarding did not enforce the enterprise route")
+	}
+	check("printer.office.test", 1)
+	check("printer.other.test", 0) // the resolver itself is inside the VPN
+	m.Disconnect()
+	check("git.corp.office.test", 1)
+}
+
+func TestDedicatedDNSRespectsSelectedRoute(t *testing.T) {
+	const host = "printer.office.test"
+	lan := policy.DefaultLAN()
+	lan.Resolvers = []policy.DomainResolver{{Domain: "office.test", Servers: []string{"192.168.1.53"}}}
+	table, err := policy.Compile(policy.Config{Scene: policy.Follow, Mode: "rule", LAN: lan, Local: []policy.Rule{
+		{Kind: "DOMAIN", Value: host, Target: "name"},
+		{Kind: "IP-CIDR", Value: "192.168.1.53/32", Target: "server"},
+	}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, server string
+		async        bool
+		attempts     int
+	}{
+		{policy.Direct, policy.Direct, true, 1},
+		{"fallback", policy.Direct, false, 0},
+		{policy.Direct, "fallback", true, 0},
+	} {
+		t.Run(tc.name+"-"+tc.server, func(t *testing.T) {
+			index := catalog.Index{
+				Nodes: map[string]catalog.Node{"edge": {ID: "edge", UDP: false}},
+				Groups: map[string]catalog.Group{
+					"name":     {Kind: "select", Members: []string{"fallback", policy.Direct}},
+					"server":   {Kind: "select", Members: []string{"fallback", policy.Direct}},
+					"fallback": {Kind: "fallback", Members: []string{"edge", policy.Direct}},
+				},
+				Choices: map[string]string{"name": tc.name, "server": tc.server},
+			}
+			attempts := 0
+			r := forward.New(&forward.Plan{Table: table, Index: index, Network: catalog.Network{
+				Dial: func(context.Context, string, string) (net.Conn, error) {
+					attempts++
+					return nil, forward.Unavailable
+				},
+			}}, vpn.New(nil), observe.New(observe.Archive{}))
+			q := buildDNSQuery(1, host, 65)
+			async := needsAsyncDNS(r, q)
+			NewNames().answerCtx(t.Context(), r, q, "")
+			if async != tc.async || attempts != tc.attempts {
+				t.Fatalf("async=%t, physical attempts=%d", async, attempts)
+			}
+		})
+	}
+}
+
 func TestFakeIPBypassAndNonAddressForwarding(t *testing.T) {
 	table, err := policy.Compile(policy.Config{
 		Scene: policy.Follow,

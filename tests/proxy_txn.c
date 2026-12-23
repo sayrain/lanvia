@@ -5,7 +5,7 @@
 #include <string.h>
 #include "../helper/ProxyTransaction.h"
 
-#define MAX_MOCK_SVCS 6
+#define MAX_MOCK_SVCS (LV_MAX_INSPECT_SERVICES + 1)
 
 typedef struct {
     CFStringRef id;
@@ -30,6 +30,7 @@ typedef struct {
     bool failApply;
     int failApplyCount;
     bool failLiveRead;
+    bool failListServices;
     bool liveScopedOnly;
     CFStringRef failSetService;
     CFStringRef failOpenService;
@@ -243,15 +244,15 @@ static enum lv_proto_status ops_live_proxies_get(void *ctx, CFDictionaryRef *cfg
     return LV_PROTO_OK;
 }
 
-static unsigned ops_list_services(void *ctx, void *prefs, CFStringRef out[], unsigned maxCount) {
+static bool ops_list_services(void *ctx, void *prefs, lv_inspect_services *list) {
     (void)prefs;
     mock_store *m = (mock_store *)ctx;
-    unsigned n = 0;
-    for (unsigned i = 0; i < m->svcCount && n < maxCount; i++) {
+    if (m->failListServices) return false;
+    for (unsigned i = 0; i < m->svcCount; i++) {
         if (!m->svcs[i].exists || !m->svcs[i].enabled) continue;
-        out[n++] = (CFStringRef)CFRetain(m->svcs[i].id);
+        lv_inspect_add(list, m->svcs[i].id);
     }
-    return n;
+    return true;
 }
 
 static lv_sc_ops make_ops(mock_store *m) {
@@ -851,6 +852,78 @@ static void test_non_primary_service_residual_and_offline_clean(void) {
     mock_free(&m);
 }
 
+static void expect_inspection(mock_store *m, const lv_sc_ops *ops, enum lv_recover_outcome expected) {
+    lv_proxy_host_ops host = make_host(m, ops);
+    lv_proxy_service restarted = {0};
+    enum lv_recover_outcome outcome = LV_RECOVER_RESTORED;
+    uint16_t port = 1;
+    assert(lv_proxy_svc_handle_request_detail(&restarted, &host, LV_API, LV_PROXY_RECOVER,
+        (void *)0xD4, true, 17911, &outcome, &port) == LV_OK);
+    assert(outcome == expected);
+    assert(port == (expected == LV_RECOVER_NO_RECORD_RESIDUAL ? 17911 : 0));
+    assert(m->openPrefs == 0 && m->lockedPrefs == 0 && m->watcherOpened == m->watcherClosed);
+}
+
+static void test_incomplete_service_inspection(void) {
+    mock_store m = {0};
+    lv_sc_ops ops = make_ops(&m);
+    // 枚举成功、无启用服务时可确认干净。读取失败时，即使运行态为空也不能确认。
+    expect_inspection(&m, &ops, LV_RECOVER_NO_RECORD_CLEAN);
+    m.failListServices = true;
+    expect_inspection(&m, &ops, LV_RECOVER_UNCONFIRMED);
+    m.failListServices = false;
+    mock_add_svc(&m, CFSTR(""), true, NULL);
+    expect_inspection(&m, &ops, LV_RECOVER_UNCONFIRMED);
+    mock_free(&m);
+
+    for (unsigned i = 0; i < LV_MAX_INSPECT_SERVICES; i++) {
+        CFStringRef id = CFStringCreateWithFormat(NULL, NULL, CFSTR("svc-%u"), i);
+        mock_add_svc(&m, id, true, NULL);
+        CFRelease(id);
+    }
+    // 主服务与枚举结果重复，且重复项排在末尾，恰好到达上限不算截断。
+    mock_set_primary(&m, &m.svcs[LV_MAX_INSPECT_SERVICES - 1].id, 1);
+    expect_inspection(&m, &ops, LV_RECOVER_NO_RECORD_CLEAN);
+    m.failListServices = true;
+    expect_inspection(&m, &ops, LV_RECOVER_UNCONFIRMED);
+    m.failListServices = false;
+    lv_sc_ops noList = ops;
+    noList.list_services = NULL;
+    expect_inspection(&m, &noList, LV_RECOVER_UNCONFIRMED);
+
+    // 枚举自身未超限，合并主服务时才超限。停用项不能影响计数。
+    mock_add_svc(&m, CFSTR("extra"), false, NULL);
+    expect_inspection(&m, &ops, LV_RECOVER_NO_RECORD_CLEAN);
+    const CFStringRef extra[] = { CFSTR("extra") };
+    mock_set_primary(&m, extra, 1);
+    expect_inspection(&m, &ops, LV_RECOVER_UNCONFIRMED);
+    mock_set_primary(&m, NULL, 0);
+    m.svcs[LV_MAX_INSPECT_SERVICES].enabled = true;
+    lv_proxy_state lease = {0};
+    assert(lv_proxy_txn_enable(&ops, &lease, extra, 1, 17911) == LV_OK);
+    lv_proxy_state_clear(&lease);
+    expect_inspection(&m, &ops, LV_RECOVER_UNCONFIRMED);
+    // 末尾的残留因容量无法核实，待恢复到可完整枚举后必须能检出。
+    m.svcs[0].enabled = false;
+    expect_inspection(&m, &ops, LV_RECOVER_NO_RECORD_RESIDUAL);
+    m.svcs[0].enabled = true;
+
+    // 枚举不完整时，发现第三方设置不能推断安全；已确认残留则必须带回端口。
+    m.svcs[0].committed = make_dict_int(CFSTR("ProxyAutoConfigEnable"), 1, NULL, NULL);
+    expect_inspection(&m, &ops, LV_RECOVER_UNCONFIRMED);
+    const CFStringRef selected[] = { m.svcs[1].id };
+    assert(lv_proxy_txn_enable(&ops, &lease, selected, 1, 17911) == LV_OK);
+    lv_proxy_state_clear(&lease);
+    expect_inspection(&m, &ops, LV_RECOVER_NO_RECORD_RESIDUAL);
+    mock_set_primary(&m, selected, 1);
+    m.failListServices = true;
+    CFRelease(m.svcs[1].committed);
+    m.svcs[1].committed = NULL;
+    expect_inspection(&m, &ops, LV_RECOVER_NO_RECORD_RESIDUAL);
+    assert(lv_proxy_intact(m.svcs[1].applied, 17911));
+    mock_free(&m);
+}
+
 int main(void) {
     test_release_faults_preserve_records();
     test_read_failure_preserves_records_vs_deleted_service();
@@ -861,6 +934,7 @@ int main(void) {
     test_partial_conflict_and_old_restore_failure();
     test_recover_outcome_matrix_and_restart_residual();
     test_non_primary_service_residual_and_offline_clean();
+    test_incomplete_service_inspection();
     printf("Proxy transaction & service integration fault-injection · create/lock/read/set/commit/apply/rollback/migrate/conflict/recovery/notify/outcome passed\n");
     return 0;
 }

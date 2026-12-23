@@ -11,6 +11,7 @@ import struct
 
 ROOT = Path(__file__).resolve().parents[1]
 BRAND = json.loads((ROOT / 'brand.json').read_text())
+BUILD_PAYLOAD = ROOT / 'dist' / (BRAND['product'] + '.payload')
 BUNDLE = os.environ.get('LANVIA_BUNDLE_ID', BRAND['bundleID'])
 if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+){2,}', BUNDLE) or 'lanvia' not in BUNDLE.lower().split('.'):
     raise SystemExit('Bundle ID 必须使用独立的 lanvia 命名空间')

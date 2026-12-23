@@ -16,6 +16,8 @@ make deps
 make GOPROXY=off build
 ```
 
+`make build` 将已签名的构建结果放在 `dist/Lanvia.payload`，可直接核对签名和文件树。需要安装时使用 `make dmg` 生成安装镜像。测试请使用下列 Make 目标，避免在下载目录、项目目录或其他工具的临时目录手工复制和启动 `Lanvia.app`。
+
 `make deps` 按 `go.mod` 指定的版本下载依赖，依据 `go.sum` 校验，并运行 `go mod verify`。缺少模块时需要联网，默认使用 `https://proxy.golang.org`。依赖准备好后可离线构建。各模块的源码地址与校验值见[软件物料清单](SBOM.cdx.json)。
 
 ## 从本地完整交付离线重建
@@ -37,7 +39,7 @@ cd lanvia
 make GOPROXY="$proxy" deps
 make GOPROXY=off build
 python3 tests/independence.py
-diff -qr "$package/Lanvia.app" dist/Lanvia.app
+python3 tools/verify_image.py "$package"
 ```
 
 比较逐文件内容应使用与交付相同的 SDK、编译器、标识和版本。不同工具链可能产生不同的字节、签名散列及声明。磁盘镜像包含卷和时间元数据，不承诺多次生成同一 SHA。`make deps` 省略 `GOPROXY` 参数会使用 Go 模块代理，若需离线请保留文件 URL。建议使用不含特殊字符的构建路径。不要设置关闭 TLS 或跳过依赖校验的选项。
@@ -53,9 +55,11 @@ make GOPROXY=off native-test
 python3 tests/typography.py --captures
 make design-test
 make GOPROXY=off dmg
-make GOPROXY=off release-check
+make GOPROXY=off release-check artifacts-test
 ```
 
+- `artifacts-test` 需要已构建的镜像。它使用两个一次性测试标识，实际登记应用并写入测试偏好，验证正常退出、中途终止、并行测试互不影响，以及验证中断后镜像已推出。测试工具只对自己创建的路径调用系统登记工具。正式客户端和更新助手均不调用该工具。
+- 原生与更新测试使用独立显示名称和随机标识，移除测试包内的 `lanvia://` 系统注册。退出时清理该次临时目录、登记和偏好。`.build/qa` 下的验收截图和编译缓存用于复查和增量编译。断电或 `SIGKILL` 会跳过进程退出清理。
 - `test` 含更新校验、品牌和字色检查、Go vet、竞态测试、非特权代理恢复、文件和匿名 XPC 测试。需要本机回环及匿名 XPC 权限，不申请网络接管。外部网络受限时也需允许本机回环。`components-test` 和 `uninstall-test` 使用临时应用副本。
 - 单独复测订阅可运行 `go test -mod=readonly -run 'TestSubscription|TestTrojan|TestFetchBoundaries' ./internal/catalog`。用模拟 DNS、本机 CONNECT 代理和临时 TLS 服务检查地址限制、请求内容、证书校验与重新导入。无需真实订阅或改动系统代理。
 - `make GOPROXY=off update-checks` 使用临时公钥测试版本、签名、重定向和文件保护。`make GOPROXY=off update-test` 依赖已构建的应用，运行独立的 GUI 更新演练。请与原生测试错开。`make update-verifier` 编译与产品共用下载及验证代码的工具。
@@ -81,7 +85,7 @@ make GOPROXY=off release-check
 ## 工具与本地交付
 
 ```sh
-cli=dist/Lanvia.app/Contents/Helpers/lanvia
+cli=dist/Lanvia.payload/Contents/Helpers/lanvia
 "$cli" version
 "$cli" check < profile.yaml
 "$cli" check-rules < rules.yaml
@@ -90,4 +94,4 @@ printf '%s\n' '{"policy":{"mode":"rule"},"destination":{"host":"router.local","p
 
 `check` 和 `check-rules` 从标准输入读取用户自行指定的文件，仅返回兼容性摘要。`match` 只使用输入中的本地策略，在未连接 VPN 的条件下预判。不会读取应用的钥匙串、活动配置或联网。示例中的本地文件需自行指定，不要把私有 URL 或密码放在命令参数里。
 
-变更版本或依赖后，先在相同工具链运行 `python3 tools/notices.py` 刷新声明及 SBOM，核对变更、更新截图和报告，再执行构建与镜像验收。`python3 tools/deliver.py ../new-local-delivery` 只向不存在的项目外目录输出，含当前 App、DMG、源包、模块包、声明、文档和本地 `SHA256SUMS`。使用 `tools/release_files.py` 在独立目录组装 [GitHub 的 7 个附件](UPDATES.md#github-发布附件)，公开 `SHA256SUMS` 仅列其余 6 个文件。开发脚本不会推送代码或上传文件。
+变更版本或依赖后，先在相同工具链运行 `python3 tools/notices.py` 刷新声明及 SBOM，核对变更、更新截图和报告，再执行构建与镜像验收。`python3 tools/deliver.py ../new-local-delivery` 只向不存在的项目外目录输出，含 DMG、源包、模块包、声明、文档和本地 `SHA256SUMS`。完整应用保存在 DMG 内。`tools/release_files.py` 只读挂载交付镜像，用其中的应用核对签名更新包，推出镜像后在独立目录组装 [GitHub 的 7 个附件](UPDATES.md#github-发布附件)。公开 `SHA256SUMS` 仅列其余 6 个文件。开发脚本不会推送代码或上传文件。

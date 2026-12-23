@@ -379,22 +379,19 @@ static enum lv_proto_status sc_live_proxies_get(void *ctx, CFDictionaryRef *cfgO
     else CFRelease(live);
     return LV_PROTO_OK;
 }
-static unsigned sc_list_services(void *ctx, void *prefs, CFStringRef out[], unsigned maxCount) {
+static bool sc_list_services(void *ctx, void *prefs, lv_inspect_services *list) {
     (void)ctx;
-    if (!prefs || !out || maxCount == 0) return 0;
+    if (!prefs || !list) return false;
     CFArrayRef all = SCNetworkServiceCopyAll((SCPreferencesRef)prefs);
-    if (!all) return 0;
-    unsigned count = 0;
+    if (!all) return false;
     CFIndex total = CFArrayGetCount(all);
-    for (CFIndex i = 0; i < total && count < maxCount; i++) {
+    for (CFIndex i = 0; i < total; i++) {
         SCNetworkServiceRef svc = (SCNetworkServiceRef)CFArrayGetValueAtIndex(all, i);
-        if (!svc || !SCNetworkServiceGetEnabled(svc)) continue;
-        CFStringRef sid = SCNetworkServiceGetServiceID(svc);
-        if (!sid || CFStringGetLength(sid) == 0 || CFStringGetLength(sid) > 128) continue;
-        out[count++] = (CFStringRef)CFRetain(sid);
+        if (svc && !SCNetworkServiceGetEnabled(svc)) continue;
+        lv_inspect_add(list, svc ? SCNetworkServiceGetServiceID(svc) : NULL);
     }
     CFRelease(all);
-    return count;
+    return true;
 }
 
 static const lv_sc_ops kLiveSC = {

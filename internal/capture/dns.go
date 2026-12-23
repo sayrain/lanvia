@@ -133,10 +133,11 @@ func needsAsyncDNS(router *forward.Router, packet []byte) bool {
 		return false
 	}
 	if q.Type != dnsmessage.TypeA && q.Type != dnsmessage.TypeAAAA {
-		if len(router.Plan().Table.LANResolvers(host)) > 0 {
-			return true
-		}
 		d := router.Decide(policy.Destination{Host: host, Network: "udp", Port: 53})
+		plan := router.Plan()
+		if len(plan.Table.LANResolvers(host)) > 0 {
+			return plan.PrefersDirect(d.Target)
+		}
 		return !d.NeedsIP && d.Target == policy.Direct
 	}
 	return router.Plan().Table.BypassFakeIP(host)
@@ -208,6 +209,9 @@ func (n *Names) answerCtx(ctx context.Context, router *forward.Router, packet []
 			record.Body = &dnsmessage.AResource{A: ip.As4()}
 		}
 		res.Answers = []dnsmessage.Resource{record}
+	case decision.Target == policy.Enterprise:
+		// The tunnel only supports address lookups. Keep other questions
+		// private even if the session ends before a second policy lookup.
 	default:
 		if raw, err := router.ForwardDNS(ctx, host, packet); err == nil && len(raw) >= 12 && len(raw) <= 4096 {
 			return raw

@@ -46,6 +46,12 @@ enum lv_proto_status {
     LV_PROTO_ERROR
 };
 
+typedef struct {
+    CFStringRef ids[LV_MAX_INSPECT_SERVICES];
+    unsigned count;
+    bool incomplete;
+} lv_inspect_services;
+
 // 可替换的 SystemConfiguration 配置事务后端接口：
 // 生产环境绑定真实的 SCPreferences / SCNetworkService / SCNetworkProtocol，
 // 故障注入测试绑定内存事务桩以真实覆盖每一条提交/应用/回滚/恢复/读取失败分支。
@@ -66,9 +72,8 @@ typedef struct {
     // 用于区分持久化落盘（SCPreferencesCommitChanges）与已应用生效（SCPreferencesApplyChanges）。
     // 返回非空 *cfgOut 时遵循 Copy 语义，由调用方 CFRelease。
     enum lv_proto_status (*live_proxies_get)(void *ctx, CFDictionaryRef *cfgOut);
-    // 可选：只读枚举 SCPreferences 中所有已启用的网络服务 ID（返回的每项遵循 Retain/Copy 语义，由调用方 CFRelease），
-    // 用于无内存记录核查时覆盖切换网卡后的非主网卡与断网态残留检查。
-    unsigned (*list_services)(void *ctx, void *prefs, CFStringRef out[], unsigned maxCount);
+    // 将已启用的服务 ID 通过 lv_inspect_add 合并到主服务列表。读取失败返回 false，成功时可以没有服务。
+    bool (*list_services)(void *ctx, void *prefs, lv_inspect_services *list);
 } lv_sc_ops;
 
 enum lv_restore_one_result {
@@ -147,6 +152,20 @@ static inline bool lv_service_in_list(CFStringRef svc, const CFStringRef list[],
         if (CFEqual(svc, list[i])) return true;
     }
     return false;
+}
+
+// 先去重再检查容量，避免恰好装满后遇到重复主服务时误报截断。列表统一持有每个 ID 一次。
+static inline void lv_inspect_add(lv_inspect_services *list, CFStringRef id) {
+    if (!id || CFStringGetLength(id) == 0 || CFStringGetLength(id) > 128) {
+        list->incomplete = true;
+        return;
+    }
+    if (lv_service_in_list(id, list->ids, list->count)) return;
+    if (list->count == LV_MAX_INSPECT_SERVICES) {
+        list->incomplete = true;
+        return;
+    }
+    list->ids[list->count++] = (CFStringRef)CFRetain(id);
 }
 
 static inline enum lv_restore_one_result lv_proxy_restore_one(
@@ -495,13 +514,12 @@ static inline void lv_proxy_inspect_scoped_entry(const void *key, const void *va
 // 当后台内存无待恢复记录（如服务重启后）时，同时只读核查持久化配置（SCPreferences）
 // 与当前运行态生效配置（SCDynamicStoreCopyProxies），绝不修改任何配置：
 // - 避免仅因 Commit 已落盘而 Apply 未生效就误报已清理；
-// - 若运行态无法读取或未提供运行态来源，绝不宣称 clean，返回 LV_RECOVER_UNCONFIRMED。
+// - 枚举不完整或运行态不可读时仅报告已确认的残留，其余返回 LV_RECOVER_UNCONFIRMED。
 static inline enum lv_recover_outcome lv_proxy_txn_inspect_without_record(
     const lv_sc_ops *ops, const CFStringRef services[], unsigned serviceCount, uint16_t expectedPort, uint16_t *residualPortOut
 ) {
     if (residualPortOut) *residualPortOut = 0;
-    if (!ops || (serviceCount == 0 && !ops->list_services)) return LV_RECOVER_UNCONFIRMED;
-    if (serviceCount > LV_MAX_PROXY_SERVICES) serviceCount = LV_MAX_PROXY_SERVICES;
+    if (!ops) return LV_RECOVER_UNCONFIRMED;
 
     void *prefs = ops->prefs_create(ops->ctx);
     if (!prefs) return LV_RECOVER_UNCONFIRMED;
@@ -511,39 +529,21 @@ static inline enum lv_recover_outcome lv_proxy_txn_inspect_without_record(
     }
 
     // 合并传入主服务与持久化配置中全部已启用服务，避免切网后漏检非主网卡残留或断网时误报 unconfirmed。
-    CFStringRef targets[LV_MAX_INSPECT_SERVICES] = {0};
-    bool owned[LV_MAX_INSPECT_SERVICES] = {0};
-    unsigned targetCount = 0;
-    for (unsigned i = 0; i < serviceCount && targetCount < LV_MAX_INSPECT_SERVICES; i++) {
-        if (!services[i] || lv_service_in_list(services[i], targets, targetCount)) continue;
-        targets[targetCount] = services[i];
-        owned[targetCount] = false;
-        targetCount++;
+    lv_inspect_services targets = {0};
+    if (serviceCount > LV_MAX_PROXY_SERVICES) {
+        targets.incomplete = true;
+        serviceCount = LV_MAX_PROXY_SERVICES;
     }
-    if (ops->list_services) {
-        CFStringRef enumerated[LV_MAX_INSPECT_SERVICES] = {0};
-        unsigned listed = ops->list_services(ops->ctx, prefs, enumerated, LV_MAX_INSPECT_SERVICES);
-        if (listed > LV_MAX_INSPECT_SERVICES) listed = LV_MAX_INSPECT_SERVICES;
-        for (unsigned i = 0; i < listed; i++) {
-            if (!enumerated[i]) continue;
-            if (targetCount < LV_MAX_INSPECT_SERVICES && !lv_service_in_list(enumerated[i], targets, targetCount)) {
-                targets[targetCount] = enumerated[i];
-                owned[targetCount] = true;
-                targetCount++;
-            } else {
-                CFRelease(enumerated[i]);
-            }
-        }
-    }
-
+    for (unsigned i = 0; i < serviceCount; i++) lv_inspect_add(&targets, services[i]);
+    bool listed = ops->list_services && ops->list_services(ops->ctx, prefs, &targets);
     bool sawResidual = false;
     bool sawExternal = false;
-    bool sawError = false;
+    bool sawError = !listed || targets.incomplete;
     uint16_t residualPort = 0;
 
-    for (unsigned i = 0; i < targetCount; i++) {
+    for (unsigned i = 0; i < targets.count; i++) {
         void *proto = NULL;
-        enum lv_proto_status pst = ops->proto_open(ops->ctx, prefs, targets[i], &proto, NULL);
+        enum lv_proto_status pst = ops->proto_open(ops->ctx, prefs, targets.ids[i], &proto, NULL);
         if (pst == LV_PROTO_ERROR) {
             sawError = true;
             continue;
@@ -564,9 +564,7 @@ static inline enum lv_recover_outcome lv_proxy_txn_inspect_without_record(
         ops->proto_close(ops->ctx, proto);
     }
 
-    for (unsigned i = 0; i < targetCount; i++) {
-        if (owned[i] && targets[i]) CFRelease(targets[i]);
-    }
+    for (unsigned i = 0; i < targets.count; i++) CFRelease(targets.ids[i]);
 
     ops->prefs_unlock(ops->ctx, prefs);
     ops->prefs_release(ops->ctx, prefs);
@@ -1142,7 +1140,7 @@ static inline enum lv_status lv_proxy_svc_handle_request_detail(
             }
             return st;
         }
-        // 内存无恢复记录（如服务重启或已恢复过）：绝不能盲目回报恢复成功，只读核查当前主服务代理状态。
+        // 内存无恢复记录时，只读核查主服务、持久化的已启用服务和运行态。
         void *watcher = host->watcher_open ? host->watcher_open(host->ctx) : NULL;
         if (!watcher || !host->collect_services) {
             if (watcher && host->watcher_close) host->watcher_close(host->ctx, watcher);
@@ -1155,7 +1153,9 @@ static inline enum lv_status lv_proxy_svc_handle_request_detail(
         uint16_t expectedPort = (port >= 1024 && port <= 65535) ? (uint16_t)port : 0;
         uint16_t residualPort = 0;
         enum lv_recover_outcome outcome = lv_proxy_txn_inspect_without_record(host->sc, active, n, expectedPort, &residualPort);
-        for (unsigned i = 0; i < n; i++) CFRelease(active[i]);
+        for (unsigned i = 0; i < n && i < LV_MAX_PROXY_SERVICES; i++) {
+            if (active[i]) CFRelease(active[i]);
+        }
         if (outcomeOut) *outcomeOut = outcome;
         if (residualPortOut) *residualPortOut = residualPort;
         return LV_OK;

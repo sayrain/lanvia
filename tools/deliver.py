@@ -1,5 +1,6 @@
 """Create a new local delivery. Never overwrite an existing delivery or publish."""
-from brand import BRAND, ROOT
+from brand import BRAND, ROOT, BUILD_PAYLOAD
+from app_artifacts import new_output
 from pathlib import Path
 import hashlib
 import os
@@ -59,16 +60,19 @@ def main():
     manifest=(dist/'SHA256SUMS').read_text().strip().split()
     if len(manifest)!=2 or manifest[1]!=name+'-'+version+'-arm64.dmg':
         raise ValueError('镜像版本与源码版本不一致')
-    target.mkdir(mode=0o700)
-    app=target/(name+'.app')
-    shutil.copytree(dist/app.name,app)
-    subprocess.run(['codesign','--verify','--deep','--strict',app],check=True)
+    with new_output(target) as stage:
+        count=assemble(stage,dist,name,version)
+    print(str(count)+' 份文件已打包并计算 SHA-256')
+
+def assemble(target,dist,name,version):
+    # The verified DMG already contains the full app. Don't leave a second
+    # launchable copy in every local delivery.
     dmg=dist/(name+'-'+version+'-arm64.dmg')
     shutil.copyfile(dmg,target/dmg.name)
     source(target/('lanvia-'+version+'-source.zip'))
     dependencies(target/('lanvia-'+version+'-modules.zip'))
     for f in ['SBOM.cdx.json','ThirdPartyNotices.txt']:
-        shutil.copyfile(app/'Contents/Resources'/f,target/f)
+        shutil.copyfile(BUILD_PAYLOAD/'Contents/Resources'/f,target/f)
     for folder in ['docs','design','assets']:
         shutil.copytree(ROOT/folder,target/folder,ignore=shutil.ignore_patterns('.DS_Store','__pycache__'))
     for name in ['README.md','CHANGELOG.md','THIRD_PARTY.md']:
@@ -76,5 +80,5 @@ def main():
     shutil.copyfile(ROOT/'LICENSE',target/'LICENSE')
     files = sorted(p for p in target.rglob('*') if p.is_file() and p.name!='.DS_Store')
     (target/'SHA256SUMS').write_text(''.join(checksum(p)+'  '+str(p.relative_to(target))+'\n' for p in files))
-    print(str(len(files))+' 份文件已打包并计算 SHA-256')
+    return len(files)
 if __name__=='__main__':main()

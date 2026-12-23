@@ -1,13 +1,14 @@
 """Assemble a flat, explicitly enumerated GitHub release without uploading it."""
 from brand import BRAND, ROOT
 from deliver import checksum
+from verify_image import verified_image
+from app_artifacts import temporary_workspace
 from pathlib import Path
 import os
 import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 
 def regular(path):
     meta=path.lstat()
@@ -27,7 +28,8 @@ def prepare(delivery,out):
         raise ValueError('expected only the signed update and manifest')
     for name in signed:regular(out/name)
     verified=ROOT/'.build/verify-update'
-    subprocess.run([verified,delivery/'Lanvia.app',out],check=True)
+    with verified_image(delivery) as app:
+        subprocess.run([verified,app,out],check=True)
     # The offline modules ZIP belongs only in the local delivery.
     include={f'Lanvia-{version}-arm64.dmg',f'lanvia-{version}-source.zip',
              'SBOM.cdx.json','ThirdPartyNotices.txt'}
@@ -36,8 +38,7 @@ def prepare(delivery,out):
         value,rel=row.split('  ',1)
         if rel in include:hashes[rel]=value
     if set(hashes)!=include:raise ValueError('incomplete delivery')
-    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
-        stage=Path(tmp)
+    with temporary_workspace(out.parent,'.lanvia-release-') as stage:
         for name in sorted(include):
             shutil.copyfile(regular(delivery/name),stage/name)
             if checksum(stage/name)!=hashes[name]:

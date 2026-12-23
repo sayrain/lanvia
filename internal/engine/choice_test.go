@@ -218,6 +218,68 @@ func TestReplacingManuallySelectedMemberWarnsBeforeApproval(t *testing.T) {
 	}
 }
 
+func TestUndoDeleteOnlyFeedRestoresExit(t *testing.T) {
+	const nodes = "proxies: [{name: A, type: socks5, server: 127.0.0.1, port: 4101}, {name: B, type: socks5, server: 127.0.0.1, port: 4102}]"
+	// No MATCH rule: a lost selection would silently turn the rule fallback
+	// into DIRECT, while global mode would reject the same destination.
+	for _, mode := range []string{"rule", "global"} {
+		t.Run(mode, func(t *testing.T) {
+			e := newEngine(t.TempDir(), func(event) {})
+			defer e.close()
+			if err := e.start(""); err != nil {
+				t.Fatal(err)
+			}
+			send := func(c command) any {
+				t.Helper()
+				v, err := e.handle(c)
+				if err != nil {
+					t.Fatal(c.Op, err)
+				}
+				return v
+			}
+			source := nodes
+			if mode == "global" {
+				source += "\nproxy-groups: [{name: Pick, type: select, proxies: [A, B]}]"
+			}
+			p := send(command{Op: "previewFile", Name: "fixture", Text: source}).(event)
+			id := send(command{Op: "applyPreview", ID: p["token"].(string)}).(string)
+			send(command{Op: "mode", Mode: mode})
+			f := e.doc.Feeds[0].Parsed
+			node := f.Nodes[1].ID
+			selected := node
+			if mode == "global" {
+				selected = f.Groups[0].ID
+				send(command{Op: "choose", ID: selected, Selected: node})
+			} else {
+				send(command{Op: "choose", Selected: node})
+			}
+			checkRestored := func() {
+				t.Helper()
+				d := e.router.Decide(policy.Destination{Host: "outside.example.test", Port: 443, Network: "tcp"})
+				got := e.router.Plan().Index.Candidates(d.Target)
+				if e.doc.Feed(id) < 0 || e.doc.Policy.Selected != selected || d.Target != selected || !slices.Equal(got, []string{node}) {
+					t.Fatalf("want original selection %q via %q, got selection %q, target %q, candidates %v", selected, node, e.doc.Policy.Selected, d.Target, got)
+				}
+			}
+			checkDeleted := func() {
+				t.Helper()
+				if len(e.doc.Feeds) != 0 || e.doc.Policy.Selected != "" {
+					t.Fatal("deletion left a dangling exit")
+				}
+			}
+			checkRestored()
+			send(command{Op: "deleteFeed", ID: id})
+			checkDeleted()
+			send(command{Op: "undo"})
+			checkRestored()
+			send(command{Op: "undo"}) // redo deletion
+			checkDeleted()
+			send(command{Op: "undo"})
+			checkRestored()
+		})
+	}
+}
+
 // TestGlobalModeReimportAfterDeletingLastFeed 验证 P2-02：
 // 全局模式下删除最后一个订阅后，重新导入新订阅必须自动初始化有效的全局出口且路由候选非空；
 // 同时保证多订阅删其中一份、旧出口仍有效及普通刷新时绝不随意改变用户的有效选择，且无代理时不擅自回退 DIRECT。

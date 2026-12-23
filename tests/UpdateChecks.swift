@@ -85,6 +85,31 @@ import CryptoKit
         try Data("a".utf8).write(to:deeper)
         try fm.setAttributes([.posixPermissions:0o644],ofItemAtPath:deeper.path)
         let nested=try UpdateStage.fingerprint(app)
+        let stage=UpdateStage(live:app,nonce:UUID())
+        try fm.createDirectory(at:stage.folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        let zip=parent.appendingPathComponent("update.zip")
+        try UpdateStage.run("/usr/bin/ditto",["-c","-k","--keepParent",app.path,zip.path])
+        try stage.extractArchive(zip)
+        let extracted=try UpdateStage.fingerprint(stage.replacement)
+        precondition(extracted==nested && stage.replacement.pathExtension.isEmpty)
+        precondition(!fm.fileExists(atPath:stage.folder.appendingPathComponent("Lanvia.app").path))
+        try mustReject(.storage){try stage.extractArchive(zip)}
+        // A transaction that the installer has claimed may contain the only
+        // working rollback copy. A stale preference must not erase it.
+        try fm.createDirectory(at:stage.pending,withIntermediateDirectories:false)
+        try stage.claimPending()
+        stage.discardInterruptedDownload()
+        precondition(fm.fileExists(atPath:stage.replacement.path))
+        try mustReject(.storage){try stage.claimPending()}
+        try fm.createDirectory(at:stage.pending,withIntermediateDirectories:false)
+        try Data("receipt".utf8).write(to:stage.receipt)
+        stage.discardInterruptedDownload()
+        precondition(fm.fileExists(atPath:stage.receipt.path))
+        try fm.removeItem(at:stage.receipt)
+        stage.discardInterruptedDownload()
+        precondition(!fm.fileExists(atPath:stage.folder.path))
+        stage.discard()
+        precondition(!fm.fileExists(atPath:stage.folder.path) && fm.fileExists(atPath:app.path))
         let expected="Contents/Resources/文 件\t-\t\(fileDigest)\nfile\t-\t\(fileDigest)\n"
         precondition(nested==UpdatePackage.digest(Data(expected.utf8)))
         try fm.removeItem(at:deeper)

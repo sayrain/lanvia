@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	M "github.com/sagernet/sing/common/metadata"
@@ -30,6 +31,66 @@ import (
 	"lanvia/internal/policy"
 	"lanvia/internal/vpn"
 )
+
+// A new network or a replaced node may keep exactly the same ID and target.
+// Delay both resolvers to force a late completion from the previous plan.
+func TestExitDNSInflightBoundToPlan(t *testing.T) {
+	for _, replace := range []bool{true, false} {
+		t.Run(map[bool]string{true: "network", false: "node"}[replace], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				node := catalog.Node{Kind: "http", ID: "same", Server: "127.0.0.1", Port: 4080}
+				type resolver struct {
+					release chan struct{}
+					calls   atomic.Int32
+				}
+				plan := func(s *resolver) *Plan {
+					return &Plan{Network: catalog.Network{Dial: func(context.Context, string, string) (net.Conn, error) {
+						s.calls.Add(1)
+						<-s.release
+						return nil, Unavailable
+					}}}
+				}
+				old, next := &resolver{release: make(chan struct{})}, &resolver{release: make(chan struct{})}
+				r := New(plan(old), vpn.New(nil), observe.New(observe.Archive{}))
+				query := func() <-chan error {
+					p, n := r.Plan(), node
+					done := make(chan error, 1)
+					go func() {
+						_, err := r.resolveExitV4(t.Context(), p, n, "test.example")
+						done <- err
+					}()
+					synctest.Wait()
+					return done
+				}
+				first := query()
+				if replace {
+					r.ReplaceNetwork(plan(next))
+				} else {
+					node.Port++
+					r.Install(plan(next))
+				}
+				second := query()
+				if old.calls.Load() != 1 || next.calls.Load() != 1 {
+					t.Errorf("expected one lookup per plan, got %d and %d", old.calls.Load(), next.calls.Load())
+				}
+				close(old.release)
+				synctest.Wait()
+				if err := <-first; err != Unavailable {
+					t.Errorf("old plan returned %v", err)
+				}
+				r.Update(r.Plan()) // metadata refresh must still coalesce
+				third := query()
+				if next.calls.Load() != 1 {
+					t.Error("old completion removed new in-flight lookup")
+				}
+				close(next.release)
+				if a, b := <-second, <-third; a == nil || a != b || a == Unavailable {
+					t.Errorf("new callers did not share their own result: %v, %v", a, b)
+				}
+			})
+		})
+	}
+}
 
 // A loopback DNS-over-TCP server standing in for the public resolver reached
 // through the exit. It counts every query so the test can prove the name was

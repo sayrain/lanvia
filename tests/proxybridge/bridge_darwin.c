@@ -110,6 +110,12 @@ static void mock_prefs_release(void *ctx, void *prefs) {
     (void)ctx;
     (void)prefs;
 }
+static bool mock_list_services(void *ctx, void *prefs, lv_inspect_services *list) {
+    (void)ctx;
+    (void)prefs;
+    lv_inspect_add(list, kBridgeServiceID);
+    return true;
+}
 static enum lv_proto_status mock_live_proxies_get(void *ctx, CFDictionaryRef *cfgOut) {
     lv_bridge *b = (lv_bridge *)ctx;
     if (cfgOut) *cfgOut = NULL;
@@ -276,6 +282,7 @@ void *lv_bridge_new(void) {
         .proto_get = mock_proto_get,
         .proto_set = mock_proto_set,
         .live_proxies_get = mock_live_proxies_get,
+        .list_services = mock_list_services,
     };
     b->host = (lv_proxy_host_ops){
         .ctx = b,

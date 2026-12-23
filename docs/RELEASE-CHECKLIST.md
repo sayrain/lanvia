@@ -1,6 +1,12 @@
 # Lanvia（岚渡）发布前检查
 
-0.13.1 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 正式版本，新增 VLESS / VMess / Trojan over gRPC 传输支持、彻底分离企业 VPN 网关临时授权资源、修复防泄漏检测与订阅 TLS 降级保护、完善代理残留与更新重查保护，并全面修补前后端交互与原生表单体验缺陷。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.2 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本，改进更新与测试副本清理、分流与 DNS、系统代理恢复、TUN 启动和 Wi-Fi 登录确认。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+
+## v0.13.2 本地验证
+
+- 对照[本机记录](TEST-REPORT.md)检查分流、代理与订阅回归、原生操作、更新交接和回退。核对磁盘镜像、更新包与本地签名应用内容一致。
+- 运行 `artifacts-test`，检查测试应用的登记、偏好、挂载及临时目录。确认交付目录不含额外可启动的应用。
+- 从旧版本升级由旧更新器执行。分别核对旧版读取新清单的兼容性与新版更新器的临时目录行为。
 
 ## v0.13.1 本地验证
 
@@ -50,4 +56,4 @@
 5. 准备带 Developer ID 的版本时，按最终身份从内到外签署。内核签名变化时重新生成服务端要求和所有组件哈希，再签主包与镜像。核对 Hardened Runtime、最小权限和注册行为。依照 [Apple 公证指引](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)完成公证和票据验证，在干净设备测试实际下载路径。最终封装后重新生成与验证所有散列。
 6. 仅在离线环境使用受保护的私钥生成签名清单。核对更新版本、构建号、最低系统版本、回退防护、更新公钥和恢复路径，不上传密钥。密钥丢失或泄露时停止发布，按[恢复步骤](UPDATES.md)处理。
 7. 离线依赖包 `lanvia-*-modules.zip` 仅保留在本地完整交付目录，禁止上传到 GitHub。分别核对[本地离线重建和公开源码构建](DEVELOPMENT.md)，确认公开源码可按 `go.mod`、`go.sum` 获取并校验依赖。
-8. 上传前核对发布说明、标签和[公开附件清单](UPDATES.md#github-发布附件)。只上传 7 个文件。公开 `SHA256SUMS` 必须恰好列出其余 6 个文件，不能混用本地完整交付的校验文件。发布后检查 Latest 入口、签名清单、下载件散列和对应源码。用 `.build/verify-update dist/Lanvia.app --online` 核对实际更新链。
+8. 运行 `make GOPROXY=off artifacts-test`，确认测试结束后无本次登记、偏好或挂载残留，交付目录只通过 DMG 提供应用。上传前核对发布说明、标签和[公开附件清单](UPDATES.md#github-发布附件)。只上传 7 个文件。公开 `SHA256SUMS` 必须恰好列出其余 6 个文件，不能混用本地完整交付的校验文件。发布后检查 Latest 入口、签名清单、下载件散列和对应源码。用 `.build/verify-update dist/Lanvia.payload --online` 核对实际更新链。

@@ -98,13 +98,13 @@ func TestGatewaySessionScope(t *testing.T) {
 			}
 		}
 		all := send(command{Op: "rules"}).([]policy.Rule)
-		if len(all) != 1+len(want) || all[0].Source != "company" {
-			t.Errorf("unexpected full list of company rules: %d", len(all))
+		if len(all) != 1+len(want)+len(e.doc.Policy.Local) || all[0].Source != "company" {
+			t.Errorf("unexpected full list of rules: %d", len(all))
 		}
 		lan := e.router.Decide(printer)
 		page := send(command{Op: "rulePage", Query: observe.Query{Search: "#" + fmt.Sprint(lan.Order), Limit: 1}}).(event)
 		found := page["rows"].([]listedRule)
-		if lan.Rule != "LAN" || lan.Order != 3+len(want) || len(found) != 1 || found[0].Kind != "LAN" {
+		if lan.Rule != "LAN" || lan.Order != 3+len(want)+len(e.doc.Policy.Local) || len(found) != 1 || found[0].Kind != "LAN" {
 			t.Errorf("LAN position drift: %+v", lan)
 		}
 		flows := e.book.View(observe.Query{Section: "connections", Limit: 10, Search: fmt.Sprintf("#%d", lan.Order)})
@@ -168,6 +168,7 @@ func TestGatewaySessionScope(t *testing.T) {
 	// Hold the hand-off after admission but before the manager publishes
 	// its link. Cancellation here must leave no visible or usable grants.
 	send(command{Op: "mode", Mode: "rule"})
+	send(command{Op: "localRules", Rules: []policy.Rule{{Kind: "DOMAIN", Value: "override.test", Target: policy.Block}}})
 	e.vpn.BeforeConnect = func(ctx context.Context, info vpn.Info) error {
 		if err := e.admit(ctx, info); err != nil {
 			return err
@@ -188,17 +189,20 @@ func TestGatewaySessionScope(t *testing.T) {
 		t.Fatal("fixture did not reach admission hand-off")
 	}
 	pending := send(command{Op: "rulePage", Query: observe.Query{Group: "gateway", Limit: 20}}).(event)
-	if pending["count"] != 0 || len(send(command{Op: "rules"}).([]policy.Rule)) != 1 {
+	all := send(command{Op: "rules"}).([]policy.Rule)
+	if pending["count"] != 0 || len(all) != 2 || all[0].Source != "company" || all[1].Source != "local" {
 		t.Error("pending grants exposed before the link was established")
 	}
 	// 准入交接期内 rulePage 的普通规则 order 必须与 p.Table 实际序号对齐（不因未公开的 gateway 规则产生偏移错位）
 	allPending := send(command{Op: "rulePage", Query: observe.Query{Group: "local", Limit: 20}}).(event)
 	localRows := allPending["rows"].([]listedRule)
-	if len(localRows) == 1 {
-		dec := e.router.Decide(policy.Destination{Host: "override.test", Port: 443, Network: "tcp"})
-		if dec.Order != localRows[0].Order {
-			t.Errorf("pending admission rulePage order=%d drifted from table Decide order=%d", localRows[0].Order, dec.Order)
-		}
+	if len(localRows) != 1 || localRows[0].Value != "override.test" {
+		t.Fatalf("missing local rule during admission: %+v", localRows)
+	}
+	dec := e.router.Decide(policy.Destination{Host: "override.test", Port: 443, Network: "tcp"})
+	// One manual domain, two pending grants and loopback precede our rule.
+	if dec.Source != "local" || dec.Target != policy.Block || dec.Order != 5 || localRows[0].Order != dec.Order {
+		t.Errorf("pending admission rulePage order=%d, decision %+v", localRows[0].Order, dec)
 	}
 	match(a.Host, 443, policy.Direct)
 	send(command{Op: "disconnect"})

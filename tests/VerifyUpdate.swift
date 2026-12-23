@@ -38,7 +38,7 @@ import Foundation
         try fm.createDirectory(at:stage.folder,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         let file=workspace.appendingPathComponent(info.asset)
         try bytes.write(to:file,options:.withoutOverwriting)
-        try UpdateStage.run("/usr/bin/ditto",["-x","-k",file.path,stage.folder.path])
+        try stage.extractArchive(file)
         print("Archive extracted. Checking signed file tree and bundle…")
         try stage.verifyReplacement(info,source:older)
         print("Replacement verified. Comparing against original build…")

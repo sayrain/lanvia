@@ -12,15 +12,13 @@ import plistlib
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
-import uuid
+from app_fixture import BASE,fixture_info,gui_fixture,temporary_workspace
 
 root=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(root/'tools'))
 from package_update import BRAND,package,sign,swift_signer,checked_hash
 os.chdir(root)
-base=root/'dist/Lanvia.app'
 build=root/'.build'
 def run(*args):
     subprocess.run(args,check=True)
@@ -35,11 +33,11 @@ def helper(file,role):
     return checked_hash(file)
 
 def prepare_app(dest,identity,public,ui,updater,oldcore,installer_hash,core_hash,version=None,build_num=None,use_old_core=False):
-    shutil.copytree(base,dest)
+    shutil.copytree(BASE,dest)
     contents=dest/'Contents'
     info=contents/'Info.plist'
     p=plistlib.loads(info.read_bytes())
-    p['CFBundleIdentifier']=identity
+    fixture_info(p,identity)
     p['LanviaUpdateKey']=public
     p['LanviaCodeHashes']['update']=installer_hash
     if use_old_core:
@@ -58,13 +56,13 @@ def scenario(tmp,mode,identity,public,key,tools):
     signer,ui,updater,oldcore,installer_hash,core_hash=tools
     for sub in ['Applications','candidate']:(tmp/sub).mkdir()
     current=tmp/'Applications/Lanvia.app'
-    replacement=tmp/'candidate/Lanvia.app'
+    replacement=tmp/'candidate'/BASE.name
     (tmp/'mode').write_text(mode)
     prepare_app(current,identity,public,ui,updater,oldcore,installer_hash,core_hash,version='0.0.1',build_num=1,use_old_core=True)
 
     if mode=='recheck-replace':
         # 构造两份合法升级包：首包 v0.0.2 (build 2)，随后发现更高有效版本 BRAND['version'] (BRAND['build'])
-        mid=tmp/'candidate-mid/Lanvia.app'
+        mid=tmp/'candidate-mid'/BASE.name
         mid.parent.mkdir()
         prepare_app(mid,identity,public,ui,updater,oldcore,installer_hash,core_hash,version='0.0.2',build_num=2,use_old_core=False)
         prepare_app(replacement,identity,public,ui,updater,oldcore,installer_hash,core_hash,use_old_core=False)
@@ -87,7 +85,7 @@ def scenario(tmp,mode,identity,public,key,tools):
     archive=tmp/payload['asset']
     if mode in ('recheck-bad-new','recheck-download-fail'):
         # Sign a real newer build before damaging one byte of the archive.
-        newer=tmp/'newer/Lanvia.app'
+        newer=tmp/'newer'/BASE.name
         newer.parent.mkdir()
         prepare_app(newer,identity,public,ui,updater,oldcore,installer_hash,core_hash,
                     version='9.9.9',build_num=BRAND['build']+1)
@@ -113,11 +111,19 @@ def scenario(tmp,mode,identity,public,key,tools):
 
     # -W observes the initial instance. A successful update launches a
     # distinct instance through NSWorkspace; its receipt must also appear.
-    subprocess.run(['/usr/bin/open','-n','-W',current],check=True,timeout=75)
+    def launch():
+        subprocess.run(['/usr/bin/open','-n','-W',current],check=True,timeout=75)
     def events(prefix):return list(tmp.glob(prefix+'-*'))
+    launch()
+    if mode=='interrupted':
+        folders=list(current.parent.glob('.lanvia-update-*'))
+        assert events('interrupted') and events('staged-payload') and len(folders)==1
+        assert (folders[0]/'pending').is_dir() and not list(folders[0].rglob('*.app'))
+        (tmp/'mode').write_text('disabled')
+        launch()
     install_modes={'success','defer','stale-proxy','recheck-fail','recheck-same','recheck-bad-new','recheck-download-fail','recheck-replace','recheck-cancel'}
     relaunch_modes=install_modes|{'rollback','badcore'}
-    tag={'rollback':'restored','badcore':'restored','disabled':'opted-out','cancel':'cancelled'}.get(mode,'booted' if mode in install_modes else 'stopped')
+    tag={'rollback':'restored','badcore':'restored','disabled':'opted-out','interrupted':'opted-out','cancel':'cancelled'}.get(mode,'booted' if mode in install_modes else 'stopped')
     deadline=time.monotonic()+75
     while time.monotonic()<deadline:
         if events(tag) and not list(current.parent.glob('.lanvia-update-*')):break
@@ -135,7 +141,9 @@ def scenario(tmp,mode,identity,public,key,tools):
     assert len(events('downloaded'))==expected_downloads,(mode,'download count',seen)
 
     if mode=='success':
-        assert events('awaited-user') and events('handoff'),seen
+        assert events('staged-payload') and events('awaited-user') and events('handoff'),seen
+    if mode=='corrupted-staged':
+        assert events('damaged-payload') and events('stopped-corrupted') and not events('handoff'),seen
     if mode=='defer':
         assert events('deferred') and events('handoff'),seen
     if mode=='stale-proxy':
@@ -155,7 +163,7 @@ def scenario(tmp,mode,identity,public,key,tools):
         assert len(events('request-waiting'))==len(events('request-cancelled'))==1,seen
 
     if mode in relaunch_modes:
-        assert events('handoff'),seen
+        assert events('handoff') and events('protected-backup'),seen
         assert len(events('start-'+BRAND['version']))==1,seen
         assert len(events('start-0.0.1'))==(2 if mode in ('rollback','badcore') else 1),seen
         if mode=='rollback':assert events('failed-start'),seen
@@ -168,22 +176,23 @@ def scenario(tmp,mode,identity,public,key,tools):
             time.sleep(.1)
         else:raise AssertionError((mode,'fixture failed to quit',seen))
     else:
-        assert len(events('start'))==1,seen
+        assert len(events('start'))==(2 if mode=='interrupted' else 1),seen
     assert checked_hash(current)==(payload['cdhash'] if mode in install_modes else original),seen
-    print('PASS',mode,'· formal manual handoff, signed state and cleanup verified',flush=True)
 
 ALL_MODES=[
     'success','defer','stale-proxy','recheck-fail','recheck-same','recheck-download-fail','recheck-bad-new','recheck-replace','recheck-cancel','corrupted-staged',
-    'disabled','current','cancel','signature','archive','tree','cdhash','rollback','badcore'
+    'disabled','current','cancel','signature','archive','tree','cdhash','rollback','badcore','interrupted'
 ]
 
 def main():
     modes=sys.argv[1:] or ALL_MODES
     assert set(modes)<=set(ALL_MODES)
-    signer=swift_signer()
-    # Persistent compiled test components for an incremental second test run.
-    components=build/'update-fixtures'
-    components.mkdir(exist_ok=True)
+    build.mkdir(exist_ok=True)
+    with temporary_workspace(build,'update-fixtures-') as components:
+        run_scenarios(modes,components)
+
+def run_scenarios(modes,components):
+    signer=swift_signer(components)
     ui,updater,oldcore=[components/f for f in ('Lanvia','lanvia-update','lanvia-core')]
     swift(ui,[*sorted((root/'mac').glob('*.swift')),'tests/UpdateScenario.swift'])
     swift(updater,['mac/UpdateKit.swift','helper/UpdateHost.swift'])
@@ -191,11 +200,12 @@ def main():
     run('go','build','-trimpath','-buildvcs=false','-mod=readonly','-ldflags',flags,'-o',oldcore,'./cmd/lanvia-core')
     tools=(signer,ui,updater,oldcore,helper(updater,'update'),helper(oldcore,'core'))
     for mode in modes:
-        with tempfile.TemporaryDirectory(dir=build,prefix='update-test-') as d:
-            tmp=Path(d)
+        with gui_fixture(update=True) as (tmp,identity):
             key=tmp/'fixture.key'
             public=subprocess.check_output([signer,'create',key],text=True).strip()
             assert public!=BRAND['updatePublicKey']
-            scenario(tmp,mode,'local.lanvia.test.u'+uuid.uuid4().hex,public,key,tools)
+            scenario(tmp,mode,identity,public,key,tools)
+        assert not tmp.exists()
+        print('PASS',mode,'· formal manual handoff, signed state and cleanup verified',flush=True)
 
 if __name__=='__main__':main()

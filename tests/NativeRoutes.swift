@@ -13,7 +13,8 @@ extension NativeChecks {
             let c=Core()
             var status:Int32=1
             do {
-                try check(Brand.bundleID=="local.lanvia.qa","unexpected QA identity")
+                try check(Brand.bundleID.range(of:#"^local\.lanvia\.qa\.u[0-9a-f]{32}$"#,options:.regularExpression) != nil,
+                          "unexpected QA identity")
                 c.launch()
                 try await wait("offline core"){c.ready}
                 if authentication { try await checkVerification(c) }
@@ -22,6 +23,7 @@ extension NativeChecks {
                     try await checkRouting(c)
                     try await checkReviews(c)
                     try await checkStaleProxyCleanAndSettingsEntry(c)
+                    try checkGuardJournalAndTunnelSetup(c)
                     try await checkWiFiPause(c)
                     try await checkUpgradeAndWiFiGuards(c)
                 }
@@ -396,6 +398,86 @@ extension NativeChecks {
         try check(probeStatus.label=="响应异常" && probeStatus.advice.contains("204"),"probe_status guidance missing")
     }
 
+    private static func checkGuardJournalAndTunnelSetup(_ c: Core) throws {
+        let savedService = c.serviceState, savedFailure = c.tunnelFailure
+        let savedSheet = c.sheetActive, savedSheetIssue = c.sheetIssue
+        defer {
+            c.proxyGuard = nil
+            c.proxyChanging = false
+            c.systemProxy = false
+            c.qaHasProxyJournal = false
+            c.networkServiceChanging = false
+            c.serviceState = savedService
+            c.tunnelFailure = savedFailure
+            c.sheetActive = savedSheet
+            c.sheetIssue = savedSheetIssue
+            c.qaServiceCheck = nil
+            c.qaStartTunnel = nil
+            c.clearMessages()
+        }
+
+        // A fresh control has a real release pipe but never starts a helper in QA.
+        c.qaHasProxyJournal = true
+        c.proxyGuard = ProxyControl { _, _ in }
+        c.systemProxy = true
+        try check(c.hasRecovery && !c.needsProxyRecovery && !c.canRetryProxyRecovery && c.canPauseForWiFi,
+                  "an active stand-alone lease owns its journal and must allow Wi-Fi pause")
+        try check(!c.readyToRestartExplicit, "a live guard must still block restart")
+        let nav = Navigation(), menu = StatusMenu(core: c, navigation: nav)
+        menu.menuNeedsUpdate(menu.menu)
+        guard let item = menu.menu.item(withTitle: "系统代理"), item.isEnabled, item.state == .on,
+              menu.menu.item(withTitle: "登录 Wi-Fi…")?.isEnabled == true else {
+            throw Failure.check("live guard should expose normal proxy and Wi-Fi controls")
+        }
+        menu.menu.performActionForItem(at: menu.menu.index(of: item))
+        try check(c.proxyChanging && !c.canPauseForWiFi, "turning off an active guard must start release")
+        // Simulate a guard exiting without clearing its journal.
+        c.proxyGuard = nil
+        c.proxyChanging = false
+        c.systemProxy = false
+        try check(c.needsProxyRecovery && c.canRetryProxyRecovery && !c.canPauseForWiFi && !c.readyToRestartExplicit,
+                  "an orphaned journal must block pause and restart")
+        c.qaHasProxyJournal = false
+
+        // Share the installation completion and startup guards with the setup sheet.
+        c.sheetActive = true
+        c.sheetIssue = "previous attempt"
+        c.manageNetworkService(register: true) { _ in }
+        try check(c.sheetIssue == Message.text("tun_unavailable") && c.issue.isEmpty,
+                  "setup failures must be visible in the open sheet")
+        var events: [String] = []
+        c.qaServiceCheck = { events.append("check") }
+        c.qaStartTunnel = { done in events.append("start"); done(true) }
+        for (repair, loaded, matching) in [(false, true, true), (true, true, true),
+                                         (false, false, true), (true, true, false)] {
+            events = []
+            c.serviceState = repair ? "enabled" : "absent"
+            c.tunnelFailure = repair ? "tun_outdated" : ""
+            c.networkServiceChanging = true
+            c.toggleTunnel(true)
+            try check(events.isEmpty && c.issue == Message.text("busy"), "active install must block TUN")
+            c.clearMessages()
+            c.sheetIssue = ""
+            let snap = SystemDaemon.Snapshot(filesInstalled: true, loaded: loaded,
+                                             binaryMatches: matching, needsMetadataRefresh: false)
+            c.finishServiceChange(snap, hasBundled: true, register: true, repair: repair) { ok in
+                events.append(ok ? "ready" : "failed")
+                if ok { c.toggleTunnel(true) }
+            }
+            let success = loaded && matching
+            try check(!c.networkServiceChanging && c.issue.isEmpty && c.sheetIssue.isEmpty == success &&
+                      (!success || (c.serviceState == "enabled" && !c.serviceOutdated)) &&
+                      events == (success ? ["check", "ready", "start"] : ["failed"]),
+                      "service change must release the busy guard before callback: \(events)")
+        }
+        c.sheetActive = false
+        c.sheetIssue = ""
+        let absent = SystemDaemon.Snapshot(filesInstalled: false, loaded: false, binaryMatches: false,
+                                           needsMetadataRefresh: false)
+        c.finishServiceChange(absent, hasBundled: true, register: true, repair: false, onReady: nil)
+        try check(!c.issue.isEmpty && c.sheetIssue.isEmpty, "settings must still show service errors")
+    }
+
     // Real child processes and loopback listener. Only the link indications,
     // privileged grants and probe responses are replaced; QA never opens a browser.
     private static func checkWiFiPause(_ c: Core) async throws {
@@ -419,6 +501,34 @@ extension NativeChecks {
         try check(nav.confirmWiFiLogin && c.wifiPause == nil && isLocalPortListening(port),
                   "menu must ask before disconnecting")
         nav.confirmWiFiLogin = false
+        nav.page = .subscriptions
+        nav.edit(.feed, ["name":"draft"])
+        let input = SubscriptionAddressField(frame: .zero)
+        input.stringValue = "draft.example.test"
+        nav.subscriptionInput = input
+        menu.menu.performActionForItem(at: menu.menu.index(of: login))
+        try check(nav.confirmWiFiLogin && nav.editor == .feed && nav.page == .subscriptions,
+                  "Wi-Fi confirmation must leave the current sheet in place")
+        nav.confirmWiFiLogin = false
+        try check(nav.original.string("name") == "draft" && nav.subscriptionInput === input &&
+                  input.stringValue == "draft.example.test" && c.wifiPause == nil && isLocalPortListening(port),
+                  "cancelled Wi-Fi login discarded an editor draft or changed the network")
+        nav.requestWiFiLogin()
+        c.qaHasProxyJournal = true
+        nav.proceedWithWiFiLogin(c)
+        c.qaHasProxyJournal = false
+        try check(nav.editor == .feed && nav.page == .subscriptions && c.wifiPause == nil,
+                  "a blocked pause must not discard the draft")
+        nav.requestWiFiLogin()
+        nav.proceedWithWiFiLogin(c)
+        try check(!nav.confirmWiFiLogin && nav.editor == nil && nav.page == .overview &&
+                  input.stringValue.isEmpty && c.wifiPause?.problem == .manual,
+                  "only confirmed Wi-Fi login should discard the draft and start a pause")
+        try await wait("manual Wi-Fi login released core") { c.wifiPause?.phase == .waiting && !c.ready }
+        c.resumeAfterWiFi(restore: false)
+        try await wait("manual Wi-Fi login returned") { c.ready && c.wifiPause == nil }
+        _ = try await reply(c, "proxy", ["on": true, "port": port])
+        try await wait("listener after manual Wi-Fi login") { c.proxyPort == port && isLocalPortListening(port) }
         _ = try await reply(c, "preference", ["name":"alerts","value":true])
         var observed = [String]()
         c.qaAfterResponse = { observed.append($0.string("op")) }

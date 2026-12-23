@@ -7,7 +7,7 @@ import plistlib
 import select
 import signal
 import subprocess
-import tempfile
+from app_fixture import temporary_workspace
 
 root=Path(__file__).resolve().parents[1]
 guard=root/'.build/guard-test'
@@ -27,8 +27,7 @@ def start(op='enable',status='on',**extra):
     if status!='on': assert p.wait(3)==(0 if status in ('off','none') else 1 if status!='invalid' else 2)
     return p
 
-with tempfile.TemporaryDirectory(prefix='lanvia-guard-test-',dir=root/'.build') as td:
-    d=Path(td)
+with temporary_workspace(root/'.build','lanvia-guard-test-') as d:
     cfg=d/'fixture.plist'
     journal=d/'proxy-recovery.lv'
     refusal=d/'refuse'

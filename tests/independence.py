@@ -11,7 +11,7 @@ import sys
 root=Path(__file__).resolve().parents[1]
 brand=json.loads((root/'brand.json').read_text())
 expected=os.environ.get('LANVIA_BUNDLE_ID',brand['bundleID'])
-app=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root/'dist/Lanvia.app'
+app=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else root/'dist/Lanvia.payload'
 contents=app/'Contents'
 resources=contents/'Resources'
 assert not app.is_symlink() and app.is_dir()

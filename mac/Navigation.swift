@@ -81,14 +81,16 @@ final class Navigation:ObservableObject {
     @Published var focusSignal = 0
     @Published var confirmWiFiLogin = false
     func requestWiFiLogin() {
-        let hadSheet = editor != nil
-        if hadSheet { dismiss() }
-        show(.overview)
-        if hadSheet {
-            DispatchQueue.main.async { [weak self] in self?.confirmWiFiLogin = true }
-        } else {
-            confirmWiFiLogin = true
-        }
+        closeMenu?()
+        bringForward?()
+        confirmWiFiLogin = true
+    }
+    func proceedWithWiFiLogin(_ core: Core) {
+        confirmWiFiLogin = false
+        guard core.canPauseForWiFi else { return }
+        if editor != nil { dismiss() }
+        page = .overview
+        core.pauseForWiFi(.manual)
     }
     @Published var selectedFeed = ""
     @Published var selectedGroup = ""

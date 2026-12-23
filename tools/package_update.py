@@ -13,19 +13,18 @@ import plistlib
 import re
 import stat
 import subprocess
-import tempfile
 import zipfile
-from brand import BRAND, ROOT
+from app_artifacts import new_output
+from brand import BRAND, ROOT, BUILD_PAYLOAD
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
-def swift_signer():
-    work=ROOT/'.build'
+def swift_signer(work=ROOT/'.build'):
     work.mkdir(exist_ok=True)
     program=work/'sign-update'
     subprocess.run(['xcrun','swiftc','-parse-as-library','-swift-version','5','-module-cache-path',
-                    work/'clang',ROOT/'tools/SignUpdate.swift','-o',program],check=True)
+                    ROOT/'.build/clang',ROOT/'tools/SignUpdate.swift','-o',program],check=True)
     return program
 
 def checked_hash(app):
@@ -36,7 +35,7 @@ def checked_hash(app):
 def files_and_hash(app,archive):
     records=[]
     total=0
-    if app.is_symlink() or app.name!='Lanvia.app':
+    if app.is_symlink() or app.name not in ('Lanvia.app',BUILD_PAYLOAD.name):
         raise ValueError('unexpected app')
     with zipfile.ZipFile(archive,'x') as out:
         for f in sorted(app.rglob('*')):
@@ -94,20 +93,16 @@ def main():
     args=parser.parse_args()
     out=args.destination.resolve()
     key=args.private_key.absolute()
-    app=ROOT/'dist/Lanvia.app'
+    app=BUILD_PAYLOAD
     if (key.is_symlink() or key.resolve().is_relative_to(ROOT) or key.resolve().is_relative_to(out)
         or out.exists() or out.is_relative_to(ROOT)):
         raise SystemExit('请选择仓库外的独立密钥和新的输出目录。')
     subprocess.run(['python3','tests/bundle.py'],cwd=ROOT,check=True)
     subprocess.run(['python3','tests/independence.py'],cwd=ROOT,check=True)
     signer=swift_signer()
-    with tempfile.TemporaryDirectory(dir=out.parent) as work:
-        stage=Path(work)
+    with new_output(out) as stage:
         meta=package(app,stage,signer,key)
         if (meta['version'],meta['build'],meta['bundleID'])!=(BRAND['version'],BRAND['build'],BRAND['bundleID']):
             raise ValueError('release metadata')
-        out.mkdir(mode=0o700)
-        for name in (meta['asset'],'Lanvia-update.json'):
-            (stage/name).rename(out/name)
-        print(meta['asset'],meta['size'],meta['sha256'])
+    print(meta['asset'],meta['size'],meta['sha256'])
 if __name__=='__main__':main()

@@ -2,13 +2,15 @@
 
 ## 怎样使用
 
-**已安装 0.12.1 及以上版本的用户可在应用内直接升级到 0.13.1。** 请注意两阶段差异：
+**已安装 0.12.1 及以上版本的用户可在应用内直接升级到 0.13.2。** 请注意两阶段差异：
 - **从 0.12.1 升级至 0.13.x 时**：实际执行更新重启的是正在运行的旧版 `0.12.1` 更新器，下载并校验完成后会在空闲状态下自动重启交接；
 - **运行 0.13.0 及后续版本时**，下载并校验通过后，由你选择立即重启更新或稍后安装。重新检查时取消、断网或新包校验失败，应用会复核之前的就绪包，保留完好的旧包并丢弃损坏或失效的包。
 
-**从 0.12.x 升级到 0.13.1 后，首次使用 TUN 需最后授权同步更新一次后台网络服务**；从 `0.13.0` 升级至 `0.13.1` 及未来同证书版本时，后台网络服务将在空闲时通过五重代码签名与防降级校验自动完成免密同步更新（校验不适用时自动退回管理员授权）。
+**从 0.12.x 升级到 0.13.2 后，首次使用 TUN 需最后授权同步更新一次后台网络服务**；从 `0.13.0` 或 `0.13.1` 升级至 `0.13.2` 及未来同证书版本时，后台网络服务将在空闲时通过五重代码签名与防降级校验自动完成免密同步更新（校验不适用时自动退回管理员授权）。
 
-**首次安装或手动升级** 请打开[发布页](https://github.com/sayrain/lanvia/releases/latest)，下载 arm64 DMG，退出旧版后将 `Lanvia.app` 拖入 `/Applications` 或 `~/Applications` 后启动。避免从只读镜像、下载目录或符号链接运行。
+**关于搜索中的重复应用**　升级由当前运行的版本执行。0.13.2 开始，更新器在准备和回退时使用私有目录存放应用内容，避免产生可被搜索到的临时版本。从旧版首次升级到 0.13.2 仍由旧更新器处理。
+
+**首次安装或手动升级** 请打开[发布页](https://github.com/sayrain/lanvia/releases/latest)，下载 arm64 DMG。退出旧版，将 `Lanvia.app` 拖入 `/Applications` 或 `~/Applications`，推出镜像再从安装位置启动。升级时沿用原安装位置。
 
 - 「设置 → 启动时自动检查更新」默认开启；关闭后仍可随时通过「Lanvia → 检查并更新…」或设置页手动检查。
 - 企业 VPN、TUN、系统代理、受管理的连接或本地监听仍在使用时，应用会阻止重启更新。发现失效的本机代理端口时，即使没有恢复日志，也要先到「设置 → 恢复系统代理」核对并清理。旧版后台服务无法确认恢复时，只有在无监听、无残留且只读核查确认代理已解除后，才能手动重启更新。
@@ -22,6 +24,8 @@
 4. 非特权助手仅接受正在运行的父进程从继承管道提供的事务标识。复核应用和清单，在主程序确认空闲并正常退出后，以 [renamex_np 的 RENAME_SWAP](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/rename.2) 交换两个应用目录。然后调用 [NSWorkspace](https://developer.apple.com/documentation/appkit/nsworkspace/openapplication%28at%3Aconfiguration%3Acompletionhandler%3A%29) 打开新版，不修改系统服务、路由或登录项。
 5. 新版收到配套内核的首份有效状态后写入本次回执。助手核对上一版再清理。若无法启动或新版在确认前退出，助手会确认没有运行中的同标识实例，尝试原子恢复并打开旧版。自动检查会跳过刚失败的构建，可手动重试。若新版仍在运行却 60 秒没有回执，可能正在等待系统授权。助手不强制终止它，保留同目录 `.lanvia-update-<UUID>` 内的上一版。不要在安装过程中手动移除临时目录。
 6. 恢复只涉及应用文件。升级前建议备份配置。数据格式、钥匙串、网络服务的签名要求及授权可能随版本变化。出现问题时先退出应用、保全资料、核对当前版本及备份，再按[安装与回退](INSTALL.md)处理。不要用不受信任的旧版读取新数据。
+
+当前源码中的更新器保留 ZIP 里的 `Lanvia.app/` 结构以兼容旧客户端，解压时直接写入私有目录中的 `payload`。原子交换后，同一路径保存待确认的旧版。下次启动仅检查本应用记录的、尚未交给安装助手的暂存目录，跳过已被助手接手、带回执或有额外文件的目录。首次从旧版升级时仍由已安装的旧版更新器执行交接。
 
 **初次安装的信任边界**　更新签名只保护已信任安装包之后的更新链。发布版使用项目固定证书 `Lanvia Code Signing`，未使用 Apple Developer ID 签名，未经过 Apple 公证。请核实首次下载的来源。若系统阻止打开，保留系统保护，选择自行审查构建或等待已公证版本。同一站点提供的 SHA-256 便于检查传输完整性，无法独立证明发布人身份。
 
@@ -44,6 +48,7 @@
 在[开发文档](DEVELOPMENT.md)指定的构建环境中同步修改 `brand.json` 的版本、构建号及 `design/package.json` 的版本。使用三段十进制版本号，拒绝前导零和预发布后缀。检查最低系统要求、依赖许可、更新兼容性、用户文档及[发布清单](RELEASE-CHECKLIST.md)。确认版本号和构建号均高于上次发布，两个输出目录均尚不存在。
 
 ```sh
+export PYTHONDONTWRITEBYTECODE=1
 version="$(python3 -c 'import json; print(json.load(open("brand.json"))["version"])')"
 delivery="../Lanvia-$version"
 release="../GitHub-v$version"
@@ -53,14 +58,14 @@ make GOPROXY=off update-checks update-test
 make GOPROXY=off native-test
 make GOPROXY=off measure-test
 python3 tools/captures.py
-make GOPROXY=off release-check update-verifier
+make GOPROXY=off release-check artifacts-test update-verifier
 python3 tools/deliver.py "$delivery"
 python3 tools/package_update.py "$LANVIA_SIGNING_KEY_FILE" "$release"
-.build/verify-update dist/Lanvia.app "$release"
+.build/verify-update dist/Lanvia.payload "$release"
 python3 tools/release_files.py "$delivery" "$release"
 ```
 
 - `LANVIA_SIGNING_KEY_FILE` 是仓库外的密钥**文件路径**。签名工具使用现有的 32 字节 Ed25519 私钥，验证所有者、仅本人可读的权限、文件类型、链接数及与应用内公钥的匹配关系。它只输出签名。私钥不随源码、安装包和发布附件提供。应保留独立的加密离线备份。不要把密钥放进代码、环境变量值、日志或发布目录。
 - 发布者用相同的密钥签名后续版本。当前不允许清单单方更换公钥。若私钥丢失或泄露，请暂停发布、公布处置说明，使用独立可信渠道重新分发内置新公钥的版本。新密钥不能单独为旧版签署更新。
 - 仅向 [sayrain/lanvia](https://github.com/sayrain/lanvia) 发布。标签为 `v<版本>`，精确指向已审核源码。只从 `$release` 目录选取上表的 7 个附件上传，核对文件名、长度和摘要后再发布。保留 `$delivery` 供本地离线重建。发布脚本只生成文件，不上传。
-- 发布后用 `.build/verify-update dist/Lanvia.app --online` 走应用的真实下载与验证路径。它以较旧的版本号检查可升级性，同时核对同版本跳过下载，解压到隔离目录并比对当前构建，不替换或启动应用。安装、自动重启和回退使用 `tests/update.py` 的一次性独立身份演练。
+- 发布后用 `.build/verify-update dist/Lanvia.payload --online` 走应用的真实下载与验证路径。它以较旧的版本号检查可升级性，同时核对同版本跳过下载，解压到隔离目录并比对当前构建，不替换或启动应用。安装、自动重启和回退使用 `tests/update.py` 的一次性独立身份演练。

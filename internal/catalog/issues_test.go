@@ -104,6 +104,55 @@ func TestSubscriptionIssueHistory(t *testing.T) {
 	}
 }
 
+func TestUDPEncodingCompatibility(t *testing.T) {
+	for _, tc := range []struct {
+		option string
+		warn   bool
+	}{
+		{"xudp: true", true},
+		{"packet-encoding: xudp", true},
+		{"xudp: true, packet-encoding: xudp", true},
+		{"packet-encoding: packetaddr", true},
+		{"packet-encoding: private-option", true},
+		{"xudp: false, packet-encoding: ''", false},
+		{"packet-encoding: null", false},
+		{"packet-encoding: none", false},
+	} {
+		t.Run(tc.option, func(t *testing.T) {
+			raw := "proxies:\n" +
+				"  - {name: A, type: vless, server: edge.example, port: 443, uuid: 11111111-2222-3333-4444-555555555555, network: grpc, tls: true, udp: true, " + tc.option + "}\n" +
+				"  - {name: B, type: vmess, server: edge.example, port: 443, uuid: 11111111-2222-3333-4444-555555555555, udp: true, " + tc.option + "}\n"
+			f := catalog.Feed{ID: "demo", Name: "demo", Enabled: true, URL: "https://feed.example/test", Text: raw}
+			if err := f.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			check := func(f catalog.Feed) {
+				t.Helper()
+				if len(f.Parsed.Nodes) != 2 || !f.Parsed.Nodes[0].GRPC {
+					t.Fatal("lost compatible TCP nodes")
+				}
+				for _, n := range f.Parsed.Nodes {
+					if n.UDP == tc.warn {
+						t.Fatalf("unexpected UDP capability on %s: %v", n.Kind, n.UDP)
+					}
+				}
+				if tc.warn {
+					if f.Parsed.IgnoredCount() != 2 || len(f.Issues) != 2 || !strings.Contains(f.Issues[0], "UDP 封装") || strings.Contains(strings.Join(f.Issues, " "), "private-option") {
+						t.Fatalf("expected a fixed warning per affected node: %v", f.Issues)
+					}
+					if strings.Contains(tc.option, "xudp") && !strings.Contains(f.Issues[0], "XUDP") {
+						t.Fatalf("missing XUDP warning: %v", f.Issues)
+					}
+				} else if f.Skipped != 0 || len(f.Issues) != 0 {
+					t.Fatalf("unexpected warning for default encoding: %v", f.Issues)
+				}
+			}
+			check(f)
+			check(reloadFeed(t, f))
+		})
+	}
+}
+
 func TestSubscriptionIssueLimit(t *testing.T) {
 	source := "proxies: [{name: T, type: trojan, server: edge.example, port: 443, password: mock, skip-cert-verify: true}]\nrules:\n" + strings.Repeat("  - 'UNKNOWN,private.example,DIRECT'\n", 100)
 	f := catalog.Feed{ID: "demo", Name: "demo", Text: source}

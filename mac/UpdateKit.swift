@@ -151,7 +151,10 @@ struct UpdateStage:Sendable {
     let live:URL
     let nonce:UUID
     var folder:URL {live.deletingLastPathComponent().appendingPathComponent(".lanvia-update-"+nonce.uuidString,isDirectory:true)}
-    var replacement:URL {folder.appendingPathComponent("Lanvia.app",isDirectory:true)}
+    // Keep the transaction/receipt path stable for older installers. Neither
+    // the waiting update nor the swapped-out backup is a second .app.
+    var replacement:URL {folder.appendingPathComponent("payload",isDirectory:true)}
+    var pending:URL {folder.appendingPathComponent("pending",isDirectory:true)}
     var receipt:URL {folder.appendingPathComponent("started")}
     var manifest:URL {folder.appendingPathComponent(UpdateSource.manifest)}
     static let fm=FileManager.default
@@ -270,16 +273,26 @@ struct UpdateStage:Sendable {
         return UpdatePackage.digest(Data(records.sorted{ $0.utf8.lexicographicallyPrecedes($1.utf8) }.joined().utf8))
     }
 
+    func extractArchive(_ file:URL)throws{
+        try validateFolder()
+        guard mkdir(replacement.path,0o755)==0 else {throw UpdateFailure.storage}
+        // The signed ZIP still has Lanvia.app/ at its root for older clients.
+        // Strip only that component while extracting, before writing any file.
+        try Self.run("/usr/bin/tar",["-xf",file.path,"-C",replacement.path,
+                                     "--strip-components","1","Lanvia.app/*"])
+    }
+
     func stage(_ bytes:Data,manifest data:Data,source:UpdateSource,package:UpdatePackage)throws{
         try Self.checkLocation(live)
         try package.checkArchive(bytes)
         guard mkdir(folder.path,0o700)==0 else {throw UpdateFailure.storage}
         do {
             try validateFolder()
+            guard mkdir(pending.path,0o700)==0 else {throw UpdateFailure.storage}
             let file=folder.appendingPathComponent("update.zip")
             try bytes.write(to:file,options:.withoutOverwriting)
             try data.write(to:manifest,options:.withoutOverwriting)
-            try Self.run("/usr/bin/ditto",["-x","-k",file.path,folder.path])
+            try extractArchive(file)
             try Self.fm.removeItem(at:file)
             try verifyReplacement(package,source:source)
         } catch { discard();throw error }
@@ -293,6 +306,22 @@ struct UpdateStage:Sendable {
               new.feed==source.feed,new.key==source.key,new.repository==source.repository
         else {throw UpdateFailure.bundle}
         try Self.code(replacement,new.bundleID,hash:package.cdhash,certLeaf:source.certLeaf)
+    }
+
+    // The installer and recovery compete for the same empty directory. Only
+    // the winner may proceed. A swapped-out backup can never be pending.
+    func claimPending() throws {
+        try validateFolder()
+        guard rmdir(pending.path)==0 else {throw UpdateFailure.storage}
+    }
+
+    func discardInterruptedDownload() {
+        guard (try? validateFolder()) != nil,
+              let names=try? Self.fm.contentsOfDirectory(atPath:folder.path),
+              Set(names).isSubset(of:[pending.lastPathComponent,replacement.lastPathComponent,
+                                      manifest.lastPathComponent,"update.zip"]),
+              (try? claimPending()) != nil else {return}
+        discard()
     }
 
     func discard() {

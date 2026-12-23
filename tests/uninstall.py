@@ -2,20 +2,19 @@
 system-management API is modified during this test."""
 from pathlib import Path
 import os
-import tempfile
+from app_fixture import BASE,temporary_workspace
 import shutil
 import subprocess
 
 root=Path(__file__).resolve().parent.parent
 tool=root/'.build/uninstall-check'
-src=root/'dist/Lanvia.app'
-with tempfile.TemporaryDirectory(prefix="uninstall-",dir=root/'.build') as tmp:
+with temporary_workspace(root/'.build','uninstall-', 'Applications/Lanvia.app', 'TestTrash/Lanvia.app') as tmp:
     home=Path(tmp)
     env=dict(os.environ,LANVIA_DISPOSABLE_HOME=tmp)
     apps=home/'Applications'
     apps.mkdir()
     (home/'TestTrash').mkdir()
-    app=apps/src.name
+    app=apps/'Lanvia.app'
     preserved=apps/'Another.app'
     preserved.mkdir()
     other=preserved/'sentinel'
@@ -32,7 +31,7 @@ with tempfile.TemporaryDirectory(prefix="uninstall-",dir=root/'.build') as tmp:
     app.symlink_to(preserved)
     invoke('--trash')
     app.unlink()
-    shutil.copytree(src,app)
+    shutil.copytree(BASE,app)
     invoke(ok=True)
     assert app.exists()
     invoke('--trash','--other')

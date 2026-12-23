@@ -407,7 +407,7 @@ extension Core {
 
     var hasRecovery: Bool {
         #if LANVIA_QA
-        false
+        qaHasProxyJournal
         #else
         FileManager.default.fileExists(atPath:Brand.data.appendingPathComponent("proxy-recovery.lv").path)
         #endif

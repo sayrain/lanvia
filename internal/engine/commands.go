@@ -812,6 +812,11 @@ func (e *Engine) handle(c command) (any, error) {
 				}
 				oldIdx := prev.Feed(targetID)
 				curIdx := d.Feed(targetID)
+				// Deleting the last subscription clears its selected exit.
+				// Restore the matching selection on both undo and redo.
+				if e.undoKind == "deleteFeed" || e.undoKind == "applyPreview" {
+					d.Policy.Selected = prev.Policy.Selected
+				}
 				if oldIdx < 0 {
 					// 撤销新增订阅（copyFeed 或新增 applyPreview）：仅移除该订阅及其关联的局部元数据。
 					if curIdx >= 0 {
@@ -845,7 +850,6 @@ func (e *Engine) handle(c command) (any, error) {
 								}
 							}
 						}
-						d.Policy.Selected = prev.Policy.Selected
 						if e.undoModePort {
 							d.Policy.Mode = prev.Policy.Mode
 							d.Preferences.Port = prev.Preferences.Port
@@ -900,7 +904,6 @@ func (e *Engine) handle(c command) (any, error) {
 								}
 							}
 						}
-						d.Policy.Selected = prev.Policy.Selected
 						if e.undoModePort {
 							d.Policy.Mode = prev.Policy.Mode
 							d.Preferences.Port = prev.Preferences.Port

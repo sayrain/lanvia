@@ -3,15 +3,15 @@ import pathlib
 import plistlib
 import shutil
 import subprocess
-import tempfile
+from app_fixture import BASE,temporary_workspace
 from pathlib import Path
 
 root=Path(__file__).resolve().parents[1]
-with tempfile.TemporaryDirectory(dir=root/'.build') as temp:
+with temporary_workspace(root/'.build','components-', 'Lanvia.app') as temp:
     app=Path(temp)/'Lanvia.app'
     contents=app/'Contents'
     binary=contents/'MacOS/Lanvia'
-    shutil.copytree(root/'dist/Lanvia.app',app)
+    shutil.copytree(BASE,app)
     info=plistlib.loads((contents/'Info.plist').read_bytes())
     guard=contents/'Helpers'/info['LanviaGuard']
     cli=contents/'Helpers'/info['LanviaCLI']

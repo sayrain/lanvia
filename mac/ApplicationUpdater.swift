@@ -60,6 +60,8 @@ private final class UpdateHandshake:@unchecked Sendable {
     private var job:Task<Void,Never>?
     private var lastCheck:ContinuousClock.Instant?
     private var stage:UpdateStage?
+    private var pendingStage:UpdateStage?
+    private let pendingKey="pendingApplicationUpdateIDs"
     private var installer:UpdateHandshake?
     private let preference="automaticApplicationUpdates"
     private let rejectedBuild="unsuccessfulApplicationUpdate"
@@ -69,6 +71,7 @@ private final class UpdateHandshake:@unchecked Sendable {
     #if LANVIA_UPDATE_TEST
     var fixture:(@MainActor (UpdatePackage?) async throws -> Data)?
     var stagedDirectoryForTest: URL? { stage?.folder }
+    var stagedPayloadForTest: URL? { stage?.replacement }
     var installHookForTest: (() -> Void)?
     #endif
     init(location:URL=Bundle.main.bundleURL,defaults:UserDefaults = .standard){
@@ -76,6 +79,15 @@ private final class UpdateHandshake:@unchecked Sendable {
         self.location=location
         supported=(try? UpdateSource.load(location)) != nil
         enabled=supported && (defaults.object(forKey:preference) as? Bool ?? true)
+        // Only revisit our own interrupted downloads, never enumerate Applications.
+        if supported,let ids=defaults.stringArray(forKey:pendingKey),
+           (try? UpdateStage.checkLocation(location)) != nil {
+            for id in ids.prefix(2) {
+                guard let nonce=UUID(uuidString:id) else {continue}
+                UpdateStage(live:location,nonce:nonce).discardInterruptedDownload()
+            }
+            defaults.removeObject(forKey:pendingKey)
+        }
         if !supported {status=UpdateFailure.source.message}
         else if !enabled {status="已关闭启动时检查。仍可手动检查并更新。"}
     }
@@ -95,9 +107,15 @@ private final class UpdateHandshake:@unchecked Sendable {
     func deferBanner() {
         bannerDismissed = true
     }
+    private func rememberPending() {
+        let ids=[stage,pendingStage].compactMap { $0?.nonce.uuidString }
+        if ids.isEmpty {defaults.removeObject(forKey:pendingKey)}
+        else {defaults.set(ids,forKey:pendingKey)}
+    }
     private func discardStaged() {
         stage?.discard()
         stage = nil
+        rememberPending()
         readyVersion = ""
         bannerDismissed = false
     }
@@ -265,12 +283,13 @@ private final class UpdateHandshake:@unchecked Sendable {
     private func perform(manual:Bool) async {
         let previousStage = stage
         let previousVersion = readyVersion
-        var pendingStage: UpdateStage?
         defer {
             if !handingOff {
                 installer?.cancel()
                 installer = nil
                 pendingStage?.discard()
+                pendingStage = nil
+                rememberPending()
                 busy = false
             }
             job = nil
@@ -313,6 +332,7 @@ private final class UpdateHandshake:@unchecked Sendable {
             // 新版本在独立暂存目录下载并完整校验；成功前绝不破坏此前已就绪的有效更新包。
             let transaction = UpdateStage(live: location, nonce: UUID())
             pendingStage = transaction
+            rememberPending()
             try await Task.detached(priority: .utility) {
                 try transaction.stage(contents, manifest: document, source: source, package: package)
             }.value

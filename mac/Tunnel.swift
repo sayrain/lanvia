@@ -432,7 +432,6 @@ extension Core {
 
     /// 经只读 XPC（LV_IDENTIFY）探测已安装的后台网络服务是否在线、签名匹配且协议代次兼容。
     func probeServiceHealth(manual: Bool = false) {
-        #if !LANVIA_QA && !LANVIA_UPDATE_TEST
         guard ready, serviceState == "enabled", !networkServiceChanging, !tunChanging, !proxyChanging else {
             if manual { notice = serviceSummary }
             return
@@ -442,6 +441,9 @@ extension Core {
             if manual { notice = serviceSummary }
             return
         }
+        #if LANVIA_QA
+        qaServiceCheck?()
+        #elseif !LANVIA_UPDATE_TEST
         guard (try? Component.network.verifiedURL()) != nil else {
             if manual { issue = "网络组件签名校验失败，请重新安装完整的 Lanvia 应用。" }
             return
@@ -477,15 +479,22 @@ extension Core {
         #endif
     }
 
+    // The setup sheet stays open on failure. Settings has no completion
+    // callback and shows failures in the main window.
+    private func serviceChangeFailed(_ message: String, onReady: ((Bool) -> Void)?) {
+        if sheetActive && onReady != nil { sheetIssue = message }
+        else { issue = message }
+        onReady?(false)
+    }
+
     // 由用户显式确认后安装、更新、修复或移除标准系统级 LaunchDaemon；启动、唤醒或网络切换绝不擅自弹窗。
     func manageNetworkService(register: Bool, repair: Bool = false, onReady: ((Bool) -> Void)? = nil) {
+        if sheetActive && onReady != nil { sheetIssue = "" }
         #if LANVIA_QA || LANVIA_UPDATE_TEST
-        issue = Message.text("tun_unavailable")
-        onReady?(false)
+        serviceChangeFailed(Message.text("tun_unavailable"), onReady: onReady)
         #else
         guard !tunChanging, !tun, !state.bool("sysProxy"), !proxyChanging, !networkServiceChanging else {
-            issue = "请先关闭正在使用的 TUN 或系统代理，再调整后台网络服务。"
-            onReady?(false)
+            serviceChangeFailed("请先关闭正在使用的 TUN 或系统代理，再调整后台网络服务。", onReady: onReady)
             return
         }
         if register && !repair && serviceState == "enabled" && !canRepairService && !serviceNeedsMetadataRefresh {
@@ -506,8 +515,7 @@ extension Core {
                 strictReq = try Component.network.strictRequirement(for: url)
                 verifiedBinary = url
             } catch {
-                issue = "网络组件签名校验失败，请重新安装完整的 Lanvia 应用。"
-                onReady?(false)
+                serviceChangeFailed("网络组件签名校验失败，请重新安装完整的 Lanvia 应用。", onReady: onReady)
                 return
             }
         }
@@ -515,7 +523,6 @@ extension Core {
         networkServiceChanging = true
         NSApp.activate(ignoringOtherApps: true)
         Task { @MainActor in
-            defer { networkServiceChanging = false }
             let outcome: SystemDaemon.Outcome
             if register, let binary = verifiedBinary {
                 outcome = await Task.detached(priority: .userInitiated) {
@@ -528,49 +535,57 @@ extension Core {
             }
             switch outcome {
             case .succeeded:
-                clearTunnelFailure()
                 let bundled = try? Component.network.verifiedURL()
                 let snap = await Task.detached(priority: .userInitiated) {
                     SystemDaemon.readSnapshot(bundled: bundled)
                 }.value
-                applyServiceSnapshot(snap, hasBundled: bundled != nil, probeHealth: false, manual: false)
-                if register && serviceState == "enabled" && !canRepairService {
-                    notice = repair
-                        ? "后台网络服务已同步更新，TUN 与系统代理现已就绪。"
-                        : "后台网络服务已安装就绪，TUN 与系统代理现已支持免密切换。"
-                    probeServiceHealth()
-                    onReady?(true)
-                } else if !register {
-                    notice = "已移除后台网络服务（你的订阅、规则与 VPN 凭据均已保留）。系统代理仍可独立开启。"
-                    onReady?(true)
-                } else {
-                    issue = "服务文件已写入，但 launchd 尚未激活。请点击「重新检查」或重试。"
-                    onReady?(false)
-                }
+                finishServiceChange(snap, hasBundled: bundled != nil, register: register, repair: repair, onReady: onReady)
             case .cancelled:
+                networkServiceChanging = false
                 inspectService()
                 onReady?(false)
             case .failed(let detail):
+                networkServiceChanging = false
                 inspectService()
                 let action = register ? "安装" : "移除"
-                issue = "未能\(action)后台网络服务（\(detail)）。请确认管理员权限后重试。"
-                onReady?(false)
+                serviceChangeFailed("未能\(action)后台网络服务（\(detail)）。请确认管理员权限后重试。", onReady: onReady)
             }
             updated?()
         }
         #endif
     }
 
+    func finishServiceChange(_ snap: SystemDaemon.Snapshot, hasBundled: Bool, register: Bool, repair: Bool,
+                             onReady: ((Bool) -> Void)?) {
+        clearTunnelFailure()
+        applyServiceSnapshot(snap, hasBundled: hasBundled, probeHealth: false, manual: false)
+        // Keep the busy guard through the snapshot, then release it before
+        // probing or synchronously starting TUN from the setup sheet.
+        networkServiceChanging = false
+        if !register {
+            notice = "已移除后台网络服务（你的订阅、规则与 VPN 凭据均已保留）。系统代理仍可独立开启。"
+            onReady?(true)
+        } else if hasBundled && snap.filesInstalled && snap.loaded && snap.binaryMatches {
+            notice = repair
+                ? "后台网络服务已同步更新，TUN 与系统代理现已就绪。"
+                : "后台网络服务已安装就绪，TUN 与系统代理现已支持免密切换。"
+            probeServiceHealth()
+            onReady?(true)
+        } else {
+            serviceChangeFailed("服务安装后检查未通过。请重试或前往设置重新检查。", onReady: onReady)
+        }
+    }
+
     func toggleTunnel(_ enabled:Bool,navigation:Navigation?=nil, onStarted: ((Bool) -> Void)? = nil) {
-        #if LANVIA_QA || LANVIA_UPDATE_TEST
-        #if LANVIA_QA
-        if enabled, let qaStartTunnel, let onStarted { qaStartTunnel(onStarted); return }
-        #endif
-        issue = Message.text("tun_unavailable")
-        #else
         guard ready,!tunChanging,!proxyChanging,!networkServiceChanging else {issue=Message.text("busy");return}
         guard enabled != tun else {return}
         if let message=tunnelBlocker {issue=message;return}
+        #if LANVIA_QA || LANVIA_UPDATE_TEST
+        #if LANVIA_QA
+        if enabled, let qaStartTunnel { qaStartTunnel(onStarted ?? { _ in }); return }
+        #endif
+        issue = Message.text("tun_unavailable")
+        #else
         clearMessages()
         if !enabled {
             clearTunnelFailure()

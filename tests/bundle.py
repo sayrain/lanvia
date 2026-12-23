@@ -7,7 +7,7 @@ import plistlib
 import subprocess
 import sys
 
-app=Path(sys.argv[1] if len(sys.argv)>1 else 'dist/Lanvia.app').resolve()
+app=Path(sys.argv[1] if len(sys.argv)>1 else 'dist/Lanvia.payload').resolve()
 contents=app/'Contents'
 meta=plistlib.loads((contents/'Info.plist').read_bytes())
 main=contents/'MacOS'/meta['CFBundleExecutable']

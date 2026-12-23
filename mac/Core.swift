@@ -744,9 +744,11 @@ final class Core: ObservableObject {
     var qaAuthorizeClean: (() throws -> String)?
     var qaRunCleaner: ((Int, @escaping (String) -> Void) -> Void)?
     var qaLiveProxies: (() -> Fields?)?
+    var qaHasProxyJournal = false
     var qaServiceRestoreOverride: ((Fields, @escaping (Fields) -> Void) -> Void)?
     var qaLeakCheckOverride: ((@escaping (Fields) -> Void) -> Void)?
     var qaStartProxy: (() -> Void)?
+    var qaServiceCheck: (() -> Void)?
     var qaStartTunnel: ((@escaping (Bool) -> Void) -> Void)?
     var qaOverlayState: ((inout Fields) -> Void)?
     func qaReceive(_ frame: Fields) { receive(frame) }
@@ -814,7 +816,9 @@ final class Core: ObservableObject {
     var isBusy: Bool { [.connected,.connecting,.otp].contains(phase) }
     var selected: String { policy.string("selected") }
     var hasServiceProxyRecovery: Bool { state.bool("sysProxyRecovery") }
-    var needsProxyRecovery: Bool { hasRecovery || hasServiceProxyRecovery }
+    // A live stand-alone guard owns its journal until its final pipe event.
+    // Only a journal left behind after the guard exits needs recovery.
+    var needsProxyRecovery: Bool { hasServiceProxyRecovery || (proxyGuard == nil && hasRecovery) }
     var canRetryProxyRecovery: Bool { needsProxyRecovery && !proxyChanging && !tunChanging }
     var canCleanStaleProxy: Bool {
         staleProxyPort > 0 && !systemProxy && !hasRecovery &&

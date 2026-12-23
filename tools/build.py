@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build only from this tree, pinned modules and the Apple SDK."""
-from brand import BRAND, ROOT, BUNDLE, check, info
+from brand import BRAND, ROOT, BUNDLE, BUILD_PAYLOAD, check, info
+from app_artifacts import mounted_image, temporary_workspace
 from notices import generate
 import argparse
 import hashlib
@@ -42,7 +43,7 @@ def swift(module, sources, output):
 
 def build(dest):
     product = BRAND['product']
-    app = dest / (product + '.app')
+    app = dest / BUILD_PAYLOAD.name
     contents = app/'Contents'
     exe = contents/'MacOS'
     res = contents/'Resources'
@@ -118,7 +119,7 @@ def build(dest):
     return app
 
 def replace_app(source, dest):
-    old = dest.with_suffix('.old.app')
+    old = dest.with_suffix('.old.payload')
     if dest.is_symlink() or old.exists() or old.is_symlink():
         raise SystemExit('输出路径存在符号链接或旧备份，未覆盖')
     if dest.exists():
@@ -146,17 +147,10 @@ def disk_image(stage, out):
         work=Path(temp)
         rw=work/'stage.dmg'
         compressed=work/filename
-        mount=work/'volume'
-        mount.mkdir()
         run('hdiutil','create','-quiet','-format','UDRW','-fs','HFS+','-volname',name,'-srcfolder',stage,rw)
-        result=subprocess.check_output(['hdiutil','attach','-plist','-nobrowse','-noautoopen','-mountpoint',mount,rw])
-        try:
-            entities=plistlib.loads(result)['system-entities']
-            assert any('mount-point' in e and Path(e['mount-point']).resolve()==mount.resolve() for e in entities)
+        with mounted_image(rw,writable=True) as mount:
             assert (mount/'.VolumeIcon.icns').read_bytes()==icon.read_bytes()
             run('/usr/bin/SetFile','-a','C',mount)
-        finally:
-            run('hdiutil','detach','-quiet',mount)
         run('hdiutil','convert','-quiet',rw,'-format','UDZO','-o',compressed)
         run('hdiutil','verify','-quiet',compressed)
         check=work/'SHA256SUMS'
@@ -178,12 +172,15 @@ def main():
     # host OS. Include the deployment target in the Go build cache key.
     target='-mmacosx-version-min='+BRAND['minimumOS']
     os.environ.update(CGO_CFLAGS='-O2 -g '+target, CGO_LDFLAGS='-O2 -g '+target)
-    with tempfile.TemporaryDirectory(dir=out) as temp:
-        stage=Path(temp)
+    locations=('Lanvia.app',) if args.dmg else ()
+    with temporary_workspace(out,'.build-',*locations) as stage:
         app=build(stage)
         if args.dmg:
+            # Only the disk image needs a Finder-launchable bundle.
+            image_app=app.rename(stage/'Lanvia.app')
             disk_image(stage,out)
-        replace_app(app,out/app.name)
-    print('ARM64 · ' + ('ad hoc' if SIGN_IDENTITY == '-' else SIGN_IDENTITY) + ' · ' + str(out/app.name))
+            image_app.rename(app)
+        replace_app(app,BUILD_PAYLOAD)
+    print('ARM64 · ' + ('ad hoc' if SIGN_IDENTITY == '-' else SIGN_IDENTITY) + ' · ' + str(BUILD_PAYLOAD))
 
 if __name__=='__main__': main()

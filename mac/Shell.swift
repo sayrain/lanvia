@@ -126,6 +126,29 @@ struct Sidebar:View {
     }
 }
 
+// Present on the frontmost sheet when one is open. Dismissing the editor
+// would clear its input and discard any pending import before confirmation.
+private struct WiFiLoginConfirmation: ViewModifier {
+    @EnvironmentObject var core: Core
+    @EnvironmentObject var nav: Navigation
+    let inSheet: Bool
+
+    func body(content: Content) -> some View {
+        let presented = Binding(
+            get: { nav.confirmWiFiLogin && (nav.editor != nil) == inSheet },
+            set: { nav.confirmWiFiLogin = $0 }
+        )
+        content.alert("暂停 Lanvia 并打开 Wi-Fi 登录页？", isPresented: presented) {
+            Button("取消", role: .cancel) {}
+            Button("暂停并登录") { nav.proceedWithWiFiLogin(core) }
+                .disabled(!core.canPauseForWiFi)
+        } message: {
+            let warning = inSheet || nav.unsavedPort ? "当前未保存的输入将丢失。" : ""
+            Text(warning + "将断开企业 VPN、系统代理和 TUN。暂停期间，其他应用可能直接联网。登录后请手动恢复，企业 VPN 需重新连接。")
+        }
+    }
+}
+
 struct RootView:View {
     @EnvironmentObject var core:Core
     @EnvironmentObject var nav:Navigation
@@ -164,19 +187,14 @@ struct RootView:View {
                 }
             }.background(Ink.canvas).buttonStyle(ActionButtonStyle())
         }.font(TypeScale.body.font).foregroundStyle(Ink.primary).ignoresSafeArea()
-        .alert("暂停 Lanvia 并打开 Wi-Fi 登录页？", isPresented: $nav.confirmWiFiLogin) {
-            Button("取消", role: .cancel) {}
-            Button("暂停并登录") { core.pauseForWiFi(.manual) }
-                .disabled(!core.canPauseForWiFi)
-        } message: {
-            Text("将断开企业 VPN、系统代理和 TUN。暂停期间，其他应用可能直接联网。登录后请手动恢复，企业 VPN 需重新连接。")
-        }
+        .modifier(WiFiLoginConfirmation(inSheet: false))
         .sheet(item:$nav.editor,onDismiss:{
             if core.ready {core.send("discard")}
             core.sheetIssue = ""
             nav.dismiss()
         }) { editor in
-            sheet(editor).scaledInterface(core.zoom).font(TypeScale.body.font).foregroundStyle(Ink.primary).environmentObject(core).environmentObject(nav)
+            sheet(editor).scaledInterface(core.zoom).font(TypeScale.body.font).foregroundStyle(Ink.primary)
+                .modifier(WiFiLoginConfirmation(inSheet: true)).environmentObject(core).environmentObject(nav)
         }
     }
     @ViewBuilder var header:some View {

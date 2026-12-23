@@ -126,6 +126,48 @@ extension NativeChecks {
                 }
             }
         }
+        try await checkWiFiCancellation(c, nav, panel)
+    }
+
+    // Exercise both SwiftUI alert presenters on the existing offscreen panel.
+    // Trigger only the QA application's own Cancel button, without OS input.
+    private static func checkWiFiCancellation(_ c: Core, _ nav: Navigation, _ panel: NSPanel) async throws {
+        func buttons(_ view: NSView) -> [NSButton] {
+            if let button = view as? NSButton { return [button] }
+            return view.subviews.flatMap(buttons)
+        }
+        func cancelButton() -> NSButton? {
+            for window in NSApp.windows where window.isVisible {
+                guard let view = window.contentView else { continue }
+                let actions = buttons(view)
+                if actions.contains(where: { $0.title == "暂停并登录" }) {
+                    return actions.first(where: { $0.title == "取消" })
+                }
+            }
+            return nil
+        }
+        func cancelLogin() async throws {
+            nav.requestWiFiLogin()
+            try await wait("Wi-Fi confirmation") { cancelButton() != nil }
+            cancelButton()?.performClick(nil)
+            try await wait("cancel Wi-Fi confirmation") { !nav.confirmWiFiLogin && cancelButton() == nil }
+            try check(nav.page == .subscriptions && c.wifiPause == nil, "cancel changed page or paused traffic")
+        }
+        nav.page = .subscriptions
+        nav.edit(.feed, ["name":"draft"])
+        try await wait("subscription editor") { nav.subscriptionInput != nil && panel.attachedSheet != nil }
+        try await settle(350)
+        guard let field = nav.subscriptionInput, let editor = field.cell?.fieldEditor(for: field) as? NSTextView
+        else { throw Failure.check("missing subscription field editor") }
+        let address = "https://draft.example.test/test-value"
+        _ = editor.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: address)
+        try check(field.address == address && !field.stringValue.contains("test-value"), "masked subscription draft")
+        try await cancelLogin()
+        try check(panel.attachedSheet != nil && nav.editor == .feed && nav.subscriptionInput === field &&
+                  field.address == address, "cancel discarded the masked subscription address")
+        nav.dismiss()
+        try await wait("dismiss subscription editor") { panel.attachedSheet == nil }
+        try await cancelLogin()
     }
 
     static func checkReviews(_ c:Core) async throws {
