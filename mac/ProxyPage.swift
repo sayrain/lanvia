@@ -163,7 +163,7 @@ struct ProxyPage:View {
                 }
                 Spacer(minLength:6)
                 if !group.isEmpty && core.usesSelection && group.id != core.selected {
-                    LinkButton("用作"+core.selectionLabel){core.choose(group.id)}
+                    LinkButton("用作"+core.selectionLabel){core.choose(group.id)}.disabled(core.tunChanging)
                 } else if !otherGroup.isEmpty && otherGroup != group.id && core.mode != "direct" {
                     LinkButton("查看兜底组"){nav.selectedGroup=otherGroup}
                 }
@@ -207,7 +207,7 @@ struct ProxyPage:View {
         let starred=core.config.object("stars").bool(id)
         let selected=group.isEmpty ? core.usesSelection && core.selected==id : group.string("kind")=="select" && member==id
         let used = !group.isEmpty && core.groupPath(group.id).dropFirst().first==id
-        let selectable = (group.isEmpty && core.usesSelection) || group.string("kind")=="select"
+        let selectable = !core.tunChanging && ((group.isEmpty && core.usesSelection) || group.string("kind")=="select")
         let rawName=core.name(id)
         let displayName = isNode ? RegionFlag.cleanTitle(rawName) : rawName
         let isBusy=core.busyJobs.bool(id)
@@ -267,7 +267,7 @@ struct ProxyPage:View {
                             .foregroundStyle(latColor)
                             .padding(.horizontal,7).padding(.vertical,2)
                             .background(latColor.opacity(0.11),in:RoundedRectangle(cornerRadius:5,style:.continuous))
-                    }.buttonStyle(.plain).disabled(isBusy)
+                    }.buttonStyle(.plain).disabled(isBusy || core.tunChanging)
                         .help(failure.isEmpty ? "点击测速 · "+Format.date(health.known("checked")):ProbeReport.reason(failure).advice+" 点击重试。")
                 }
             }
@@ -332,7 +332,7 @@ struct ProxyPage:View {
             if isNode {
                 Button {core.probe([id])} label:{
                     Text(isBusy ? "测速中…":core.latency(id)).foregroundStyle(isBusy ? Ink.soft:core.latencyColor(id))
-                }.buttonStyle(.plain).disabled(isBusy).cell(82,.trailing)
+                }.buttonStyle(.plain).disabled(isBusy || core.tunChanging).cell(82,.trailing)
                     .help(failure.isEmpty ? "点击测速 · "+Format.date(health.known("checked")):ProbeReport.reason(failure).advice+" 点击重试。")
             } else {Text("—").cell(82,.trailing)}
             Text(isNode && core.preferences.string("scope")=="all" ? Format.size(meter.snapshot.object("totals").object("node:"+id).bytes):"—")
@@ -340,7 +340,7 @@ struct ProxyPage:View {
             Group {
                 if selected {Pill("已选择",Ink.blue)}
                 else if (group.isEmpty && core.usesSelection) || group.string("kind")=="select" {
-                    Button(group.isEmpty ? (core.mode=="global" ? "设为全局":"设为默认"):"选择"){core.choose(id,in:group.id)}.font(TypeScale.action.font).controlSize(.regular)
+                    Button(group.isEmpty ? (core.mode=="global" ? "设为全局":"设为默认"):"选择"){core.choose(id,in:group.id)}.disabled(core.tunChanging).font(TypeScale.action.font).controlSize(.regular)
                         .help(group.isEmpty ? "仅更改"+core.selectionLabel+"，不更改各组选择":"仅改变当前策略组的选择")
                 } else if used {Pill("首选",Ink.teal)}
                 else {Text("—").foregroundStyle(Ink.soft)}
@@ -349,11 +349,11 @@ struct ProxyPage:View {
         .contextMenu { itemContextMenu(r, id: id, isNode: isNode, nested: nested, starred: starred, isBusy: isBusy) }
     }
     @ViewBuilder private func itemContextMenu(_ r:Fields, id:String, isNode:Bool, nested:Bool, starred:Bool, isBusy:Bool)->some View {
-        if group.string("kind")=="select" {Button("在此组选择"){core.choose(id,in:group.id)}}
-        if core.usesSelection && (isNode || nested) {Button("设为"+core.selectionLabel){core.choose(id)}}
+        if group.string("kind")=="select" {Button("在此组选择"){core.choose(id,in:group.id)}.disabled(core.tunChanging)}
+        if core.usesSelection && (isNode || nested) {Button("设为"+core.selectionLabel){core.choose(id)}.disabled(core.tunChanging)}
         if nested {Button("查看组员"){nav.selectedGroup=id;reset()}}
         if isNode {
-            Button("测速"){core.probe([id])}.disabled(isBusy)
+            Button("测速"){core.probe([id])}.disabled(isBusy || core.tunChanging)
             Button(starred ? "取消收藏":"收藏"){core.send("star",["id":id,"on":!starred])}
             Button("查看订阅"){nav.selectedFeed=r.string("feed");nav.page = .subscriptions}
         }

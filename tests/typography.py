@@ -50,8 +50,10 @@ if '--captures' in sys.argv:
     for name in ('overview','proxy','subscriptions','vpn','rules','connections','stats','logs','settings'):
         pair('full-'+name,'dark-'+name)
         pair('small-'+name,'compact-'+name)
-    for name in ('profile','company','feed','subscription','rule','routing','match','diagnostics','backup','restore','subscriptionExport','shortcuts','help'):
+    for name in ('profile','company','lan','feed','subscription','certificates','conflicts','rule','routing',
+                 'match','diagnostics','backup','restore','subscriptionExport','shortcuts','help','tunSetup'):
         pair('form-'+name,'form-dark-'+name)
+    pair('popover-light','popover-dark')
     for name in ('panel','login','otp','otp-input','otp-retry','zoom90-otp','zoom80-otp'):
         pair(name,'dark-'+name)
     print(f'原生界面浅深色同尺寸对照 {count} 组，均由临时 QA 包渲染')

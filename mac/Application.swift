@@ -158,7 +158,17 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         core.changedTraffic = { [weak self] in self?.statusText() }
         core.updates.safe = { [weak self] in self?.canInstallUpdate == true }
         core.updates.safeExplicit = { [weak self] in self?.canInstallUpdateExplicit == true }
-        core.updates.blockReason = { [weak self] in self?.core.restartBlockMessage ?? "有操作正在进行，请稍后再试。" }
+        core.updates.installBlocked = { [weak self] in
+            guard let self, !self.closing else { return }
+            // A menu action closes its own surface. Reveal the reason without
+            // changing pages, discarding input or turning off a live tunnel.
+            self.show()
+            if self.navigation.editor != nil {
+                self.core.sheetIssue = "请先完成或取消当前编辑，再重启更新。"
+            } else {
+                self.core.showNotice(self.core.restartBlockMessage, tone: .warning)
+            }
+        }
         core.updates.notice = { [weak self] text in self?.core.notice=text }
         core.updates.didFinishUpdate = { [weak self] in self?.core.onApplicationUpdated() }
         core.firstState = { [weak self] in
@@ -208,7 +218,9 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
             width = 28 + ceil(textWidth/6)*6 + 6
         }
         if item.length != width {item.length=width}
-        let described=core.wifiPause?.title ?? (core.key.label(for:core.phaseLabel)+(speeds ? " · 下载 "+Format.size(rate.number("down"))+"/s · 上传 "+Format.size(rate.number("up"))+"/s":""))
+        let status = core.tunnelWaitLabel.map { "Lanvia · " + $0 } ?? core.key.label(for:core.phaseLabel)
+        let details = speeds ? " · 下载 "+Format.size(rate.number("down"))+"/s · 上传 "+Format.size(rate.number("up"))+"/s" : ""
+        let described = core.wifiPause?.title ?? (status + details)
         if button.toolTip != described {
             button.toolTip=described
             button.setAccessibilityLabel(described)

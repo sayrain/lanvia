@@ -38,6 +38,25 @@ extension NativeChecks {
         }
         try await begin("test")
         try check(c.vpn.number("challenge") == 1, "expected initial challenge serial 1")
+        guard let codeForm = auth.qaForm else { throw Failure.check("missing challenge form") }
+        let online = c.state
+        var paused = online
+        paused["tun"] = "utun9"
+        paused["tunChanging"] = true
+        paused["tunRefreshing"] = true
+        codeForm.secret.stringValue = "123456"
+        codeForm.validate()
+        try check(codeForm.canSubmit, "fixture code must be accepted before waiting")
+        c.qaReceive(paused)
+        try check(!codeForm.canSubmit && codeForm.secret.isEnabled && codeForm.cancel != nil,
+                  "network wait must disable submission but preserve input and cancel")
+        codeForm.submit()
+        if delivered { codeForm.resend?() }
+        try check(!codeForm.waiting && !codeForm.resending && codeForm.secret.stringValue == "123456",
+                  "waiting challenge submitted, resent or lost input")
+        c.qaReceive(online)
+        try check(auth.qaForm === codeForm && codeForm.canSubmit && codeForm.secret.stringValue == "123456",
+                  "network recovery replaced the challenge")
         auth.cancelAuth()
         try await wait("cancelled verification"){c.phase == .off && auth.qaPanel==nil}
 

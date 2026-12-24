@@ -294,9 +294,11 @@ struct Quota {
         return report.failed==0 ? nil : report.details.joined(separator:"\n")
     }
     func choose(_ value:String,in group:String="") {
+        guard !tunChanging else {return}
         send("choose",["selected":value,"id":group])
     }
     func probe(_ ids:[String]) {
+        guard !tunChanging else {return}
         let ready=ids.filter{!busyJobs.bool($0) && index.entries[$0] != nil}
         guard !ready.isEmpty else {return}
         batch(ready[...],total:ready.count)

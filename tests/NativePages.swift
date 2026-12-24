@@ -106,7 +106,8 @@ extension NativeChecks {
                 }
                 try check(window.frame.maxY <= anchor.minY+2,"menu overlaps status item")
                 try check(window.frame.width>=240 && window.frame.height>225,"incomplete native menu")
-                try check(window.frame.maxX>anchor.minX && window.frame.minX<anchor.maxX,"wrong screen or x anchor")
+                try check(window.frame.maxX>anchor.minX && window.frame.minX<anchor.maxX,
+                          "wrong screen or x anchor · menu \(window.frame), button \(anchor)")
                 try check(!d.canInstallUpdate,"restart while menu tracking")
             } catch {failure=error}
             restore.reversed().forEach{$0()}
@@ -575,9 +576,9 @@ extension NativeChecks {
         try await settle()
         for dark in [false,true] {
             try await appearance(d,dark)
-            for edit in [Editor.profile,.company,.lan,.feed,.subscription,.rule,.routing,.match,.diagnostics,.backup,.restore,.subscriptionExport,.shortcuts,.help] {
+            for edit in Editor.allCases {
                 var fields:Fields=[:]
-                if edit == .subscription || edit == .subscriptionExport {fields=c.feeds[0]}
+                if [.subscription, .subscriptionExport, .certificates].contains(edit) {fields=c.feeds[0]}
                 if edit == .match {fields=["host":"git.corp.test","port":22]}
                 if edit == .help || edit == .shortcuts {
                     let label=edit == .help ? "Lanvia 使用帮助与反馈":"键盘快捷键"
@@ -615,6 +616,6 @@ extension NativeChecks {
         try await wait("appearance restored"){c.preferences.string("appearance")=="system"}
         try check(c.issue.isEmpty,"editor state")
 
-        print("Native 9 pages × 2 sizes × 2 appearances, 13 real sheets × 2 appearances")
+        print("Native \(Page.allCases.count) pages × 2 sizes × 2 appearances, \(Editor.allCases.count) real sheets × 2 appearances")
     }
 }

@@ -28,12 +28,13 @@ private struct Setting<Content:View>:View {
 }
 
 private enum Confirmation:String,Identifiable {
-    case register,repair,unregister,previous,undo,history,clear,trim,proxy,cleanStale
+    case register,repair,metadata,unregister,previous,undo,history,clear,trim,proxy,cleanStale
     var id:String {rawValue}
     var description:String {
         switch self {
-        case .register:return "安装 Lanvia 系统级后台网络服务？首次安装需要管理员授权一次；安装后日常开关 TUN 与系统代理均免密秒切，后续同证书升级也无需重复授权，且不会自动开启接管。"
-        case .repair:return "同步更新并重新加载当前版本的后台网络服务？不会影响你的订阅、规则与 VPN 凭据，完成后 TUN 与系统代理均可免密切换。"
+        case .register:return "安装 Lanvia 后台网络服务？首次安装需要管理员授权。完成后可直接开关 TUN 和系统代理，不会自动开启接管。"
+        case .repair:return "检查后台网络服务？仅在确实需要更新或修复时请求管理员授权。订阅、规则与 VPN 凭据会保留。"
+        case .metadata:return "在系统设置的「后台 App 活动」中补齐 Lanvia 图标？更新服务信息需要管理员授权，不影响现有功能。"
         case .unregister:return "移除 Lanvia 的后台网络服务？将停用并删除系统守护进程（不会删除你的配置、订阅或 VPN 凭据）。下次使用 TUN 需重新安装。"
         case .previous:return "回到上一次保存的本机配置？当前配置将成为上一版。"
         case .undo:return "撤销上一次配置修改？流量记录、登录项和已清理的凭据无法撤销。"
@@ -48,6 +49,7 @@ private enum Confirmation:String,Identifiable {
         switch self{
         case .register:return "设置服务"
         case .repair:return "修复服务"
+        case .metadata:return "更新服务信息"
         case .unregister:return "移除服务"
         case .history:return "停用并清除"
         case .clear:return "确认清除"
@@ -155,7 +157,8 @@ struct SettingsPage:View {
         }
         .onDisappear{nav.unsavedPort=false}
         .confirmationDialog(prompt == .cleanStale ? core.cleanStaleProxyConfirmationText : (prompt?.description ?? "确认修改？"),isPresented:Binding(get:{prompt != nil},set:{if !$0 {prompt=nil}}),titleVisibility:.visible,presenting:prompt){value in
-            Button(value == .repair && core.serviceOutdated ? "更新服务" : value.action,role:value == .register || value == .repair || value == .proxy || value == .cleanStale ? nil:.destructive){perform(value)}
+            Button(value == .repair && core.serviceOutdated ? "更新服务" : value.action,
+                   role:[.register,.repair,.metadata,.proxy,.cleanStale].contains(value) ? nil:.destructive){perform(value)}
             Button("取消",role:.cancel){}
         }
     }
@@ -254,9 +257,9 @@ struct SettingsPage:View {
                         if core.canRepairService {
                             Button(core.serviceOutdated ? "更新服务…" : "修复服务…"){prompt = .repair}.buttonStyle(PrimaryButtonStyle())
                         } else {
-                            StatusMark("已就绪",Ink.teal)
+                            StatusMark(core.serviceStatus, NetworkSetup.repairable(core.tunnelFailure) || core.tunnelFailure == "tun_service_busy" ? Ink.amber : Ink.teal)
                             if core.serviceNeedsMetadataRefresh {
-                                Button("更新服务信息…"){prompt = .repair}.disabled(serviceBusy)
+                                Button("更新服务信息…"){prompt = .metadata}.disabled(serviceBusy)
                             }
                         }
                     default: EmptyView()
@@ -472,6 +475,7 @@ struct SettingsPage:View {
         switch value {
         case .register:core.manageNetworkService(register:true)
         case .repair:core.manageNetworkService(register:true,repair:true)
+        case .metadata:core.manageNetworkService(register:true,repair:true,refreshMetadata:true)
         case .unregister:core.manageNetworkService(register:false)
         case .previous:core.send("previous")
         case .undo:core.send("undo")

@@ -80,6 +80,8 @@ make GOPROXY=off release-check artifacts-test
 
 ## 本地标识和版本
 
+应用使用 `brand.json` 的 `version` 和 `build`。网络服务使用 `networkVersion` 和 `networkBuild`，从 0.13.4 的构建 29 延续。服务代码、编译要求或协议变化时单独提升服务版本和构建号，核对内嵌版本与防降级检查使用同一构建号。仅应用变化时保留服务版本。证书签名构建可运行 `python3 tests/components.py 上一版本的服务文件路径`，验证相同服务代码重新签名后仍能通过检查。
+
 `brand.json` 管理名称、前端包名、版本、API、文件名、Scheme 和默认 Bundle ID。`tools/brand.py` 校验 `design/package.json`、图标源散列和命名。可通过 `LANVIA_BUNDLE_ID` 指定包含独立 `lanvia` 段的开发标识，同时构建主程序与组件。新标识请在独立源码副本中构建，避免覆盖不同标识的产物。数据目录固定为 `~/Library/Application Support/Lanvia/`，不同开发标识不应共用同一实际用户资料目录。QA 有单独的临时主目录。
 
 `tools/build.py` 按锁文件从本机缓存编译，内核与命令行使用 `-trimpath -buildvcs=false -mod=readonly`。在默认大小写不敏感的 APFS 上，`Contents/MacOS/Lanvia` 与 `Contents/Helpers/lanvia` 分开放置。嵌套组件分配 `.core`、`.cli`、`.proxy`、`.network` 和 `.update` 标识。服务端要求的内核签名哈希在编译网络辅助程序前取得，各组件哈希写入最终签名封装。切勿在封装后任意替换或重签内嵌组件。`make icons` 只在需要重新导出时使用随附 B 原版 SVG 进行等比例栅格化。常规构建使用已归档资产。

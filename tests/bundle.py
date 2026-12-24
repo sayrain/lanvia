@@ -26,6 +26,11 @@ for file in fonts.iterdir():
 assert b'The Google Sans Project Authors' in (contents/'Resources/ThirdPartyNotices.txt').read_bytes()
 service=meta['LanviaHelper']
 assert service==bundle+'.network'
+brand=json.loads((Path(__file__).resolve().parents[1]/'brand.json').read_text())
+sealed=subprocess.check_output(['/bin/launchctl','plist','__TEXT,__info_plist',network],text=True)
+for key,expected in [('CFBundleIdentifier',service),('CFBundleShortVersionString',brand['networkVersion']),
+                     ('CFBundleVersion',str(brand['networkBuild']))]:
+    assert f'"{key}" = "{expected}";' in sealed, '后台服务内嵌版本与独立清单不一致: '+key
 assert not (contents/'Library/LaunchDaemons').exists(), '不应在应用包内残留旧版 SMAppService LaunchDaemons 清单'
 core_report = subprocess.check_output(['codesign','-dvvv',core],stderr=subprocess.STDOUT,text=True)
 if 'Authority=' in core_report:

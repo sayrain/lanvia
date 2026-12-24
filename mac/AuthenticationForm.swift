@@ -19,6 +19,10 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     @Published var remember=false
     @Published private(set) var canRemember=false
     @Published private(set) var canSubmit=false
+    @Published var networkWait = "" {
+        didSet { validate() }
+    }
+    var canResend: Bool { networkWait.isEmpty && !waiting && !resending && resendCooldown == 0 }
     @Published private(set) var waiting=false
     @Published var message=""
     @Published var remaining=0
@@ -106,7 +110,7 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     }
     func validate() {
         canRemember = !accountLogin || !user.stringValue.clean.isEmpty
-        canSubmit = !waiting && !resending && !secret.stringValue.isEmpty &&
+        canSubmit = networkWait.isEmpty && !waiting && !resending && !secret.stringValue.isEmpty &&
             (isToken ? !secret.stringValue.clean.isEmpty :
              (!accountLogin || !user.stringValue.clean.isEmpty) && (!automatic || !seed.stringValue.isEmpty))
     }
@@ -186,7 +190,10 @@ struct AuthenticationView:View {
         default:return "连接企业 VPN"
         }
     }
-    private var submitTitle:String {form.isToken ? "验证并连接":form.action=="test" ? "开始测试":"安全连接"}
+    private var submitTitle:String {
+        if !form.networkWait.isEmpty { return form.networkWait }
+        return form.isToken ? "验证并连接":form.action=="test" ? "开始测试":"安全连接"
+    }
     private var contextText:String {
         if form.isToken {
             return form.tokenContextLabel
@@ -376,8 +383,8 @@ struct AuthenticationView:View {
                         Button(resendTitle) { form.resend?() }
                             .buttonStyle(.plain)
                             .font(TypeScale.note.font)
-                            .foregroundStyle((form.waiting || form.resending || form.resendCooldown > 0) ? Ink.soft : Ink.indigo)
-                            .disabled(form.waiting || form.resending || form.resendCooldown > 0)
+                            .foregroundStyle(form.canResend ? Ink.indigo : Ink.soft)
+                            .disabled(!form.canResend)
                     }
                     Text("·").foregroundStyle(Ink.soft.opacity(0.5))
                     let cleanedCode = form.secret.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)

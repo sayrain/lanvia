@@ -54,14 +54,22 @@ enum Component: String {
               url.resolvingSymlinksInPath().path == Bundle.main.bundleURL.resolvingSymlinksInPath().appendingPathComponent(self == .core ? "Contents/MacOS" : "Contents/Helpers").appendingPathComponent(file).path else {
             throw CocoaError(.executableNotLoadable)
         }
-        let text = try strictRequirement(for: url)
+        guard matchesCode(at: url, bundled: url) else { throw CocoaError(.executableNotLoadable) }
+        return url
+    }
+
+    // Derive the requirement from the trusted bundle, never from the installed
+    // copy. Re-signing can change CMS bytes without changing the CodeDirectory.
+    func matchesCode(at candidate: URL, bundled: URL) -> Bool {
+        guard let text = try? strictRequirement(for: bundled),
+              let values = try? candidate.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false else { return false }
         var code: SecStaticCode?
         var requirement: SecRequirement?
-        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+        guard SecStaticCodeCreateWithPath(candidate as CFURL, [], &code) == errSecSuccess, let code,
               SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
-              let requirement, SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess else {
-            throw CocoaError(.executableNotLoadable)
-        }
-        return url
+              let requirement else { return false }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate)
+        return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
     }
 }

@@ -61,7 +61,8 @@ func (e *Engine) handle(c command) (any, error) {
 	if e.tunRefreshing && c.Op == "tun" && !c.On {
 		return nil, e.switchTUN(c)
 	}
-	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect", "serviceCheck", "serviceUpgrade"}, c.Op) {
+	// Offline diagnostics read the same in-memory decision as "match".
+	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy" || c.Op == "diagnose") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect", "serviceCheck", "serviceUpgrade"}, c.Op) {
 		return nil, vpn.Busy
 	}
 	switch c.Op {

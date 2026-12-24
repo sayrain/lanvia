@@ -48,7 +48,7 @@ private final class UpdateHandshake:@unchecked Sendable {
     let supported:Bool
     var safe:()->Bool = {false}
     var safeExplicit:()->Bool = {false}
-    var blockReason:()->String = { "请先断开企业 VPN 或关闭正在进行的网络接管操作，再重启更新。" }
+    var installBlocked:()->Void = {}
     var notice:(String)->Void = {_ in}
     var didFinishUpdate:(()->Void)?
     // AppKit spins a nested event loop for terminateLater. Enter it from
@@ -139,7 +139,7 @@ private final class UpdateHandshake:@unchecked Sendable {
         #else
         guard !closing, !handingOff, let transaction = stage, !readyVersion.isEmpty else { return }
         guard safe() || safeExplicit() else {
-            notice(blockReason())
+            installBlocked()
             return
         }
         guard job == nil else { return }
@@ -172,7 +172,7 @@ private final class UpdateHandshake:@unchecked Sendable {
                 }
                 guard self.safe() || self.safeExplicit() else {
                     self.status = "\(version) 已就绪，可随时重启更新。"
-                    self.notice(self.blockReason())
+                    self.installBlocked()
                     return
                 }
                 let child = UpdateHandshake()
@@ -183,7 +183,7 @@ private final class UpdateHandshake:@unchecked Sendable {
                     child.cancel()
                     self.installer = nil
                     self.status = "\(version) 已就绪，可随时重启更新。"
-                    self.notice(self.blockReason())
+                    self.installBlocked()
                     return
                 }
                 #if LANVIA_UPDATE_TEST

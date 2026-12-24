@@ -1,6 +1,12 @@
 # Lanvia（岚渡）发布前检查
 
-0.13.4 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本，改进 TUN 断网等待、切网和唤醒后的自动恢复。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.5 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+
+## v0.13.5 本地验证
+
+- 对照[验收记录](TEST-REPORT.md)，检查服务独立版本、重复签名、交接中断、手动修复复核，以及异常签名和防降级保护。
+- 核对两种菜单栏、总览、侧栏和诊断页，验证等待时的可用操作、更新被阻止时的提示、复制隐私和批量更新结果。
+- 验证 0.13.4 可识别新包、0.13.5 跳过同版。核对七个公开文件、离线交付清单及临时应用清理。
 
 ## v0.13.4 本地验证
 

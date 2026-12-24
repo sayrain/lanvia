@@ -38,17 +38,17 @@ struct VPNPage:View {
                 if core.profiles.count>1 && !core.isBusy {
                     ChoiceMenu("配置",selection:Binding(get:{core.current.id},set:{core.send("current",["id":$0])}),value:core.current.label) {
                         ForEach(core.profiles,id:\.id) {p in Text(p.label).tag(p.id) }
-                    }.frame(maxWidth:210)
+                    }.frame(maxWidth:210).disabled(core.tunChanging)
                 } else {
                     Text(profile.label).font(TypeScale.dialog.font).lineLimit(1).truncationMode(.middle).help(profile.label)
                 }
                 Pill(core.phaseLabel,connected ? Ink.indigo : core.effectivePhase == .off ? Ink.soft : Ink.amber)
                 if core.vpn.bool("test") && core.isBusy {Pill("测试登录",Ink.blue)}
                 Spacer(minLength:0)
-                if core.phase == .otp {Button("取消"){core.send("disconnect")}}
-                if connected {Button("重新认证…"){nav.signIn(profile,"reconnect")}}
+                if core.phase == .otp && !core.tunRefreshing {Button("取消"){core.send("disconnect")}}
+                if connected {Button("重新认证…"){nav.signIn(profile,"reconnect")}.disabled(core.tunChanging)}
                 if !core.isBusy {
-                    Button("测试登录…"){nav.signIn(profile,"test")}
+                    Button("测试登录…"){nav.signIn(profile,"test")}.disabled(core.tunChanging)
                 }
                 if connected {
                     Button("断开连接",role:.destructive){core.send("disconnect")}
@@ -57,7 +57,7 @@ struct VPNPage:View {
                 }
                 Menu {
                     Button("编辑配置…"){nav.edit(.profile,profile)}.disabled(core.isBusy)
-                    Button("输入凭据连接…"){nav.signIn(profile,"manual")}.disabled(core.isBusy)
+                    Button("输入凭据连接…"){nav.signIn(profile,"manual")}.disabled(core.isBusy || core.tunChanging)
                     Button("复制配置"){core.send("copyProfile",["id":profile.id])}.disabled(core.isBusy)
                     Divider()
                     Button("清除已存凭据…"){confirmed=true}.disabled(core.isBusy)

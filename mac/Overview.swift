@@ -35,6 +35,8 @@ struct VPNAction:View {
     var body:some View {
         Group {
             switch core.phase {
+            case .otp where core.tunRefreshing:
+                Button("取消"){core.send("disconnect")}
             case .otp:
                 Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
             case .connecting:

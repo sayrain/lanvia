@@ -186,8 +186,11 @@ import Darwin
                     guard await waitUntil(5000, { app.canInstallUpdate && app.canInstallUpdateExplicit }) else { exit(49) }
                     app.core.staleProxyPort = 7891
                     guard !app.core.needsProxyRecovery && app.core.canCleanStaleProxy else { exit(50) }
+                    app.window.orderOut(nil)
+                    guard !app.window.isVisible else { exit(51) }
                     updates.installNow()
                     guard !updates.busy, !updates.handingOff, updates.hasReadyUpdate,
+                          app.window.isVisible, app.core.noticeTone == .warning,
                           app.core.notice == app.core.restartBlockMessage,
                           !app.canInstallUpdate, !app.canInstallUpdateExplicit else {
                         record("unexpected-residual-handoff")

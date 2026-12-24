@@ -579,7 +579,7 @@ struct TUNSetupSheet: View {
     @EnvironmentObject var nav: Navigation
     @ViewState private var working = false
 
-    private var outdated: Bool { core.serviceOutdated }
+    private var outdated: Bool { core.serviceState == "enabled" }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -587,14 +587,14 @@ struct TUNSetupSheet: View {
                 icon: AppSymbol.tun,
                 title: outdated ? "同步更新后台网络服务" : "首次开启 TUN 接管",
                 subtitle: outdated
-                    ? "当前已安装的后台网络服务版本过旧，更新后将自动为你开启 TUN。"
-                    : "仅需管理员授权安装一次，之后开关 TUN 与系统代理均可免密秒切。",
+                    ? "先检查已安装的服务，必要时才请求管理员授权。"
+                    : "首次安装需要管理员授权，日常开关 TUN 与系统代理无需重复授权。",
                 accent: Ink.teal
             )
 
             VStack(alignment: .leading, spacing: 8) {
                 Text(outdated
-                     ? "将把系统中的 Lanvia 后台网络服务更新至当前版本（\(Brand.version)），随后自动开启 TUN 虚拟网卡。"
+                     ? "确认后台网络服务与当前应用匹配并正常响应后，将自动开启 TUN 接管。"
                      : "将在系统安装 Lanvia 后台网络服务，完成后自动为你开启 TUN 接管，无需跳转设置页或重复操作。")
                     .font(TypeScale.note.font).foregroundStyle(Ink.primary)
                     .lineSpacing(2).fixedSize(horizontal: false, vertical: true)

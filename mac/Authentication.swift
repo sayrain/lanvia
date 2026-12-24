@@ -88,7 +88,7 @@ final class Authentication: NSObject, NSWindowDelegate {
     }
 
     func start(_ profile:Fields,action:String="connect") {
-        guard !profile.isEmpty,core.ready,core.wifiPause == nil else {return}
+        guard !profile.isEmpty,core.ready,core.wifiPause == nil,!core.tunChanging else {return}
         if panel != nil {raise();return}
         guard loginStage == .idle,core.phase != .connecting,core.phase != .otp else {return}
         do {
@@ -175,8 +175,13 @@ final class Authentication: NSObject, NSWindowDelegate {
         clearAttempt()
         closePanel()
     }
+    private var networkWait: String {
+        guard core.tunChanging else { return "" }
+        return core.tunRefreshing ? core.tunnelProgress : "正在切换网络…"
+    }
     func update() {
         if !core.ready {suspend();return}
+        if let form, form.networkWait != networkWait { form.networkWait = networkWait }
         if loginStage == .submitting {
             // 等待当前登录请求经内核 FIFO 受理回执后再观察状态帧，
             // 防止重新认证或提交瞬间队列中的旧 .connected / 旧空闲状态帧误触发凭据保存、删除或关窗。
@@ -252,6 +257,7 @@ final class Authentication: NSObject, NSWindowDelegate {
     }
     private func present(_ fields:AuthenticationForm) {
         form=fields
+        fields.networkWait = networkWait
         fields.cancel={ [weak self] in self?.cancelAuth() }
         let view=NSHostingView(rootView:AuthenticationView(form:fields).scaledInterface(core.zoom))
         let size=view.fittingSize
@@ -337,7 +343,7 @@ final class Authentication: NSObject, NSWindowDelegate {
         }
     }
     private func resendCode() {
-        guard let form, form.isToken, form.delivered, !form.waiting, !form.resending, form.resendCooldown == 0, challenge != 0 else { return }
+        guard let form, form.isToken, form.delivered, form.canResend, challenge != 0 else { return }
         let id = challenge
         form.resending = true
         form.message = ""

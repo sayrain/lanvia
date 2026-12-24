@@ -382,6 +382,48 @@ rules:
 		}
 	})
 
+	t.Run("批量刷新同时返回已提交、被证书策略拦截和跳过的数量", func(t *testing.T) {
+		e, replies := newTestEngine(t, t.TempDir(), yamlStrictAB, true, "")
+		next := e.doc.Clone()
+		for _, id := range []string{"unapproved", "in-progress"} {
+			f := next.Feeds[0]
+			f.ID, f.Name, f.StrictTLS, f.URL = id, id, false, "https://feed-tls.example.test/"+id
+			next.Feeds = append(next.Feeds, f)
+		}
+		if err := e.apply(next, false, true); err != nil {
+			t.Fatal(err)
+		}
+		e.running["in-progress"] = true
+		body.Store(yamlSkipA)
+		if _, err := e.handle(command{Op: "refreshAll", Ticket: "mixed"}); err != deferred {
+			t.Fatal(err)
+		}
+		for e.refreshing != nil {
+			select {
+			case job := <-e.jobs:
+				job(e)
+			case <-time.After(5 * time.Second):
+				t.Fatal("batch timeout")
+			}
+		}
+		if len(*replies) != 1 {
+			t.Fatal("expected one batch response")
+		}
+		reply := (*replies)[0]
+		counts, ok := reply["data"].(event)
+		if !ok || reply["ticket"] != "mixed" || reply["error"] != "fetch_failed" ||
+			counts["success"] != 1 || counts["failed"] != 1 || counts["skipped"] != 1 {
+			t.Fatal("partial result must include all counts", reply)
+		}
+		feeds := e.doc.Feeds
+		node, found := e.router.Plan().Index.Nodes[feeds[0].Parsed.Nodes[0].ID]
+		if feeds[0].RequestedSkip != 1 || !found || node.Insecure ||
+			feeds[1].Text != yamlStrictAB || len(feeds[1].History) != 1 || feeds[1].History[0].Result != "tls_downgrade" ||
+			feeds[2].Text != yamlStrictAB || len(feeds[2].History) != 0 {
+			t.Fatal("committed feeds disagree with batch result")
+		}
+	})
+
 	t.Run("批量刷新拦截同名换地址后可预览原来源", func(t *testing.T) {
 		e, _ := newTestEngine(t, t.TempDir(), yamlSkipA, false, "")
 		e.doc.Feeds[0].ViaSystem = true

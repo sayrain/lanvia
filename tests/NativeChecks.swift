@@ -144,6 +144,15 @@ enum NativeChecks {
                   c.preferences.bool("hideMenu") && !c.preferences.bool("hideDock") && !d.canInstallUpdate,
                   "main window close changed the listener, preferences or restart safety")
         let menu=d.statusMenu.menu
+        // After switching to accessory mode AppKit can report isVisible before
+        // the newly restored status item has a stable position in the menu bar.
+        var lastFrame=NSRect.zero
+        try await wait("restored status item on screen") {
+            guard let button=d.item.button,let window=button.window,let screen=window.screen else {return false}
+            let frame=window.convertToScreen(button.convert(button.bounds,to:nil))
+            defer {lastFrame=frame}
+            return !frame.isEmpty && frame.intersects(screen.frame) && frame==lastFrame
+        }
         try await openMenu(d)
         guard let open=menu.item(withTitle:"打开主窗口") else {throw Failure.check("missing reopen action")}
         menu.performActionForItem(at:menu.index(of:open))

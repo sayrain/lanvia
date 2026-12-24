@@ -69,7 +69,7 @@ struct LeakCheckCard: View {
                     }
                 }
                 if let copyable {
-                    IconButton("doc.on.doc", copyable.isDirect ? "复制直连出口 IP" : "复制实测代理出口 IP") {
+                    IconButton("doc.on.doc", copyable.isDirect ? "复制完整直连出口 IP" : "复制完整代理出口 IP") {
                         core.copyLeakExitIP()
                     }
                 }
@@ -84,7 +84,7 @@ struct LeakCheckCard: View {
                         core.runLeakCheck()
                     }
                     .buttonStyle(ActionButtonStyle())
-                    .disabled(!core.ready || core.recovery)
+                    .disabled(!core.ready || core.recovery || core.tunChanging)
                     .help("按「国外网站」首选出口检测。代理节点会与本机直连对照，直连时只测本机。企业 VPN、规则阻断或无出口时不发送探测。")
                 }
             }
@@ -212,6 +212,7 @@ struct LeakCheckCard: View {
     }
 
     private func headerSubtitle(report: Fields, hasReport: Bool, stale: Bool) -> String {
+        if core.tunRefreshing { return "网络恢复后可重新检测" }
         if core.leakChecking {
             return "正在检测首选出口…"
         }
@@ -720,7 +721,7 @@ enum LeakCheckFormatter {
     }
 
     func runLeakCheck() {
-        guard ready, !recovery, !leakChecking else { return }
+        guard ready, !recovery, !tunChanging, !leakChecking else { return }
         leakChecking = true
         let startEpoch = leakCheckEpoch
         let startMode = mode
@@ -762,9 +763,8 @@ enum LeakCheckFormatter {
     func copyLeakExitIP(using writer: ClipboardWriter = SystemClipboard()) {
         guard let target = leakCopyableExitIP else { return }
         if writer.write(target.ip) {
-            let shown = hideLeakIP ? LeakCheckFormatter.maskIP(target.ip) : target.ip
             let kind = target.isDirect ? "直连出口 IP" : "实测代理出口 IP"
-            notice = "已复制\(kind)：\(shown)"
+            notice = "已复制\(kind)"
         } else {
             issue = "写入剪贴板失败，请重试。"
         }

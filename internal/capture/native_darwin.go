@@ -501,7 +501,13 @@ func IdentifyService(hash string) error {
 	}
 	label := build.BundleID + ".network"
 	service := C.CString(label)
-	req := C.CString(networkRequirement(label, hash))
+	// The upgrade must be able to reach the old signed service. A health
+	// check, however, must confirm launchd is now running the expected code.
+	requirement := networkRequirement(label, hash)
+	if len(build.CertLeaf) == 40 {
+		requirement += ` and cdhash H"` + hash + `"`
+	}
+	req := C.CString(requirement)
 	defer C.free(unsafe.Pointer(service))
 	defer C.free(unsafe.Pointer(req))
 	var proto C.uint

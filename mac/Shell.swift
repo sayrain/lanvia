@@ -83,8 +83,8 @@ struct Sidebar:View {
                 Image(nsImage:NSApp.applicationIconImage).resizable().interpolation(.high).frame(width:34,height:34)
                 VStack(alignment:.leading,spacing:1) {
                     Text(Brand.name).font(TypeScale.brand.font)
-                    Text(core.wifiPause?.status ?? (core.tun && core.systemProxy ? "TUN · 系统代理" : core.tun ? "TUN 接管中" : core.systemProxy ? "系统代理中" : "待命"))
-                        .font(TypeScale.caption.font).foregroundStyle(core.networkActive ? Ink.teal:Ink.soft)
+                    Text(connectionLabel)
+                        .font(TypeScale.caption.font).foregroundStyle(statusColor)
                 }
             }.padding(.leading,6).padding(.top,44).padding(.bottom,18).accessibilityElement(children:.combine)
             ForEach(Page.primarySidebar) {SidebarRow(page:$0)}
@@ -113,11 +113,17 @@ struct Sidebar:View {
                 }
             }
     }
+    private var connectionLabel: String {
+        if let pause = core.wifiPause { return pause.status }
+        if let waiting = core.tunnelWaitLabel { return waiting }
+        if core.tun { return core.systemProxy ? "TUN · 系统代理" : "TUN 接管中" }
+        return core.systemProxy ? "系统代理中" : "待命"
+    }
     var status:String {
         if let pause = core.wifiPause {return pause.status}
         if !core.ready {return core.issue.isEmpty ? "正在启动":"内核不可用"}
         if core.recovery {return "待核对配置"}
-        if core.tunRefreshing {return "TUN · " + core.tunnelProgress}
+        if let waiting = core.tunnelWaitLabel { return waiting }
         if !core.networkActive {return "未接管流量"}
         return Format.kind(core.mode)+"模式"
     }
@@ -215,7 +221,7 @@ struct RootView:View {
                     Label("一键测速", systemImage: AppSymbol.probe)
                 }
                 .buttonStyle(PrimaryButtonStyle())
-                .disabled(!core.busyJobs.isEmpty)
+                .disabled(core.tunChanging || !core.busyJobs.isEmpty)
                 Picker("视图样式", selection: $nav.proxyGrid) {
                     Image(systemName: "square.grid.2x2").tag(true).help("卡片网格")
                     Image(systemName: "list.bullet").tag(false).help("列表视图")
@@ -283,6 +289,6 @@ struct ModePicker:View {
             Text("规则").tag("rule")
             Text("全局").tag("global")
             Text("直连").tag("direct")
-        }.pickerStyle(.segmented).labelsHidden().frame(width:180)
+        }.pickerStyle(.segmented).labelsHidden().frame(width:180).disabled(core.tunChanging)
     }
 }

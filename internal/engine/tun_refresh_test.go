@@ -10,6 +10,7 @@ import (
 
 	"lanvia/internal/capture"
 	"lanvia/internal/policy"
+	"lanvia/internal/vpn"
 )
 
 type movingDevice struct {
@@ -118,6 +119,15 @@ func TestTUNMovesWithoutRegistration(t *testing.T) {
 				t.Fatal("transient refresh incorrectly hid active tunnel")
 			}
 			if tc == "offline wake" {
+				// The sheet uses diagnose (not match) even for local previews.
+				d := command{Op: "diagnose", Destination: policy.Destination{Host: "preview.test", Port: 443, Network: "tcp"}}
+				if data, err := e.handle(d); err != nil || data.(event)["decision"] == nil {
+					t.Fatalf("offline preview should remain available: %v", err)
+				}
+				d.On = true
+				if _, err := e.handle(d); err != vpn.Busy {
+					t.Fatalf("online verification during recovery: %v", err)
+				}
 				// DNS may republish while the physical route is still missing.
 				updated, err := e.compile(e.doc)
 				if err != nil {

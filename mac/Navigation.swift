@@ -46,7 +46,7 @@ enum Page:String, CaseIterable, Identifiable {
     }
 }
 
-enum Editor:String, Identifiable {
+enum Editor:String, CaseIterable, Identifiable {
     case profile, company, lan, feed, subscription, certificates, conflicts, routing, rule, match, diagnostics, backup, restore, shortcuts, subscriptionExport, help, tunSetup
     var id:String { rawValue }
 }

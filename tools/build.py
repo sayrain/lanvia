@@ -84,11 +84,12 @@ def build(dest):
         allowed='identifier "'+BUNDLE+'.core" and cdhash H"'+hashes['core']+'"'
         self_req=''
     helper_plist = dest / 'lanvia-network-info.plist'
+    # UI-only releases must not change the sealed service code or its downgrade floor.
     helper_plist.write_bytes(plistlib.dumps({
         'CFBundleIdentifier': BUNDLE + '.network',
         'CFBundleName': BRAND['network'],
-        'CFBundleShortVersionString': BRAND['version'],
-        'CFBundleVersion': str(BRAND['build']),
+        'CFBundleShortVersionString': BRAND['networkVersion'],
+        'CFBundleVersion': str(BRAND['networkBuild']),
         'LanviaProtoRev': 2,
     }))
     try:
@@ -99,7 +100,7 @@ def build(dest):
             '-DLV_SELF_REQ='+json.dumps(self_req),
             '-DLV_CORE_NAME='+json.dumps(BRAND['core']),
             '-DLV_HELPER_NAME='+json.dumps(BRAND['network']),
-            '-DLV_HELPER_BUILD='+str(int(BRAND['build'])),
+            '-DLV_HELPER_BUILD='+str(BRAND['networkBuild']),
             '-Wl,-sectcreate,__TEXT,__info_plist,'+str(helper_plist),
             'helper/Network.c','-framework','Security',
             '-framework','SystemConfiguration','-framework','CoreFoundation','-o',helper)

@@ -413,7 +413,8 @@ extension Core {
         #endif
     }
     func setSystemProxy(_ enabled:Bool, recover:Bool = false) {
-        guard ready, !proxyChanging, !tunChanging || (tunRefreshing && !requestingTunnel && !enabled && !recover) else {
+        guard ready, !proxyChanging, !enabled || !networkServiceChanging,
+              !tunChanging || (tunRefreshing && !requestingTunnel && !enabled && !recover) else {
             issue = Message.text("busy")
             return
         }

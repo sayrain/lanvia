@@ -5,7 +5,7 @@ import Darwin
 // service, system proxy or external traffic. The signed child uses a fresh HOME.
 extension NativeChecks {
     static func offlineRoutes(authentication:Bool=false) {
-        DispatchQueue.global().asyncAfter(deadline:.now()+35) {
+        DispatchQueue.global().asyncAfter(deadline:.now()+50) {
             FileHandle.standardError.write(Data("Offline route test timed out\n".utf8))
             exit(1)
         }
@@ -22,8 +22,9 @@ extension NativeChecks {
                     try verifyPhysicalDNS()
                     try await checkRouting(c)
                     try await checkReviews(c)
+                    try checkRefreshNotices(c)
                     try await checkStaleProxyCleanAndSettingsEntry(c)
-                    try checkGuardJournalAndTunnelSetup(c)
+                    try await checkGuardJournalAndTunnelSetup(c)
                     try await checkWiFiPause(c)
                     try await checkUpgradeAndWiFiGuards(c)
                 }
@@ -42,6 +43,28 @@ extension NativeChecks {
                 exit(status)
             }
         }
+    }
+
+    private static func checkRefreshNotices(_ c: Core) throws {
+        defer { c.clearMessages() }
+        let menu = StatusMenu(core: c, navigation: Navigation())
+        for (success, failed, skipped) in [(1, 1, 1), (0, 2, 0), (2, 0, 0)] {
+            c.clearMessages()
+            var response: Fields = ["event":"response", "op":"refreshAll",
+                                    "data":["success":success, "failed":failed, "skipped":skipped]]
+            if failed > 0 { response["error"] = "fetch_failed" }
+            c.qaReceive(response)
+            let counts = "成功 \(success)，失败 \(failed)，跳过 \(skipped)"
+            try check(c.issue.isEmpty && c.notice.contains(counts) &&
+                      c.noticeTone == (failed > 0 ? .warning : .success), "incorrect batch feedback: \(counts)")
+            menu.menuNeedsUpdate(menu.menu)
+            try check(menu.menu.item(withTitle:c.notice) != nil, "classic menu lost batch result")
+        }
+        c.clearMessages()
+        c.qaReceive(["event":"response","op":"refreshAll","error":"busy"])
+        try check(c.issue == Message.text("busy") && c.notice.isEmpty, "non-batch error suppressed")
+        c.qaReceive(["event":"response","op":"refresh","error":"fetch_failed"])
+        try check(c.issue == Message.text("fetch_failed"), "single subscription guidance changed")
     }
 
     private static func checkRouting(_ c:Core) async throws {
@@ -398,7 +421,7 @@ extension NativeChecks {
         try check(probeStatus.label=="响应异常" && probeStatus.advice.contains("204"),"probe_status guidance missing")
     }
 
-    private static func checkGuardJournalAndTunnelSetup(_ c: Core) throws {
+    private static func checkGuardJournalAndTunnelSetup(_ c: Core) async throws {
         let savedService = c.serviceState, savedFailure = c.tunnelFailure
         let savedSheet = c.sheetActive, savedSheetIssue = c.sheetIssue
         defer {
@@ -411,7 +434,10 @@ extension NativeChecks {
             c.tunnelFailure = savedFailure
             c.sheetActive = savedSheet
             c.sheetIssue = savedSheetIssue
-            c.qaServiceCheck = nil
+            c.qaServiceSnapshot = nil
+            c.qaServiceRequest = nil
+            c.qaServiceInstall = nil
+            c.attemptedAutoServiceUpgrade = false
             c.qaStartTunnel = nil
             c.clearMessages()
         }
@@ -445,37 +471,120 @@ extension NativeChecks {
         c.manageNetworkService(register: true) { _ in }
         try check(c.sheetIssue == Message.text("tun_unavailable") && c.issue.isEmpty,
                   "setup failures must be visible in the open sheet")
+        typealias Snapshot = SystemDaemon.Snapshot
+        let healthy = Snapshot(filesInstalled:true, loaded:true, binaryMatches:true, needsMetadataRefresh:false)
+        let old = Snapshot(filesInstalled:true, loaded:true, binaryMatches:false, needsMetadataRefresh:false)
+        let down = Snapshot(filesInstalled:true, loaded:false, binaryMatches:true, needsMetadataRefresh:false)
+        let absent = Snapshot(filesInstalled:false, loaded:false, binaryMatches:false, needsMetadataRefresh:false)
+        var snap = healthy
         var events: [String] = []
-        c.qaServiceCheck = { events.append("check") }
+        c.qaServiceSnapshot = { snap }
+        c.qaServiceRequest = { op in events.append(op); return "" }
+        c.qaServiceInstall = { events.append("authorize"); return .succeeded }
         c.qaStartTunnel = { done in events.append("start"); done(true) }
-        for (repair, loaded, matching) in [(false, true, true), (true, true, true),
-                                         (false, false, true), (true, true, false)] {
+        for (repair, after, expected) in [
+            (false, healthy, ["authorize","serviceCheck","ready","start"]),
+            (true, healthy, ["serviceCheck","ready","start"]),
+            (false, down, ["authorize","failed"]),
+            (true, old, ["authorize","failed"])
+        ] {
             events = []
+            snap = after
             c.serviceState = repair ? "enabled" : "absent"
             c.tunnelFailure = repair ? "tun_outdated" : ""
-            c.networkServiceChanging = true
-            c.toggleTunnel(true)
-            try check(events.isEmpty && c.issue == Message.text("busy"), "active install must block TUN")
-            c.clearMessages()
-            c.sheetIssue = ""
-            let snap = SystemDaemon.Snapshot(filesInstalled: true, loaded: loaded,
-                                             binaryMatches: matching, needsMetadataRefresh: false)
-            c.finishServiceChange(snap, hasBundled: true, register: true, repair: repair) { ok in
+            c.manageNetworkService(register:true, repair:repair) { ok in
                 events.append(ok ? "ready" : "failed")
                 if ok { c.toggleTunnel(true) }
             }
-            let success = loaded && matching
-            try check(!c.networkServiceChanging && c.issue.isEmpty && c.sheetIssue.isEmpty == success &&
-                      (!success || (c.serviceState == "enabled" && !c.serviceOutdated)) &&
-                      events == (success ? ["check", "ready", "start"] : ["failed"]),
-                      "service change must release the busy guard before callback: \(events)")
+            c.toggleTunnel(true)
+            try check(events.isEmpty && c.issue == Message.text("busy"), "active install must block TUN")
+            c.clearMessages()
+            try await wait("service completion") { !c.networkServiceChanging }
+            let success = after.failure.isEmpty
+            try check(c.issue.isEmpty && c.sheetIssue.isEmpty == success &&
+                      (!success || (c.serviceState == "enabled" && !c.serviceOutdated)) && events == expected,
+                      "service verification, authorization or TUN ordering: \(events)")
         }
         c.sheetActive = false
         c.sheetIssue = ""
-        let absent = SystemDaemon.Snapshot(filesInstalled: false, loaded: false, binaryMatches: false,
-                                           needsMetadataRefresh: false)
-        c.finishServiceChange(absent, hasBundled: true, register: true, repair: false, onReady: nil)
+        snap = absent
+        c.manageNetworkService(register:true)
+        try await wait("service failure") { !c.networkServiceChanging }
         try check(!c.issue.isEmpty && c.sheetIssue.isEmpty, "settings must still show service errors")
+
+        for (reply, after, responses, expected) in [
+            ("tun_service_down", healthy, ["tun_service_down", ""], ""),
+            ("", healthy, [""], ""),
+            ("", healthy, ["tun_identity"], "tun_identity"),
+            ("tun_unsupported", old, [], "tun_outdated"),
+            ("", down, [], "tun_service_down")
+        ] {
+            c.clearMessages()
+            c.attemptedAutoServiceUpgrade = false
+            snap = old
+            events = []
+            var checks = responses
+            var offeredRepair = false
+            c.qaServiceRequest = { op in
+                events.append(op)
+                offeredRepair = offeredRepair || !c.networkServiceChanging || c.canRepairService ||
+                    c.serviceOutdated || c.readyToRestartExplicit || c.notice.contains("已自动更新")
+                if op == "serviceUpgrade" {
+                    c.onApplicationUpdated()
+                    snap = after
+                    return reply
+                }
+                return checks.count > 1 ? checks.removeFirst() : checks.first ?? "unexpected"
+            }
+            c.inspectService(probeHealth:true)
+            try await wait("service handoff") { !events.isEmpty && !c.networkServiceChanging }
+            try check(!offeredRepair && events.filter{$0 == "serviceUpgrade"}.count == 1 &&
+                      !events.contains("authorize") && c.tunnelFailure == expected &&
+                      (c.canRepairService == !expected.isEmpty) && (c.notice.contains("已自动更新") == expected.isEmpty) &&
+                      (expected.isEmpty ? c.issue.isEmpty : !c.issue.isEmpty),
+                      "handoff mismatch \(reply), \(expected) vs \(c.tunnelFailure), \(events)")
+            if after.failure.isEmpty {
+                try check(events.filter{$0 == "serviceCheck"}.count == (expected.isEmpty ? responses.count : 3),
+                          "service response was not verified or retries unbounded")
+            } else {
+                try check(!events.contains("serviceCheck"), "used an unverified service")
+            }
+        }
+
+        snap = healthy
+        c.clearMessages()
+        events = []
+        c.attemptedAutoServiceUpgrade = false
+        c.qaServiceRequest = { op in events.append(op); return "" }
+        c.onApplicationUpdated()
+        try await wait("unchanged service check") { !events.isEmpty }
+        try check(events == ["serviceCheck"] && c.tunnelFailure.isEmpty && !c.canRepairService,
+                  "unchanged code was reinstalled or stale repair not cleared")
+        snap = Snapshot(filesInstalled:true, loaded:true, binaryMatches:true, needsMetadataRefresh:true)
+        events = []
+        c.manageNetworkService(register:true, repair:true)
+        try await wait("optional icon metadata") { !c.networkServiceChanging }
+        try check(events == ["serviceCheck"] && c.serviceNeedsMetadataRefresh && !c.canRepairService,
+                  "missing icon triggered authorization")
+        events = []
+        c.qaServiceInstall = { events.append("authorize"); snap = healthy; return .succeeded }
+        c.manageNetworkService(register:true, repair:true, refreshMetadata:true)
+        try await wait("explicit icon metadata") { !c.networkServiceChanging }
+        try check(events == ["serviceCheck","authorize","serviceCheck"] && !c.serviceNeedsMetadataRefresh,
+                  "explicit metadata action did not update the registration")
+        events = []
+        snap = old
+        c.manageNetworkService(register:true, repair:true)
+        try await wait("explicit service update") { !c.networkServiceChanging }
+        try check(events == ["authorize","serviceCheck"] && c.tunnelFailure.isEmpty,
+                  "real mismatch must require installation and validation")
+        events = []
+        c.qaServiceRequest = { op in events.append(op); return "tun_service_busy" }
+        c.manageNetworkService(register:true, repair:true)
+        try await wait("busy service") { !c.networkServiceChanging }
+        try check(events == ["serviceCheck"] && c.issue == Message.text("tun_service_busy"),
+                  "a busy service must not be reinstalled")
+        print("Service handoff · verified code, lost reply, bounded retries, stale repair, first install and busy service passed")
     }
 
     // Real child processes and loopback listener. Only the link indications,
@@ -663,12 +772,23 @@ extension NativeChecks {
               menu.menu.item(withTitle: "登录 Wi-Fi…")?.isEnabled == true else {
             throw Failure.check("missing TUN stop or manual login during refresh")
         }
+        let modes = menu.menu.items.first { $0.title.hasPrefix("代理模式") }?.submenu?.items ?? []
+        try check(modes.count == 3 && modes.allSatisfy { !$0.isEnabled } && !c.canRefresh,
+                  "mode and refresh actions must wait for the physical path")
+        var requestedProbe = false
+        c.qaLeakCheckOverride = { finish in requestedProbe = true; finish(["error":"busy"]) }
+        c.runLeakCheck()
+        c.qaLeakCheckOverride = nil
+        try check(!requestedProbe && !c.leakChecking, "leak check sent during TUN recovery")
         observed = []
         menu.menu.performActionForItem(at: menu.menu.index(of: stop))
         try check(c.requestingTunnel && !c.canToggleTunnel && c.tunnelProgress == "关闭中", "duplicate TUN stop allowed")
         _ = try await reply(c, "snapshot")
         try check(!c.tun && !c.tunChanging && c.qaChild == heldPID && observed.contains("tun") &&
                   !observed.contains("disconnect"), "manual TUN stop failed during refresh")
+        menu.menuNeedsUpdate(menu.menu)
+        try check(menu.menu.items.first { $0.title.hasPrefix("代理模式") }?.submenu?.items.first?.isEnabled == true,
+                  "mode selection did not recover after TUN stopped")
 
         for (tun, proxy, interrupted, success, restore) in [
             (true, true, false, true, true), (true, false, false, true, true),
@@ -1219,8 +1339,28 @@ extension NativeChecks {
         }
         // 1. BUG-04：正在调整后台网络服务期间，readyToRestart 与 readyToRestartExplicit 必须为 false。
         try check(c.readyToRestart, "idle core should be readyToRestart")
+        let idle = c.state
+        var healthy = stateFrame(recovery: false, failure: "")
+        healthy["sysProxy"] = true
+        healthy["proxy"] = "127.0.0.1:7891"
+        c.qaReceive(healthy)
+        try check(!c.readyToRestartExplicit && c.restartBlockMessage.contains("关闭系统代理") &&
+                  !c.restartBlockMessage.contains("残留"), "active system proxy is not a recovery failure")
+        healthy["tun"] = "utun9"
+        healthy["vpn"] = ["phase":"connected"]
+        c.qaReceive(healthy)
+        try check(["TUN", "系统代理", "企业 VPN"].allSatisfy { c.restartBlockMessage.contains($0) } &&
+                  !c.restartBlockMessage.contains("残留"), "restart message must list all active paths")
+        c.qaReceive(idle)
         c.networkServiceChanging = true
         try check(!c.readyToRestart && !c.readyToRestartExplicit, "BUG-04: networkServiceChanging must block restart")
+        let savedService = c.serviceState, savedFailure = c.tunnelFailure
+        c.serviceState = "enabled"
+        c.tunnelFailure = "tun_outdated"
+        try check(!c.canRepairService && !c.serviceOutdated && !c.serviceSummary.contains("已就绪") &&
+                  !c.serviceSummary.contains("更新服务…"), "handoff offered a premature repair")
+        c.tunnelFailure = savedFailure
+        c.serviceState = savedService
         c.networkServiceChanging = false
         try check(c.readyToRestart, "clearing networkServiceChanging should restore readyToRestart")
 
@@ -1373,7 +1513,7 @@ extension NativeChecks {
         }
         injectInternationalCandidates([someNodeID, "DIRECT"])
         try check(c.leakCheckCurrentRoute == .proxy(someNodeID), "live proxy fixture")
-        // 5a. 代理路由且代理成功：可复制真实代理 IP（打码模式下剪贴板为原 IP、Toast 为脱敏 IP）
+        // 5a. 剪贴板保留原 IP，提示不再复述地址，以免切换隐藏后仍显示在窗口和菜单栏。
         c.leakCheckReportEpoch = c.leakCheckEpoch
         c.leakCheck = [
             "mode": c.mode,
@@ -1388,7 +1528,7 @@ extension NativeChecks {
         c.hideLeakIP = true
         c.copyLeakExitIP(using: CaptureClipboard { copiedText = $0 })
         try check(copiedText == "198.51.100.42", "copy must place raw exit IP into clipboard")
-        try check(c.notice.contains("198.51.•••.42") && !c.notice.contains("198.51.100.42"), "masked notice must not expose full IP")
+        try check(c.notice.contains("代理出口 IP") && !c.notice.contains("198.51."), "masked notice must not repeat IP")
         c.leakCheck["mode"] = "global"
         try check(c.leakCheckStale && c.leakCopyableExitIP == nil, "a stale proxy IP must not be copyable")
         c.leakCheck["mode"] = c.mode
@@ -1413,6 +1553,8 @@ extension NativeChecks {
         c.hideLeakIP = false
         c.copyLeakExitIP(using: CaptureClipboard { copiedText = $0 })
         try check(copiedText == "203.0.113.9" && c.notice.contains("直连出口 IP"), "direct copy must clearly label direct IP")
+        c.hideLeakIP = true
+        try check(!c.notice.contains("203.0."), "copy before hiding must not leave a direct address visible")
 
         // 5d. REJECT 路由不得复制任何 IP
         copiedText = ""

@@ -80,7 +80,7 @@ struct MatchEditor:View {
                 Spacer()
                 Button("关闭"){nav.dismiss()}.keyboardShortcut(.cancelAction)
                 if diagnostics || !answer.isEmpty {
-                    Button("联网验证…"){confirm=true}.disabled(!valid || busy || core.recovery)
+                    Button("联网验证…"){confirm=true}.disabled(!valid || busy || core.recovery || core.tunChanging)
                 }
             }
         }.formLayout()
@@ -105,9 +105,9 @@ struct MatchEditor:View {
                     core.detectStaleLocalProxy()
                 }
             }
-            KeyValue("后台服务",core.serviceOutdated ? "版本过旧（需同步更新）" : (core.canRepairService ? "需修复" : (core.serviceState == "enabled" ? "已就绪 · 协议兼容" : "未安装")))
+            KeyValue("后台服务",core.serviceStatus)
             KeyValue("系统代理",core.hasServiceProxyRecovery ? (core.proxy.isEmpty ? "待恢复（监听已停）" : "待恢复 · "+core.proxy) : core.systemProxy ? "已接管 · "+core.proxy : core.hasRecovery ? "上次接管待恢复" : "Lanvia 未接管")
-            KeyValue("TUN",core.tun ? core.state.string("tun")+(core.preferences.bool("proxyIPv6") ? " · IPv4 / IPv6 · Fake-IP":" · 代理固定 IPv4 · Fake-IP"):"未开启")
+            KeyValue("TUN",core.tunRefreshing ? core.tunnelProgress : core.tun ? core.state.string("tun")+(core.preferences.bool("proxyIPv6") ? " · IPv4 / IPv6 · Fake-IP":" · 代理固定 IPv4 · Fake-IP"):"未开启")
             KeyValue("企业 VPN",core.phaseLabel+(core.phase == .connected ? " · DNS "+core.vpn.strings("dns").joined(separator:"、"):""))
             if !checkup.isEmpty {
                 Hairline().padding(.vertical,2)
@@ -158,7 +158,7 @@ struct MatchEditor:View {
         }
     }
     func evaluate(_ online:Bool){
-        guard valid else {return}
+        guard valid, !online || !core.tunChanging else {return}
         let cleanedProcess = process.clean
         var d:Fields=["host":host.clean,"port":parsedPort ?? 0,"network":network]
         if cleanedProcess.hasPrefix("/") {

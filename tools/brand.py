@@ -17,6 +17,9 @@ if not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9-]*(?:\.[a-zA-Z0-9-]+){2,}', BUNDLE) or 
     raise SystemExit('Bundle ID 必须使用独立的 lanvia 命名空间')
 if not re.fullmatch(r'\d+\.\d+\.\d+', BRAND['version']) or BRAND['telemetry']:
     raise SystemExit('请核对本地版本及离线策略')
+if (not re.fullmatch(r'\d+\.\d+\.\d+', BRAND['networkVersion']) or
+    type(BRAND['networkBuild']) is not int or not 29 <= BRAND['networkBuild'] <= 0xffffffff):
+    raise SystemExit('请核对后台网络服务的独立版本及构建号，不得低于已发布的构建 29')
 
 if (BRAND['updateURL'] != 'https://github.com/sayrain/lanvia/releases/latest/download/Lanvia-update.json'
     or BRAND['repositoryID']!='1501732920' or len(base64.b64decode(BRAND['updatePublicKey'],validate=True))!=32

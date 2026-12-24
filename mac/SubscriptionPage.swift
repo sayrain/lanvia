@@ -135,7 +135,7 @@ struct SubscriptionPage:View {
                 }
                 Spacer(minLength:4)
                 Toggle("启用订阅",isOn:Binding(get:{enabled},set:{core.send("enableFeed",["id":f.id,"on":$0])}))
-                    .labelsHidden().selectStyle().disabled(busy)
+                    .labelsHidden().selectStyle().disabled(busy || core.tunChanging)
             }
 
             // 中部：有套餐数据时展示纤细进度条与余量，无套餐数据时展示干净真实的节点与同步信息
@@ -187,7 +187,7 @@ struct SubscriptionPage:View {
                             .font(TypeScale.caption.font).foregroundStyle(Ink.blue)
                             .padding(.horizontal,8).padding(.vertical,3.5)
                             .background(Ink.blue.opacity(0.10),in:RoundedRectangle(cornerRadius:6,style:.continuous))
-                    }.buttonStyle(.plain).disabled(busy).help("启用此订阅并自动停用其余订阅，避免多套机场规则冲突")
+                    }.buttonStyle(.plain).disabled(busy || core.tunChanging).help("启用此订阅并自动停用其余订阅，避免多套机场规则冲突")
                 } else if enabled {
                     HStack(spacing:4) {
                         Circle().fill(Ink.teal).frame(width:6,height:6)
@@ -201,7 +201,7 @@ struct SubscriptionPage:View {
                 if busy {
                     ProgressView().controlSize(.small)
                 } else if remote {
-                    IconButton("arrow.clockwise","更新订阅"){core.send("refresh",["id":f.id])}
+                    IconButton("arrow.clockwise","更新订阅"){core.send("refresh",["id":f.id])}.disabled(core.tunChanging)
                 } else {
                     IconButton("doc.badge.arrow.up","重新选择文件"){nav.edit(.feed,f)}
                 }
@@ -251,7 +251,7 @@ struct SubscriptionPage:View {
             Button("仅启用此订阅（切换为主订阅）"){
                 core.send("enableFeed",["id":f.id,"on":true,"exclusive":true])
                 nav.selectedFeed = f.id
-            }
+            }.disabled(core.tunChanging)
             Divider()
         }
         Button("编辑名称与更新…"){nav.edit(.subscription,f)}

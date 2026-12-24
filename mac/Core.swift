@@ -514,7 +514,7 @@ enum Message {
         case "tun_path_changed": return "当前网络路径未能恢复。TUN 已停止，网络稳定后可重新开启。"
         case "tun_permission": return "macOS 未允许本次网络设置更改。请重新开启 TUN 并完成系统授权。"
         case "tun_identity": return "后台网络服务与当前版本签名不匹配，会影响 TUN 与系统代理免密切换。请点「更新服务…」重新同步。"
-        case "tun_outdated": return "已安装的后台网络服务版本过旧，与当前 Lanvia 协议不兼容。请点「更新服务…」同步更新。"
+        case "tun_outdated": return "后台网络服务与当前应用版本不匹配，请在设置中点「更新服务…」。"
         case "tun_service_down": return "已登记的后台网络服务没有响应，会影响 TUN 与系统代理免密切换。可稍后重试或点「修复服务…」。"
         case "tun_service_busy": return "网络服务仍被另一个 Lanvia 会话使用。请等原会话结束后重试。"
         case "tun_unavailable": return "此版本无法使用 TUN 网络组件。请检查应用是否完整。"
@@ -650,6 +650,7 @@ final class Core: ObservableObject {
     }
     @Published private(set) var noticeTone: NoticeTone = .success
     @Published private(set) var noticeToken = 0
+    private(set) var feedRefreshNoticeToken: Int?
     func showNotice(_ text: String, tone: NoticeTone = .success) {
         explicitNoticeTone = true
         noticeTone = tone
@@ -748,7 +749,9 @@ final class Core: ObservableObject {
     var qaServiceRestoreOverride: ((Fields, @escaping (Fields) -> Void) -> Void)?
     var qaLeakCheckOverride: ((@escaping (Fields) -> Void) -> Void)?
     var qaStartProxy: (() -> Void)?
-    var qaServiceCheck: (() -> Void)?
+    var qaServiceSnapshot: (() -> SystemDaemon.Snapshot)?
+    var qaServiceRequest: ((String) async -> String)?
+    var qaServiceInstall: (() -> SystemDaemon.Outcome)?
     var qaStartTunnel: ((@escaping (Bool) -> Void) -> Void)?
     var qaOverlayState: ((inout Fields) -> Void)?
     func qaReceive(_ frame: Fields) { receive(frame) }
@@ -889,13 +892,19 @@ final class Core: ObservableObject {
         if canCleanStaleProxy {
             return "系统代理仍指向本机端口，请先在「设置」的「恢复系统代理」中检查并清理残留。"
         }
-        if needsProxyRecovery || staleProxyPort > 0 || serviceResidualPort > 0 || !proxy.isEmpty {
-            return "系统代理尚未确认恢复或本地监听仍在运行，请先恢复系统代理或清理代理残留后再重启更新。"
+        if needsProxyRecovery || staleProxyPort > 0 || serviceResidualPort > 0 {
+            return "请先在「设置」中检查并恢复系统代理，再重启更新。"
         }
-        if hasActiveManagedTraffic {
-            return "仍有活跃网络连接正在经过 Lanvia，请先关闭接管并等待连接结束后再重启更新。"
+        var actions = [String]()
+        if systemProxy || state.bool("sysProxy") { actions.append("关闭系统代理") }
+        if tun { actions.append("关闭 TUN") }
+        if isBusy { actions.append(phase == .connected ? "断开企业 VPN" : "取消企业 VPN 连接") }
+        if !actions.isEmpty {
+            return "请先" + actions.joined(separator: "、") + "，再重启更新。"
         }
-        return "请先断开企业 VPN 或关闭正在进行的网络接管与编辑操作，再重启更新。"
+        if !proxy.isEmpty { return "本地代理仍在监听，请先停止监听再重启更新。" }
+        if !busyJobs.isEmpty { return "请等待当前后台任务完成后再重启更新。" }
+        return "请先完成当前操作，再重启更新。"
     }
     var lastError: String { (isBusy || vpnMatchesSelectedProfile) ? Message.vpnFailure(vpn) : "" }
 
@@ -970,6 +979,7 @@ final class Core: ObservableObject {
         }
         samples.removeAll()
         traffic = [:]
+        serviceInspectGeneration &+= 1
         let pendingCompletions = completions
         completions.removeAll()
         for handler in pendingCompletions.values {
@@ -1061,6 +1071,18 @@ final class Core: ObservableObject {
             request["ticket"] = ticket
         }
         wire.send(request)
+    }
+    func serviceRequest(_ op: String) async -> String {
+        #if LANVIA_QA
+        return await qaServiceRequest?(op) ?? "tun_unavailable"
+        #elseif LANVIA_UPDATE_TEST
+        return "tun_unavailable"
+        #else
+        guard ready, process.isRunning, !shuttingDown else { return "core" }
+        return await withCheckedContinuation { reply in
+            send(op, ["digest": Component.network.digest]) { reply.resume(returning: $0.string("error")) }
+        }
+        #endif
     }
     func cachedMasterKey() throws -> String {
         if let cachedMaster { return cachedMaster }
@@ -1166,7 +1188,8 @@ final class Core: ObservableObject {
                 }
             }
             let previousRoute = leakChecking || !leakCheck.isEmpty ? leakCheckCurrentRoute : nil
-            let exitChanged = f.number("exitRevision") != state.number("exitRevision")
+            let exitChanged = f.number("exitRevision") != state.number("exitRevision") ||
+                (f.bool("tunRefreshing") && !state.bool("tunRefreshing"))
             index = Directory(f)
             revision &+= 1
             let nextLocalDNS = f.rows("projections").first(where: { $0.string("example") == "lan" })?.object("localDNS") ?? [:]
@@ -1209,8 +1232,16 @@ final class Core: ObservableObject {
             // 验证码输入、重发、后台服务健康探测及系统代理自动降级类错误由各自回调处理，不覆盖主窗口全局错误条。
             let op = f.string("op")
             if op == "initialize", !f.string("error").isEmpty, wifiPause?.phase == .starting { wire.finish() }
-            if !f.string("error").isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" && op != "serviceUpgrade" && op != "wifiCheck" {
-                let text = Message.text(f.string("error"))
+            let error = f.string("error")
+            // A batch can commit successful feeds and still return fetch_failed.
+            let batch = f.object("data")
+            if op == "refreshAll", error.isEmpty || error == "fetch_failed",
+               let success = batch["success"] as? Int, let failed = batch["failed"] as? Int,
+               let skipped = batch["skipped"] as? Int, error.isEmpty || failed > 0 {
+                showNotice("订阅更新 · 成功 \(success)，失败 \(failed)，跳过 \(skipped)", tone: failed > 0 ? .warning : .success)
+                feedRefreshNoticeToken = noticeToken
+            } else if !error.isEmpty && op != "code" && op != "resendCode" && op != "sysProxy" && op != "serviceCheck" && op != "serviceUpgrade" && op != "wifiCheck" {
+                let text = Message.text(error)
                 if sheetActive {
                     sheetIssue = text
                 } else {

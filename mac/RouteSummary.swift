@@ -136,7 +136,7 @@ struct RouteSummary:View {
         let mode=Format.kind(core.mode)+"模式"
         VStack(alignment:.leading,spacing:compact ? 7 : 10) {
             HStack(spacing:12) {
-                GroupTitle("四路网络协同",mode+(core.networkActive ? " · 正在接管流量":" · 尚未开启接管"))
+                GroupTitle("四路网络协同",mode+" · "+(core.tunRefreshing ? core.tunnelProgress : core.networkActive ? "正在接管流量":"尚未开启接管"))
                 Spacer(minLength:0)
                 LinkButton("匹配测试"){nav.test()}
                 LinkButton("分流规则"){nav.rulesSource="";nav.page = .rules}
@@ -234,7 +234,7 @@ struct RouteSummary:View {
                             }
                         }
                     } label: { ChoiceLabel(selectedDisplay) }
-                    .choiceStyle()
+                    .choiceStyle().disabled(core.tunChanging)
                     .accessibilityLabel(g.label).accessibilityValue(selectedDisplay)
                     .frame(maxWidth:.infinity)
                     .popover(isPresented: $exitSearchOpen, arrowEdge: .bottom) {
@@ -277,7 +277,7 @@ struct RouteSummary:View {
                             }
                         }
                     } label: { ChoiceLabel(selectedDisplay) }
-                    .choiceStyle()
+                    .choiceStyle().disabled(core.tunChanging)
                     .accessibilityLabel(core.selectionLabel).accessibilityValue(selectedDisplay)
                     .frame(maxWidth:.infinity)
                     .popover(isPresented: $exitSearchOpen, arrowEdge: .bottom) {
@@ -472,7 +472,7 @@ struct CompanyPreview:View {
             Button("管理企业 VPN"){nav.page = .vpn}
             Button("编辑公司网络范围…"){nav.edit(.company)}
             if connected {Button("查看本次网关授权"){nav.rulesSource="gateway";nav.page = .rules}}
-            if core.phase == .connected {Button("重新认证…"){nav.signIn(core.activeProfile,"reconnect")}}
+            if core.phase == .connected {Button("重新认证…"){nav.signIn(core.activeProfile,"reconnect")}.disabled(core.tunChanging)}
         }
     }
 }

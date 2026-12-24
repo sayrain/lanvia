@@ -3,14 +3,14 @@ import SwiftUI
 
 @MainActor extension Core {
     func refreshFeeds() {
-        send("refreshAll") { [weak self] result in
-            guard result["error"]==nil else {return}
-            let data=result.object("data")
-            self?.notice="订阅更新完成，成功 \(data.number("success"))，失败 \(data.number("failed"))，跳过 \(data.number("skipped"))。"
-        }
+        guard canRefresh else {return}
+        send("refreshAll")
     }
-    var canRefresh:Bool { feeds.contains{$0.bool("remote") && $0.bool("enabled") && !busyJobs.bool($0.id)} }
-    func setMode(_ value:String){ persist { [weak self] in self?.send("mode",["mode":value]) } }
+    var canRefresh:Bool { !tunChanging && feeds.contains{$0.bool("remote") && $0.bool("enabled") && !busyJobs.bool($0.id)} }
+    func setMode(_ value:String){
+        guard !tunChanging else {return}
+        persist { [weak self] in self?.send("mode",["mode":value]) }
+    }
     var proxyRecoveryLabel: String? {
         if canCleanStaleProxy { return "待清理" }
         return needsProxyRecovery ? "待恢复" : nil
@@ -124,6 +124,7 @@ private struct StatusPopoverView: View {
         let down = Format.value(rate.number("down"))
         let up = Format.value(rate.number("up"))
         let left = Quota(core.primaryFeed).left
+        let activeColor = core.tunRefreshing ? Ink.amber : core.networkActive ? Ink.teal : Ink.soft
         let vpnConnected = core.phase == .connected
         let profile = core.activeProfile
         let vpnIP = core.vpn.string("address")
@@ -136,10 +137,10 @@ private struct StatusPopoverView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(Brand.name).font(TypeScale.emphasis.font).foregroundStyle(Ink.primary)
                     HStack(spacing: 5) {
-                        Circle().fill(core.networkActive ? Ink.teal : Ink.soft.opacity(0.55)).frame(width: 6, height: 6)
-                        Text(core.networkActive ? "已接管 · \(Format.kind(core.mode))模式" : "待命")
+                        Circle().fill(activeColor).frame(width: 6, height: 6)
+                        Text(core.tunRefreshing ? core.tunnelProgress : core.networkActive ? "已接管 · \(Format.kind(core.mode))模式" : "待命")
                             .font(TypeScale.caption.font)
-                            .foregroundStyle(core.networkActive ? Ink.teal : Ink.soft)
+                            .foregroundStyle(activeColor)
                     }
                 }
                 Spacer(minLength: 4)
@@ -165,7 +166,7 @@ private struct StatusPopoverView: View {
             } else if core.canRepairService {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 12)).foregroundStyle(Ink.amber)
-                    Text(core.serviceOutdated ? "后台服务版本过旧" : "后台服务需修复")
+                    Text(core.serviceOutdated ? "后台服务需更新" : "后台服务需修复")
                         .font(TypeScale.note.font).foregroundStyle(Ink.amber).lineLimit(1)
                     Spacer(minLength: 4)
                     Button(core.serviceOutdated ? "更新服务…" : "修复服务…") {
@@ -282,6 +283,7 @@ private struct StatusPopoverView: View {
                         }.buttonStyle(.plain)
                     }
                 }
+                .disabled(core.tunChanging)
                 .padding(3)
                 .background(Ink.stroke.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
@@ -389,7 +391,7 @@ private struct StatusPopoverView: View {
                         .foregroundStyle(latColor)
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(latColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }.buttonStyle(.plain).disabled(core.busyJobs.bool(probe)).help("测速当前出口节点")
+                    }.buttonStyle(.plain).disabled(core.tunChanging || core.busyJobs.bool(probe)).help("测速当前出口节点")
                 }
                 Button { close(); nav.selectedGroup = g.id; nav.show(.proxy) } label: {
                     HStack(spacing: 2) {
@@ -429,7 +431,7 @@ private struct StatusPopoverView: View {
                             .background(chosen ? Ink.blueFill : Ink.subtle.opacity(0.9), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(chosen ? Ink.blueFill : Ink.stroke.opacity(0.65), lineWidth: 1))
                             .contentShape(Rectangle())
-                        }.buttonStyle(.plain).help(rawName)
+                        }.buttonStyle(.plain).disabled(core.tunChanging).help(rawName)
                     }
                 }
                 if rows > 3 {
@@ -547,7 +549,7 @@ private struct StatusPopoverView: View {
 
         dot.layer?.backgroundColor=(core.tunRefreshing ? NSColor.systemOrange : active ? NSColor.systemTeal : vpnOn ? NSColor.systemIndigo : NSColor.tertiaryLabelColor).cgColor
         var stateText = active ? (core.tun && core.systemProxy ? "TUN · 代理" : core.tun ? "TUN 已接管" : "代理已接管") : "待命"
-        if core.tunRefreshing { stateText = "TUN · " + core.tunnelProgress }
+        if let waiting = core.tunnelWaitLabel { stateText = waiting }
         if vpnOn && !active { stateText = "VPN 已连接" }
         statusLabel.stringValue = core.wifiPause?.status ?? stateText
 
@@ -738,13 +740,16 @@ private struct StatusPopoverView: View {
         section("常用工具")
         add("复制终端代理命令",icon:AppSymbol.terminal,enabled:c.ready){c.copyShellProxy()}
         add("更新订阅",icon:AppSymbol.refresh,enabled:c.canRefresh){c.refreshFeeds()}
+        if c.feedRefreshNoticeToken == c.noticeToken && !c.notice.isEmpty {
+            add(c.notice, icon:c.noticeTone == .warning ? "exclamationmark.triangle" : "checkmark.circle", enabled:false) {}
+        }
         add("登录 Wi-Fi…",icon:AppSymbol.wifi,enabled:c.canPauseForWiFi){nav.requestWiFiLogin()}
         let more = submenu("更多工具",icon:"ellipsis.circle")
         let probe=c.probeChoice
         if !probe.isEmpty {
             let lat = c.latency(probe)
             let latBadge = (lat == "未测速" || lat == "测速中") ? nil : lat
-            add("测速当前节点 · "+trim(displayExit(probe), max: 14),to:more,icon:AppSymbol.probe,enabled:!c.busyJobs.bool(probe),badge:latBadge){c.probe([probe])}
+            add("测速当前节点 · "+trim(displayExit(probe), max: 14),to:more,icon:AppSymbol.probe,enabled:!c.tunChanging && !c.busyJobs.bool(probe),badge:latBadge){c.probe([probe])}
         }
         add("网络诊断与匹配测试…",to:more,icon:AppSymbol.diagnostics,enabled:c.ready){nav.test(online:true)}
 
@@ -758,7 +763,7 @@ private struct StatusPopoverView: View {
         let c=core,nav=navigation
         let modes=submenu("代理模式",icon:AppSymbol.rules,detail:Format.kind(c.mode))
         for (kind, ico) in [("rule","checklist"),("global",AppSymbol.international),("direct",AppSymbol.domestic)] {
-            add(Format.kind(kind),to:modes,icon:ico,check:c.mode==kind){c.setMode(kind)}
+            add(Format.kind(kind),to:modes,icon:ico,check:c.mode==kind,enabled:!c.tunChanging){c.setMode(kind)}
         }
         guard !c.nodes.isEmpty else {
             add(c.feeds.isEmpty ? "导入订阅…":"管理订阅…",icon:AppSymbol.subscription){
@@ -773,13 +778,13 @@ private struct StatusPopoverView: View {
             let groupSlice = QuickExitOptions.menuSlice(all: c.groups.map(\.id), selected: c.selected, limit: 24)
             let nodeSlice = QuickExitOptions.menuSlice(all: c.nodes.map(\.id), selected: c.selected, limit: 24)
             for gid in groupSlice.items {
-                add(c.name(gid),to:choices,icon:AppSymbol.subscription,check:c.selected==gid){c.choose(gid)}
+                add(c.name(gid),to:choices,icon:AppSymbol.subscription,check:c.selected==gid,enabled:!c.tunChanging){c.choose(gid)}
             }
             if !groupSlice.items.isEmpty {choices.addItem(.separator())}
             for nid in nodeSlice.items {
                 let lat = c.latency(nid)
                 let latBadge = (lat == "未测速" || lat == "测速中") ? nil : lat
-                add(displayExit(nid),to:choices,check:c.selected==nid,badge:latBadge){c.choose(nid)}
+                add(displayExit(nid),to:choices,check:c.selected==nid,enabled:!c.tunChanging,badge:latBadge){c.choose(nid)}
             }
             if c.mode == "global" { return }
         }
@@ -811,7 +816,7 @@ private struct StatusPopoverView: View {
         let members = submenu(group.label, to: parent, icon: AppSymbol.international, detail: leaf)
         let nodeIDs = group.strings("members").filter { c.index.entries[$0] != nil && c.groupID($0).isEmpty }
         if !nodeIDs.isEmpty {
-            add("测速本组节点", to: members, icon: AppSymbol.probe, enabled: c.busyJobs.isEmpty) {
+            add("测速本组节点", to: members, icon: AppSymbol.probe, enabled: !c.tunChanging && c.busyJobs.isEmpty) {
                 c.probe(nodeIDs)
             }
             members.addItem(.separator())
@@ -822,7 +827,7 @@ private struct StatusPopoverView: View {
                 let isNode = c.index.entries[id] != nil && c.groupID(id).isEmpty
                 let lat = isNode ? c.latency(id) : ""
                 let latBadge = (isNode && lat != "未测速" && lat != "测速中") ? lat : nil
-                add(displayExit(id), to: members, check: id == selected, badge: latBadge) { c.choose(id, in: group.id) }
+                add(displayExit(id), to: members, check: id == selected, enabled: !c.tunChanging, badge: latBadge) { c.choose(id, in: group.id) }
             }
         } else {
             add(Format.kind(group.string("kind")) + " · " + c.pathLabel(Array(path.dropFirst())), to: members, enabled: false) {}
@@ -842,7 +847,7 @@ private struct StatusPopoverView: View {
         let vpnIcon = c.phase == .connected ? AppSymbol.vpnActive : AppSymbol.vpn
         if c.profiles.count>1 && !c.isBusy {
             let profiles=submenu(title,icon:vpnIcon,detail:c.phaseLabel)
-            for p in c.profiles {add(p.label,to:profiles,check:p.id==profile.id){c.send("current",["id":p.id])}}
+            for p in c.profiles {add(p.label,to:profiles,check:p.id==profile.id,enabled:ok){c.send("current",["id":p.id])}}
             profiles.addItem(.separator())
             add("管理配置…",to:profiles,icon:AppSymbol.vpn){nav.show(.vpn)}
         } else if !profile.isEmpty {
