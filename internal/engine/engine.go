@@ -117,6 +117,7 @@ type Engine struct {
 	session              *capture.Session
 	tunChanging          bool
 	tunRefreshing        bool
+	tunRefreshCancel     context.CancelFunc
 	tunFailure           string
 	sysProxy               capture.SystemProxyLease
 	sysProxyChanging       bool
@@ -178,7 +179,12 @@ func (e *Engine) compileFor(doc store.Document, gateway vpn.Info) (*forward.Plan
 		d := table.MatchSession(policy.Destination{Host: host}, active != nil, state.Grants)
 		return d.Protected || d.Target == policy.Enterprise
 	}
-	return &forward.Plan{Table: table, Index: index, Remote: remote, Network: n, Expand: expand, BlockProxyIPv6: !doc.Preferences.ProxyIPv6}, nil
+	plan := &forward.Plan{Table: table, Index: index, Remote: remote, Network: n, Expand: expand, BlockProxyIPv6: !doc.Preferences.ProxyIPv6}
+	// Local DNS and VPN events can rebuild the plan during an outage.
+	if e.tunRefreshing {
+		plan.PauseNetwork()
+	}
+	return plan, nil
 }
 func (e *Engine) unlock(key string) error {
 	if e.vault != nil {
@@ -750,10 +756,12 @@ func Serve(ctx context.Context, in io.Reader, out io.Writer, root string) {
 			work.Stop()
 		}
 		var networkLost, uplinkLost, pathChanged, sysProxyLost, sysProxyRecoveryCh <-chan struct{}
-		if e.session != nil && !e.tunChanging {
+		if e.session != nil && (!e.tunChanging || e.tunRefreshing) {
 			networkLost = e.session.Done()
-			uplinkLost = e.session.UplinkLost()
-			pathChanged = e.session.Changes()
+			if !e.tunRefreshing {
+				uplinkLost = e.session.UplinkLost()
+				pathChanged = e.session.Changes()
+			}
 		}
 		if e.sysProxy != nil && !e.sysProxyChanging {
 			sysProxyLost = e.sysProxy.Done()

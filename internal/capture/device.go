@@ -425,10 +425,47 @@ func (s *Session) Changes() <-chan struct{} {
 	return nil
 }
 func (s *Session) ReadPath(ctx context.Context) (Physical, error) {
-	if d, ok := s.device.(pathMonitor); ok {
-		return d.Refresh(ctx)
+	d, ok := s.device.(pathMonitor)
+	if !ok {
+		return Physical{}, Unsupported
 	}
-	return Physical{}, Unsupported
+	// Keep the authenticated interface across outages of arbitrary length.
+	// A new path notification interrupts the backoff. Polling also covers
+	// changes coalesced by macOS while asleep or returning to the same Wi-Fi.
+	const initial = 200 * time.Millisecond
+	delay := initial
+	var verifyUntil time.Time
+	for {
+		if err := ctx.Err(); err != nil {
+			return Physical{}, err
+		}
+		p, err := d.Refresh(ctx)
+		switch err {
+		case physicalPath, noResolvers, pathChanged:
+			verifyUntil = time.Time{}
+		case dnsVerify, incompleteRoutes, scopedResolvers, virtualResolvers:
+			// Allow staged publication, but never treat a failed ownership
+			// check or an unsafe resolver as an indefinite network outage.
+			if verifyUntil.IsZero() {
+				verifyUntil = time.Now().Add(5 * time.Second)
+			} else if !time.Now().Before(verifyUntil) {
+				return Physical{}, err
+			}
+			delay = initial
+		default:
+			return p, err
+		}
+		select {
+		case <-ctx.Done():
+			return Physical{}, ctx.Err()
+		case <-s.done:
+			return Physical{}, Lost
+		case <-d.Changes():
+			delay = initial
+		case <-time.After(delay):
+			delay = min(2*delay, 5*time.Second)
+		}
+	}
 }
 
 // A wake is only a reason to check the path. Do not tear down healthy

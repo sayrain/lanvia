@@ -63,8 +63,7 @@ static struct {
     SCDynamicStoreRef store;
     CFDictionaryRef dns;
     uint64_t generation;
-    uint64_t pathTicket;
-    bool refreshing;
+    lv_path_watch watch;
 } lease={.fd=-1};
 
 static lv_proxy_service proxy_lease={0};
@@ -92,7 +91,7 @@ static void idle_timeout(void) {
 
 static void release_lease(void) {
     lease.generation++;
-    lease.refreshing=false;
+    lease.watch.state=LV_PATH_CURRENT;
     lease.state=LV_IDLE;
     lease.peer=NULL;
     if (lease.store) {
@@ -126,9 +125,11 @@ static enum lv_status snapshot(lv_path *out) {
     return status;
 }
 
-static bool same_path(void) {
+static bool same_path(bool *available) {
     lv_path current={0};
-    if (!lease.peer || !console_user(lease.peer) || snapshot(&current)!=LV_OK) return false;
+    bool valid=lease.peer && console_user(lease.peer) && snapshot(&current)==LV_OK;
+    if (available) *available=valid;
+    if (!valid) return false;
     bool same=lv_same_path(lease.path,current);
     CFRelease(current.values);
     return same;
@@ -139,17 +140,16 @@ static void changed(SCDynamicStoreRef store,CFArrayRef keys,void *context) {
     if (lease.store!=store || lease.state!=LV_ACTIVE) return;
     CFPropertyListRef now=SCDynamicStoreCopyValue(store,LV_DNS_KEY);
     bool dnsok=now && CFEqual(now,lease.dns);
-    bool pathok=same_path();
+    bool available=false;
+    bool pathok=same_path(&available);
     if (now) CFRelease(now);
     if (!dnsok || !lease.peer || !console_user(lease.peer)) {
         LV_LOG("revoke: dns_ok=%d path_ok=%d", dnsok, pathok);
         lv_revoke();
         return;
     }
-    if (pathok || lease.refreshing) return;
-    // 网络切换时系统配置可能分步发布；立即通知内核复核路径，超时回收陈旧路由。
-    lease.refreshing=true;
-    uint64_t ticket=++lease.pathTicket;
+    if (!lv_path_notify(&lease.watch,available,pathok)) return;
+    uint64_t ticket=lease.watch.ticket;
     xpc_object_t note=xpc_dictionary_create_empty();
     xpc_dictionary_set_uint64(note,"api",LV_API);
     xpc_dictionary_set_bool(note,"pathChanged",true);
@@ -157,7 +157,10 @@ static void changed(SCDynamicStoreRef store,CFArrayRef keys,void *context) {
     xpc_release(note);
     LV_LOG("path: refreshing");
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-        if (lease.refreshing && ticket==lease.pathTicket) lv_revoke();
+        if (lv_path_expired(lease.watch,ticket)) {
+            LV_LOG("revoke: path refresh unanswered");
+            lv_revoke();
+        }
     });
 }
 
@@ -226,7 +229,7 @@ static bool configure(char *const args[]) {
 }
 
 static enum lv_status commit(void) {
-    if (!same_path() || !lv_interface(lease.name,"utun")) { LV_LOG("commit: path or interface changed"); return LV_PATH; }
+    if (!same_path(NULL) || !lv_interface(lease.name,"utun")) { LV_LOG("commit: path or interface changed"); return LV_PATH; }
     char *name=lease.name;
     char *v4[]={"/sbin/ifconfig",name,"inet","198.18.0.2","198.18.0.1","netmask","255.255.255.255","mtu","1400","up",NULL};
     char *v6[]={"/sbin/ifconfig",name,"inet6","fd7a:6c61:6e76:6961::2","prefixlen","96","alias",NULL};
@@ -586,7 +589,7 @@ static void serve(xpc_connection_t peer,xpc_object_t request) {
             if (op==LV_COMMIT) status=commit();
             if (op==LV_REFRESH) {
                 status=read_path(reply);
-                if (status==LV_OK) lease.refreshing=false;
+                lv_path_reply(&lease.watch,status);
             } else if (op==LV_RELEASE || status!=LV_OK) release_lease();
         }
     }

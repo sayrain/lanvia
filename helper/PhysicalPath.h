@@ -17,6 +17,30 @@ typedef struct {
     CFDictionaryRef values;
 } lv_path;
 
+// 8 秒只限制内核响应通知的时间。断网时内核会继续重试，路径恢复（即便与原来
+// 一致）也要发出新通知。ticket 跨租约递增，避免旧定时器撤销新会话。
+typedef struct {
+    enum { LV_PATH_CURRENT, LV_PATH_WAITING, LV_PATH_OFFLINE } state;
+    uint64_t ticket;
+} lv_path_watch;
+
+static inline bool lv_path_notify(lv_path_watch *watch,bool available,bool same) {
+    if(watch->state==LV_PATH_WAITING)return false;
+    if(watch->state==LV_PATH_OFFLINE ? !available : same)return false;
+    watch->state=LV_PATH_WAITING;
+    watch->ticket++;
+    return true;
+}
+
+static inline void lv_path_reply(lv_path_watch *watch,enum lv_status status) {
+    if(status==LV_OK)watch->state=LV_PATH_CURRENT;
+    else if(status==LV_PATH || status==LV_DNS)watch->state=LV_PATH_OFFLINE;
+}
+
+static inline bool lv_path_expired(lv_path_watch watch,uint64_t ticket) {
+    return watch.state==LV_PATH_WAITING && watch.ticket==ticket;
+}
+
 static inline CFTypeRef lv_field(CFTypeRef object,CFStringRef key,CFTypeID type) {
     if(!object || CFGetTypeID(object)!=CFDictionaryGetTypeID()) return NULL;
     CFTypeRef value=CFDictionaryGetValue(object,key);
@@ -63,8 +87,13 @@ static inline enum lv_status lv_copy_path(CFDictionaryRef all,CFArrayRef owned,
         if(!CFDictionaryGetCount(route))continue;
         CFStringRef name=lv_field(route,CFSTR("PrimaryInterface"),CFStringGetTypeID());
         char text[IFNAMSIZ];
-        if(!name || !CFStringGetCString(name,text,sizeof(text),kCFStringEncodingUTF8) ||
-           !lv_interface(text,"en") || !(indices[i]=lookup(text)))goto fail;
+        if(!name || !CFStringGetCString(name,text,sizeof(text),kCFStringEncodingUTF8))goto fail;
+        // A tunnel owning the primary route is a conflict, not pending DHCP.
+        if(lv_interface(text,"utun") || lv_interface(text,"tun")) {
+            failure=LV_CONFLICT;
+            goto fail;
+        }
+        if(!lv_interface(text,"en") || !(indices[i]=lookup(text)))goto fail;
         CFDictionarySetValue(selected,global[i],route);
         CFStringRef service=lv_field(route,CFSTR("PrimaryService"),CFStringGetTypeID());
         if(!service)continue;

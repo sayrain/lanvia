@@ -56,6 +56,11 @@ func (e *Engine) handle(c command) (any, error) {
 	}
 	busy := active.Phase == "connected" || active.Phase == "otp" || active.Phase == "connecting"
 	handshaking := active.Phase == "otp" || active.Phase == "connecting"
+	// Waiting for a physical path can outlast any other operation. A manual
+	// stop must cancel that wait, even during VPN authentication.
+	if e.tunRefreshing && c.Op == "tun" && !c.On {
+		return nil, e.switchTUN(c)
+	}
 	if e.tunChanging && !((c.Op == "proxy" || c.Op == "sysProxy") && !c.On) && !slices.Contains([]string{"suspend", "wake", "watch", "snapshot", "view", "match", "rules", "rulePage", "export", "logs", "close", "disconnect", "serviceCheck", "serviceUpgrade"}, c.Op) {
 		return nil, vpn.Busy
 	}

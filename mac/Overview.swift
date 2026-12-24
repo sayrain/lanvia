@@ -9,18 +9,18 @@ struct NetworkSwitches:View {
             HStack(spacing:8) {
                 Text("系统代理")
                 if core.proxyChanging {ProgressView().controlSize(.small)}
-                Toggle("系统代理",isOn:Binding(get:{core.systemProxy},set:{ if !core.proxyChanging && !core.tunChanging {core.handleSystemProxyControl(enable:$0,navigation:nav)} }))
-                    .labelsHidden().selectStyle().disabled(!core.canToggleNetwork || core.proxyChanging || core.tunChanging)
+                Toggle("系统代理",isOn:Binding(get:{core.systemProxy},set:{ if core.canToggleSystemProxy {core.handleSystemProxyControl(enable:$0,navigation:nav)} }))
+                    .labelsHidden().selectStyle().disabled(!core.canToggleSystemProxy)
                     .help(core.canCleanStaleProxy ? "前往设置检查系统代理残留" : (core.needsProxyRecovery ? "重试恢复系统代理" : "接管遵循系统代理的应用。要接管 UDP 和终端流量，请开启 TUN。"))
             }
             HStack(spacing:8) {
                 Text("TUN")
                 if core.tunChanging {
                     ProgressView().controlSize(.small)
-                    Text(core.tunnelProgress).font(TypeScale.note.font).foregroundStyle(Ink.soft)
+                    Text(core.tunnelProgress).font(TypeScale.note.font).foregroundStyle(core.tunRefreshing ? Ink.amber : Ink.soft)
                 }
-                Toggle("TUN",isOn:Binding(get:{core.tun},set:{ if !core.tunChanging {core.toggleTunnel($0,navigation:nav)} }))
-                    .labelsHidden().selectStyle().disabled(!core.canToggleNetwork || core.tunChanging)
+                Toggle("TUN",isOn:Binding(get:{core.tun},set:{core.toggleTunnel($0,navigation:nav)}))
+                    .labelsHidden().selectStyle().disabled(!core.canToggleTunnel)
                     .help(core.tunnelHelp)
             }
         }.fixedSize()
@@ -45,7 +45,7 @@ struct VPNAction:View {
                 let p=profile.isEmpty ? core.activeProfile : profile
                 Button(p.isEmpty ? "添加配置" : core.effectivePhase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
             }
-        }.disabled(!core.ready || core.tunChanging || core.recovery)
+        }.disabled(!core.ready || core.recovery || (core.tunChanging && !(core.tunRefreshing && core.isBusy)))
     }
 }
 struct RateReadout:View {

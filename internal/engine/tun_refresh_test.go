@@ -15,15 +15,28 @@ import (
 type movingDevice struct {
 	dualDevice
 	changes chan struct{}
+	resume  chan struct{}
 	next    capture.Physical
 	fail    error
 }
 
-func (d *movingDevice) Changes() <-chan struct{}                          { return d.changes }
-func (d *movingDevice) Refresh(context.Context) (capture.Physical, error) { return d.next, d.fail }
+func (d *movingDevice) Changes() <-chan struct{} { return d.changes }
+func (d *movingDevice) Refresh(ctx context.Context) (capture.Physical, error) {
+	if d.resume != nil {
+		if _, timed := ctx.Deadline(); timed {
+			return capture.Physical{}, context.DeadlineExceeded
+		}
+		select {
+		case <-d.resume:
+		case <-ctx.Done():
+			return capture.Physical{}, ctx.Err()
+		}
+	}
+	return d.next, d.fail
+}
 
 func TestTUNMovesWithoutRegistration(t *testing.T) {
-	for _, tc := range []string{"mixed DNS", "lost path", "overlap", "empty", "old reply", "wake", "stable wake", "uplink first", "unreachable"} {
+	for _, tc := range []string{"mixed DNS", "lost path", "overlap", "empty", "old reply", "cancel wait", "offline wake", "wake", "stable wake", "uplink first", "unreachable"} {
 		t.Run(tc, func(t *testing.T) {
 			e := newEngine(t.TempDir(), func(event) {})
 			if err := e.start(""); err != nil {
@@ -74,10 +87,9 @@ func TestTUNMovesWithoutRegistration(t *testing.T) {
 			defer flow.Close()
 			want := ""
 			switch tc {
-			case "unreachable":
-				d.next = d.Underlay()
-				want = "tun_uplink"
-			case "stable wake":
+			case "cancel wait", "offline wake":
+				d.resume = make(chan struct{})
+			case "unreachable", "stable wake":
 				d.next = d.Underlay()
 			case "lost path":
 				d.fail = capture.Lost
@@ -105,9 +117,33 @@ func TestTUNMovesWithoutRegistration(t *testing.T) {
 			if !e.tunRefreshing || e.tunName() == "" {
 				t.Fatal("transient refresh incorrectly hid active tunnel")
 			}
+			if tc == "offline wake" {
+				// DNS may republish while the physical route is still missing.
+				updated, err := e.compile(e.doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.router.Install(updated)
+			}
+			netw := e.router.Plan().Network
+			if c, err := netw.Direct(t.Context(), "tcp", "203.0.113.17:443"); err == nil {
+				c.Close()
+				t.Error("new dial used an unverified path")
+			}
+			if netw.Lookup == nil || netw.ExchangeDNS == nil {
+				t.Fatal("system DNS fallback enabled while waiting")
+			}
+			if _, err := netw.ExchangeDNS(t.Context(), nil); err == nil {
+				t.Fatal("DNS forwarded while waiting")
+			}
 			e.refreshTUN(networkChange)
-			if tc == "old reply" {
-				e.stopTUN(nil)
+			stopped := tc == "old reply" || tc == "cancel wait"
+			if stopped {
+				if _, err := e.handle(command{Op: "tun", On: false}); err != nil {
+					t.Fatal("could not stop during refresh", err)
+				}
+			} else if d.resume != nil {
+				close(d.resume)
 			}
 			job()
 			if attempts != 1 || d.commits.Load() != 1 || e.tunFailure != want || e.tunRefreshing || e.tunChanging {
@@ -123,7 +159,7 @@ func TestTUNMovesWithoutRegistration(t *testing.T) {
 			} else if writeErr == nil {
 				t.Fatal("old network connection survived path change")
 			}
-			if want != "" || tc == "old reply" {
+			if want != "" || stopped {
 				if e.session != nil || d.ends.Load() != 1 || e.router.Plan().Expand != nil {
 					t.Fatal("failed refresh retained tunnel")
 				}
@@ -132,11 +168,19 @@ func TestTUNMovesWithoutRegistration(t *testing.T) {
 			if old != e.session || oldSignal == e.session.UplinkLost() {
 				t.Fatal("stale route lease")
 			}
-			conn, err := e.router.Plan().Network.Direct(t.Context(), "tcp", "203.0.113.17:443")
+			conn, err := e.router.Dial(t.Context(), policy.Destination{Ingress: "tun", Host: "203.0.113.17", Network: "tcp", Port: 443})
 			if err != nil {
 				t.Fatal("new binding missing", err)
 			}
-			conn.Close()
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(time.Second))
+			var b [1]byte
+			if _, err := conn.Write([]byte("y")); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := conn.Read(b[:]); err != nil || n != 1 || b[0] != 'y' {
+				t.Fatal("forwarding did not resume", err)
+			}
 		})
 	}
 }

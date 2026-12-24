@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/netip"
 	"slices"
-	"time"
 
 	"lanvia/internal/capture"
 	"lanvia/internal/forward"
@@ -108,6 +107,10 @@ func (e *Engine) finishTUN(tag command, err error) {
 	e.reply(tag, err, nil)
 }
 func (e *Engine) stopTUN(reason error) {
+	if e.tunRefreshCancel != nil {
+		e.tunRefreshCancel()
+		e.tunRefreshCancel = nil
+	}
 	e.tunChanging = false
 	e.tunRefreshing = false
 	e.tunFailure = ""
@@ -126,10 +129,7 @@ func (e *Engine) stopTUN(reason error) {
 	old.Close()
 	e.book.DropIf(func(entry observe.Entry) bool { return entry.Ingress == "tun" })
 	plan := *e.router.Plan()
-	plan.Network.Dial = e.network.Dial
-	plan.Network.Lookup = e.network.Lookup
-	plan.Network.ExchangeDNS = e.network.ExchangeDNS
-	plan.Network.RootCAs = e.network.RootCAs
+	plan.ResumeNetwork(e.network)
 	plan.Expand = nil
 	e.router.ReplaceNetwork(&plan)
 	if reason == nil {
@@ -625,18 +625,16 @@ type refreshCause uint8
 const (
 	networkChange refreshCause = iota
 	afterWake
-	unreachable
 )
 
 // Route errors can reach the Go socket before the corresponding path
-// notification. Read the authenticated snapshot once, without probing any
-// address. If no new path was found the existing fail-closed behavior applies.
+// notification. Recheck even if the recovered path has the same addresses.
 func (e *Engine) uplinkLost() {
 	if e.session == nil || e.session.Changes() == nil {
 		e.stopTUN(capture.Uplink)
 		return
 	}
-	e.refreshTUN(unreachable)
+	e.refreshTUN(networkChange)
 }
 
 // A network change never registers or authorizes a service. The existing
@@ -649,12 +647,16 @@ func (e *Engine) refreshTUN(cause refreshCause) {
 	}
 	e.tunChanging = true
 	e.tunRefreshing = true
+	ctx, cancel := context.WithCancel(e.ctx)
+	e.tunRefreshCancel = cancel
+	waiting := *e.router.Plan()
+	waiting.PauseNetwork()
+	e.router.ReplaceNetwork(&waiting)
 	if cause != afterWake {
 		e.book.Drop("")
 	}
 	e.book.Log("system", "info", "tun_rechecking")
 	go func() {
-		ctx, cancel := context.WithTimeout(e.ctx, 5*time.Second)
 		defer cancel()
 		p, err := s.ReadPath(ctx)
 		e.publish(func(e *Engine) {
@@ -663,11 +665,8 @@ func (e *Engine) refreshTUN(cause refreshCause) {
 			}
 			e.tunChanging = false
 			e.tunRefreshing = false
-			same := err == nil && s.SamePath(p)
-			if cause == unreachable && same {
-				err = capture.Uplink
-			}
-			preserve := cause == afterWake && same
+			e.tunRefreshCancel = nil
+			preserve := cause == afterWake && err == nil && s.SamePath(p)
 			if cause == afterWake && !preserve {
 				e.book.Drop("")
 			}
@@ -685,13 +684,8 @@ func (e *Engine) refreshTUN(cause refreshCause) {
 				return
 			}
 			plan := *e.router.Plan()
-			plan.Network = s.Network()
-			plan.Network.Restricted = e.router.Plan().Network.Restricted
-			if preserve {
-				e.router.Update(&plan)
-			} else {
-				e.router.ReplaceNetwork(&plan)
-			}
+			plan.ResumeNetwork(s.Network())
+			e.router.ReplaceNetwork(&plan)
 			e.book.Log("system", "info", "tun_refreshed")
 		})
 	}()

@@ -11,7 +11,6 @@ import SwiftUI
     }
     var canRefresh:Bool { feeds.contains{$0.bool("remote") && $0.bool("enabled") && !busyJobs.bool($0.id)} }
     func setMode(_ value:String){ persist { [weak self] in self?.send("mode",["mode":value]) } }
-    var canToggleNetwork:Bool {ready && wifiPause == nil && !proxyChanging && !tunChanging && !recovery && !networkServiceChanging}
     var proxyRecoveryLabel: String? {
         if canCleanStaleProxy { return "待清理" }
         return needsProxyRecovery ? "待恢复" : nil
@@ -217,7 +216,7 @@ private struct StatusPopoverView: View {
                     active: core.systemProxy,
                     accent: Ink.blue,
                     busy: core.proxyChanging,
-                    disabled: !core.canToggleNetwork
+                    disabled: !core.canToggleSystemProxy
                 ) {
                     if core.canCleanStaleProxy { close() }
                     core.handleSystemProxyControl(enable: !core.systemProxy, navigation: nav)
@@ -227,9 +226,9 @@ private struct StatusPopoverView: View {
                     title: "TUN 接管",
                     subtitle: core.tunChanging ? (core.tunnelProgress.isEmpty ? "切换中…" : core.tunnelProgress) : (core.tun ? "已开启" : (core.canRepairService ? "需更新服务" : "未开启")),
                     active: core.tun,
-                    accent: Ink.teal,
-                    busy: core.tunChanging,
-                    disabled: !core.canToggleNetwork
+                    accent: core.tunRefreshing ? Ink.amber : Ink.teal,
+                    busy: core.tunChanging && !core.tunRefreshing,
+                    disabled: !core.canToggleTunnel
                 ) {
                     if !core.tun && (core.serviceState == "absent" || core.serviceOutdated) {
                         close()
@@ -238,7 +237,7 @@ private struct StatusPopoverView: View {
                     } else {
                         core.toggleTunnel(!core.tun, navigation: nav)
                     }
-                }
+                }.help(core.tunnelHelp)
             }
 
             // 全宽企业 VPN 控制中心模块卡（与侧边栏/总览/VPN 页严格统一使用 AppSymbol.vpn）
@@ -546,8 +545,9 @@ private struct StatusPopoverView: View {
         let active=core.networkActive
         let vpnOn=core.phase == .connected
 
-        dot.layer?.backgroundColor=(active ? NSColor.systemTeal : vpnOn ? NSColor.systemIndigo : NSColor.tertiaryLabelColor).cgColor
+        dot.layer?.backgroundColor=(core.tunRefreshing ? NSColor.systemOrange : active ? NSColor.systemTeal : vpnOn ? NSColor.systemIndigo : NSColor.tertiaryLabelColor).cgColor
         var stateText = active ? (core.tun && core.systemProxy ? "TUN · 代理" : core.tun ? "TUN 已接管" : "代理已接管") : "待命"
+        if core.tunRefreshing { stateText = "TUN · " + core.tunnelProgress }
         if vpnOn && !active { stateText = "VPN 已连接" }
         statusLabel.stringValue = core.wifiPause?.status ?? stateText
 
@@ -721,11 +721,12 @@ private struct StatusPopoverView: View {
 
         section("代理与出口")
         let proxyTitle = c.proxyRecoveryLabel.map { "系统代理（\($0)）" } ?? "系统代理"
-        add(proxyTitle,icon:AppSymbol.systemProxy,check:c.systemProxy,enabled:c.canToggleNetwork){
+        add(proxyTitle,icon:AppSymbol.systemProxy,check:c.systemProxy,enabled:c.canToggleSystemProxy){
             c.handleSystemProxyControl(enable: !c.systemProxy, navigation: nav)
         }
-        add(c.tunnelProgress.isEmpty ? "TUN 接管":"TUN · "+c.tunnelProgress,icon:AppSymbol.tun,check:c.tun,enabled:c.canToggleNetwork){
-            c.toggleTunnel(!c.tun,navigation:nav)
+        let enableTunnel = !c.tun
+        add(c.tunnelProgress.isEmpty ? "TUN 接管":"TUN · "+c.tunnelProgress,icon:AppSymbol.tun,check:c.tun,enabled:c.canToggleTunnel){
+            c.toggleTunnel(enableTunnel,navigation:nav)
         }.toolTip=c.tunnelHelp
         if c.ready {policy()}
 
@@ -853,7 +854,7 @@ private struct StatusPopoverView: View {
         switch c.effectivePhase {
         case .connected:
             add("重新认证…",icon:"person.badge.key",enabled:ok){nav.signIn(c.activeProfile,"reconnect")}
-            add("断开连接",icon:"xmark.circle",enabled:ok){c.send("disconnect")}
+            add("断开连接",icon:"xmark.circle",enabled:ok || c.tunRefreshing){c.send("disconnect")}
         case .otp:
             add(c.awaitingMessage ? "输入验证码…":"输入动态口令…",icon:"key.viewfinder",enabled:ok){nav.enterCode?()}
             add("取消连接",icon:"xmark.circle"){c.send("disconnect")}

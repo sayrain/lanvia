@@ -704,56 +704,35 @@ func (d *native) watchPath() {
 }
 func (d *native) Changes() <-chan struct{} { return d.changes }
 
-// Keep the original, authenticated lease. A path read does not create an
-// interface or write routes. Wait only for incomplete SystemConfiguration
-// snapshots; identity, routing conflict and ownership failures are terminal.
+// Read one authenticated snapshot. The session controls retry and backoff.
+// A wake or socket error may have started this check before the notification.
 func (d *native) Refresh(ctx context.Context) (Physical, error) {
-	var failure error = pathChanged
-	for {
-		select {
-		case <-ctx.Done():
-			return Physical{}, failure
-		case <-d.lost:
-			return Physical{}, Lost
-		case <-time.After(200 * time.Millisecond):
-		}
-		// A wake or an unreachable error may already have initiated this
-		// refresh. Consume any edge covered by the snapshot about to be read.
-		select {
-		case <-d.changes:
-		default:
-		}
-		rev := d.revision.Load()
-		var link C.lv_link
-		d.mu.Lock()
-		if d.peer == nil {
-			d.mu.Unlock()
-			return Physical{}, Lost
-		}
-		err := status(C.lv_refresh(d.peer, &link))
-		d.mu.Unlock()
-		if err == physicalPath || err == noResolvers {
-			failure = err
-			continue
-		}
-		if err != nil {
-			return Physical{}, err
-		}
-		p, err := d.decodePath(&link, rev)
-		if err != nil {
-			failure = err
-			continue
-		}
-		p.Local, err = d.verify(ctx, p)
-		if errors.Is(err, physicalPath) || errors.Is(err, dnsVerify) || errors.Is(err, incompleteRoutes) {
-			failure = err
-			continue
-		}
-		if err != nil {
-			return Physical{}, err
-		}
-		if ctx.Err() == nil && d.revision.Load() == rev {
-			return p, nil
-		}
+	select {
+	case <-d.changes:
+	default:
 	}
+	rev := d.revision.Load()
+	var link C.lv_link
+	d.mu.Lock()
+	if d.peer == nil {
+		d.mu.Unlock()
+		return Physical{}, Lost
+	}
+	err := status(C.lv_refresh(d.peer, &link))
+	d.mu.Unlock()
+	if err != nil {
+		return Physical{}, err
+	}
+	p, err := d.decodePath(&link, rev)
+	if err != nil {
+		return Physical{}, err
+	}
+	p.Local, err = d.verify(ctx, p)
+	if err != nil {
+		return Physical{}, err
+	}
+	if d.revision.Load() != rev {
+		return Physical{}, pathChanged
+	}
+	return p, ctx.Err()
 }

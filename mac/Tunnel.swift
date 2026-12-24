@@ -259,12 +259,23 @@ enum SystemDaemon {
 extension Core {
     var tun: Bool { !state.string("tun").isEmpty }
     var tunChanging: Bool { requestingTunnel || state.bool("tunChanging") }
+    var tunRefreshing: Bool { tun && state.bool("tunRefreshing") }
+    // Path recovery may last until the network returns. Keep explicit stop actions available.
+    var canToggleTunnel: Bool {
+        ready && wifiPause == nil && !shuttingDown && !proxyChanging && !recovery && !networkServiceChanging &&
+        !requestingTunnel && (!tunChanging || tunRefreshing)
+    }
+    var canToggleNetwork: Bool { canToggleTunnel && !tunChanging }
+    var canToggleSystemProxy: Bool { canToggleNetwork || (canToggleTunnel && systemProxy && !needsProxyRecovery) }
     var tunnelIssue: String { Message.text(tunnelFailure) }
-    var tunnelBlocker:String? {NetworkSetup.tunnelBlocker(phase,jobs:!busyJobs.isEmpty)}
-    var tunnelHelp:String {tunnelBlocker ?? "通过虚拟网卡接管全部应用 TCP/UDP 流量。可与系统代理独立并行使用。"}
+    var tunnelBlocker:String? {tunRefreshing ? nil : NetworkSetup.tunnelBlocker(phase,jobs:!busyJobs.isEmpty)}
+    var tunnelHelp:String {
+        if tunRefreshing { return "TUN 仍开启，网络恢复后会自动重试。可随时关闭 TUN，或选择「登录 Wi-Fi」手动暂停。" }
+        return tunnelBlocker ?? "通过虚拟网卡接管全部应用 TCP/UDP 流量。可与系统代理独立并行使用。"
+    }
     var tunnelProgress:String {
-        if state.bool("tunRefreshing") {return "更新网络中"}
         if !tunnelStep.isEmpty {return tunnelStep}
+        if tunRefreshing {return "等待网络恢复"}
         return state.bool("tunChanging") ? "启动中":""
     }
     var serviceOutdated: Bool {
@@ -577,9 +588,17 @@ extension Core {
     }
 
     func toggleTunnel(_ enabled:Bool,navigation:Navigation?=nil, onStarted: ((Bool) -> Void)? = nil) {
-        guard ready,!tunChanging,!proxyChanging,!networkServiceChanging else {issue=Message.text("busy");return}
+        guard canToggleTunnel else {issue=Message.text("busy");return}
         guard enabled != tun else {return}
         if let message=tunnelBlocker {issue=message;return}
+        if !enabled {
+            clearMessages()
+            clearTunnelFailure()
+            requestingTunnel=true
+            tunnelStep="关闭中"
+            send("tun", ["on":false]) { [weak self] _ in self?.finishTunnelRequest() }
+            return
+        }
         #if LANVIA_QA || LANVIA_UPDATE_TEST
         #if LANVIA_QA
         if enabled, let qaStartTunnel { qaStartTunnel(onStarted ?? { _ in }); return }
@@ -587,13 +606,6 @@ extension Core {
         issue = Message.text("tun_unavailable")
         #else
         clearMessages()
-        if !enabled {
-            clearTunnelFailure()
-            requestingTunnel=true
-            tunnelStep="关闭中"
-            send("tun", ["on":false]) { [weak self] _ in self?.finishTunnelRequest() }
-            return
-        }
         // 首次开启 TUN 且后台服务未安装或版本过旧时，直接在当前页面弹出原生引导 Sheet，无需跳去设置页再返回。
         if serviceState == "absent" || serviceOutdated {
             if let navigation {
@@ -610,7 +622,7 @@ extension Core {
         requestingTunnel=true
         tunnelStep="检查路由"
         send("tunPreflight") { [weak self] reply in
-            guard let self,self.requestingTunnel else {return}
+            guard let self,self.requestingTunnel,!self.shuttingDown else {return}
             if let code=reply["error"] as? String {
                 if code.hasPrefix("tun_") {self.reportTunnelFailure(code)}
                 self.finishTunnelRequest()

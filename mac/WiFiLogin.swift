@@ -107,19 +107,22 @@ struct WiFiPauseView: View {
 }
 
 @MainActor extension Core {
+    var automaticWiFiPauseEnabled: Bool {
+        !tun && !tunChanging && !preferences.bool("disableWiFiCheck")
+    }
     var hasWiFiTraffic: Bool {
-        tun || isBusy || (systemProxy && !hasServiceProxyRecovery) || (!proxy.isEmpty && !needsProxyRecovery)
+        isBusy || (systemProxy && !hasServiceProxyRecovery) || (!proxy.isEmpty && !needsProxyRecovery)
     }
     var interruptedSystemProxy: Bool {
         issueKind == .proxyInterrupted && state.string("sysProxyFailure") == "proxy_interrupted"
     }
     var canPauseForWiFi: Bool {
-        canToggleNetwork && !shuttingDown && !state.bool("sysProxyChanging") && !certificateInstalling && !needsProxyRecovery && staleProxyPort == 0
+        canToggleTunnel && !state.bool("sysProxyChanging") && !certificateInstalling && !needsProxyRecovery && staleProxyPort == 0
     }
 
-    func pauseForWiFi(_ problem: WiFiProblem, hadTunnel: Bool = false) {
-        guard canPauseForWiFi else { return }
-        wifiPause = WiFiPause(problem: problem, tunnel: tun || hadTunnel,
+    func pauseForWiFi(_ problem: WiFiProblem) {
+        guard canPauseForWiFi, problem == .manual || automaticWiFiPauseEnabled else { return }
+        wifiPause = WiFiPause(problem: problem, tunnel: tun,
                               systemProxy: systemProxy || interruptedSystemProxy,
                               vpn: isBusy)
         clearMessages()

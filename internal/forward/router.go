@@ -26,6 +26,7 @@ var (
 
 type Plan struct {
 	epoch          *byte
+	waitingForPath bool
 	Table          *policy.Table
 	Index          catalog.Index
 	Remote         map[string]bool
@@ -33,6 +34,22 @@ type Plan struct {
 	Expand         func(netip.Addr) string
 	BlockProxyIPv6 bool
 }
+
+// Apply only to an unpublished plan. Empty network callbacks would fall
+// back to system dialing and DNS, including for background requests.
+func (p *Plan) PauseNetwork() {
+	p.waitingForPath = true
+	p.Network.Dial = func(context.Context, string, string) (net.Conn, error) { return nil, Unavailable }
+	p.Network.Lookup = func(context.Context, string) ([]netip.Addr, error) { return nil, Unavailable }
+	p.Network.ExchangeDNS = func(context.Context, []byte) ([]byte, error) { return nil, Unavailable }
+}
+
+func (p *Plan) ResumeNetwork(n catalog.Network) {
+	p.waitingForPath = false
+	n.Restricted = p.Network.Restricted
+	p.Network = n
+}
+
 type exitV4Entry struct {
 	ip      netip.Addr
 	err     error
@@ -165,6 +182,9 @@ func (r *Router) CaptureRanges() policy.CaptureRanges {
 // ResolveBypass 为命中 Fake-IP 旁路的域名解析真实 IP（企业域走企业 DNS，专用内网域走内网 DNS，其余走物理 DNS）。
 func (r *Router) ResolveBypass(ctx context.Context, host string) ([]netip.Addr, error) {
 	plan := r.Plan()
+	if plan.waitingForPath {
+		return nil, Unavailable
+	}
 	state, link := r.vpn.Snapshot()
 	d := policy.Destination{Host: host, Network: "tcp", Port: 443}
 	decision := plan.Table.MatchSession(d, link != nil, state.Grants)
@@ -203,6 +223,9 @@ func (p *Plan) PrefersDirect(target string) bool {
 // 凡走代理、走企业 VPN 或待 IP 规则判定的公网域名一律禁止发往物理 DNS，防止浏览器 HTTPS/SVCB 查询造成 DNS 泄漏。
 func (r *Router) ForwardDNS(ctx context.Context, host string, packet []byte) ([]byte, error) {
 	plan := r.Plan()
+	if plan.waitingForPath {
+		return nil, Unavailable
+	}
 	state, link := r.vpn.Snapshot()
 	decision := plan.Table.MatchSession(policy.Destination{Host: host, Network: "udp", Port: 53}, link != nil, state.Grants)
 	if decision.Target == policy.Block {
@@ -301,6 +324,9 @@ func (r *Router) dial(ctx context.Context, d policy.Destination, trace *Trace) (
 		return nil, Blocked
 	}
 	plan := r.Plan()
+	if plan.waitingForPath {
+		return nil, Unavailable
+	}
 	d = plan.expand(d)
 	host := d.Host
 	if host == "" {

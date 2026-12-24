@@ -628,24 +628,47 @@ extension NativeChecks {
         _ = try await reply(c, "proxy", ["on": false])
         _ = try await reply(c, "snapshot")
 
-        var dropped = c.state
-        dropped["event"] = "state"
-        dropped["tun"] = "utun9"
-        c.qaReceive(dropped)
-        monitor.sync(c)
-        monitor.qaTick()
-        dropped["tun"] = ""
-        dropped["tunFailure"] = "tun_no_path"
-        c.qaReceive(dropped)
-        monitor.qaLink = .absent
+        // A late second probe must not pause the core while TUN starts.
+        var changing = c.state
+        changing["event"] = "state"
+        changing["sysProxy"] = true
+        c.qaReceive(changing)
+        monitor.qaProbe = { $0(["data":"offline"]) }
         monitor.sync(c, changed: true)
         monitor.qaTick()
+        oldReply = nil
+        monitor.qaProbe = { oldReply = $0 }
         monitor.qaTick()
-        try await wait("Wi-Fi after TUN revoked its own route") { c.wifiPause?.phase == .waiting }
-        try check(c.wifiPause?.tunnel == true && c.wifiPause?.systemProxy == false, "lost original TUN mode")
-        c.resumeAfterWiFi(restore: false)
-        try await wait("Wi-Fi return without takeover") { c.ready && c.wifiPause == nil }
-        monitor.qaLink = .wifi
+        c.requestingTunnel = true
+        oldReply?(["data":"portal"])
+        try check(oldReply != nil && c.wifiPause == nil && !c.canPauseForWiFi, "late probe released a starting tunnel")
+        c.requestingTunnel = false
+        changing["tunChanging"] = true
+        c.qaReceive(changing)
+        try check(!c.canToggleTunnel && !c.automaticWiFiPauseEnabled, "TUN startup must remain locked")
+
+        // Use the real NSMenu stop action and isolated child, with only the TUN state simulated.
+        changing["tun"] = "utun9"
+        changing["tunRefreshing"] = true
+        changing["vpn"] = ["phase":"otp"]
+        c.qaReceive(changing)
+        monitor.stop()
+        monitor.sync(c, changed: true)
+        c.pauseForWiFi(.portal)
+        try check(c.tun && c.canToggleTunnel && c.canToggleSystemProxy && !c.canToggleNetwork &&
+                  c.canPauseForWiFi && c.wifiPause == nil && !c.readyToRestart && c.qaChild == heldPID,
+                  "refresh should allow explicit release only")
+        menu.menuNeedsUpdate(menu.menu)
+        guard let stop = menu.menu.item(withTitle: "TUN · 等待网络恢复"), stop.isEnabled, stop.state == .on,
+              menu.menu.item(withTitle: "登录 Wi-Fi…")?.isEnabled == true else {
+            throw Failure.check("missing TUN stop or manual login during refresh")
+        }
+        observed = []
+        menu.menu.performActionForItem(at: menu.menu.index(of: stop))
+        try check(c.requestingTunnel && !c.canToggleTunnel && c.tunnelProgress == "关闭中", "duplicate TUN stop allowed")
+        _ = try await reply(c, "snapshot")
+        try check(!c.tun && !c.tunChanging && c.qaChild == heldPID && observed.contains("tun") &&
+                  !observed.contains("disconnect"), "manual TUN stop failed during refresh")
 
         for (tun, proxy, interrupted, success, restore) in [
             (true, true, false, true, true), (true, false, false, true, true),
@@ -656,6 +679,8 @@ extension NativeChecks {
             var frame = c.state
             frame["event"] = "state"
             frame["tun"] = tun ? "utun9" : ""
+            frame["tunChanging"] = tun && proxy
+            frame["tunRefreshing"] = tun && proxy
             frame["sysProxy"] = proxy
             frame["sysProxyFailure"] = interrupted ? "proxy_interrupted" : ""
             frame["vpn"] = ["phase":"otp"]
@@ -667,6 +692,8 @@ extension NativeChecks {
                 done(success)
             }
             c.qaStartProxy = { starts.append("proxy") }
+            probes = 0
+            monitor.qaProbe = { probes += 1; $0(["data":"offline"]) }
             monitor.sync(c)
             monitor.qaTick()
             monitor.qaLink = .absent
@@ -674,8 +701,15 @@ extension NativeChecks {
             monitor.qaTick()
             try check(c.wifiPause == nil, "brief loss of physical route should be tolerated")
             monitor.qaTick()
+            if tun {
+                c.pauseForWiFi(.offline)
+                try check(probes == 0 && c.wifiPause == nil && c.tun && c.ready && observed.isEmpty,
+                          "automatic Wi-Fi pause or probing interrupted TUN")
+                nav.requestWiFiLogin()
+                nav.proceedWithWiFiLogin(c)
+            }
             try await wait("Wi-Fi no path") { c.wifiPause?.phase == .waiting }
-            try check(c.wifiPause?.problem == .offline && c.wifiPause?.vpn == true &&
+            try check(c.wifiPause?.problem == (tun ? .manual : .offline) && c.wifiPause?.vpn == true &&
                       !c.isBusy && !c.networkActive && !c.ready && starts.isEmpty &&
                       observed.contains("disconnect") && observed.contains("tun") == tun &&
                       observed.contains("sysProxy") == proxy, "incomplete network pause \(observed)")

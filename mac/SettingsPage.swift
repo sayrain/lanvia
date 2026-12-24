@@ -282,7 +282,7 @@ struct SettingsPage:View {
         Setting("连接企业 VPN 时自动开启接管","VPN 连接成功后若未开启接管，优先免密启用已就绪的 TUN，否则启用系统代理。"){
             toggle("autoTakeover")
         }
-        Setting("Wi-Fi 登录或断网时自动暂停","接管期间直连 Apple 检查网络，异常时再连接 Microsoft 核对。连续异常会断开 VPN 和代理，其他应用可能直接联网。"){
+        Setting("Wi-Fi 登录或断网时自动暂停","TUN 开启时不检测、不自动暂停，断网后会等待网络恢复。仅使用 VPN 或代理时直连 Apple 和 Microsoft 核对网络，连续异常会暂停接管，其他应用可能直接联网。"){
             toggle("disableWiFiCheck",inverted:true)
         }
         Setting("代理启用 IPv6","默认关闭（锁定经代理节点固定 IPv4 出口），可防止机场 IPv6 随机池导致出口 IP 频繁漂移触发风控。不影响局域网、国内直连与企业 VPN。"){

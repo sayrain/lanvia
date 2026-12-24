@@ -117,11 +117,12 @@ struct Sidebar:View {
         if let pause = core.wifiPause {return pause.status}
         if !core.ready {return core.issue.isEmpty ? "正在启动":"内核不可用"}
         if core.recovery {return "待核对配置"}
+        if core.tunRefreshing {return "TUN · " + core.tunnelProgress}
         if !core.networkActive {return "未接管流量"}
         return Format.kind(core.mode)+"模式"
     }
     var statusColor:Color {
-        if core.recovery || !core.ready {return Ink.amber}
+        if core.recovery || !core.ready || core.tunRefreshing {return Ink.amber}
         return core.networkActive ? Ink.teal:Ink.soft.opacity(0.55)
     }
 }

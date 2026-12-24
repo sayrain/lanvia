@@ -36,7 +36,6 @@ final class WiFiMonitor {
     private var generation = 0
     private var previous: WiFiProblem?
     private var wasWiFi = false
-    private var hadTunnel = false
     private var monitoring = false
     #if LANVIA_QA
     var qaLink = PrimaryLink.wifi
@@ -53,17 +52,11 @@ final class WiFiMonitor {
     }
 
     func sync(_ core: Core, changed: Bool = false) {
-        // The TUN service may already have relinquished the route while DHCP
-        // is settling. Finish this check, but don't follow a manual switch-off.
-        let lostTunnel = hadTunnel && ["tun_uplink", "tun_lost", "tun_no_path", "tun_path_changed",
-                                       "tun_dns_missing"].contains(core.state.string("tunFailure"))
-        hadTunnel = core.tun || lostTunnel
-        let interrupted = lostTunnel || core.interruptedSystemProxy
-        guard core.ready, core.wifiPause == nil, !core.preferences.bool("disableWiFiCheck"),
-              core.hasWiFiTraffic || (monitoring && interrupted) else {
+        // TUN owns path recovery, including when a proxy or VPN is also active.
+        guard core.ready, core.wifiPause == nil, core.automaticWiFiPauseEnabled,
+              core.hasWiFiTraffic || (monitoring && core.interruptedSystemProxy) else {
             if monitoring { stop() }
             wasWiFi = false
-            hadTunnel = false
             return
         }
         guard changed || !monitoring else { return }
@@ -76,6 +69,7 @@ final class WiFiMonitor {
         let token = generation
         let item = DispatchWorkItem { [weak self, weak core] in
             guard let self, let core, self.generation == token else { return }
+            guard core.automaticWiFiPauseEnabled else { self.stop(); return }
             if !core.canPauseForWiFi {
                 self.previous = nil
                 self.schedule(core, delay: 5)
@@ -119,10 +113,12 @@ final class WiFiMonitor {
     // result and the first observation. Login gateways can alternate between
     // dropping traffic and redirecting to a form on the same connection.
     private func record(_ result: WiFiProblem?, _ core: Core) {
+        // A probe may finish between a request to enable TUN and its first state frame.
+        guard core.automaticWiFiPauseEnabled else { stop(); return }
         if let result, let previous, core.canPauseForWiFi {
             let problem: WiFiProblem = result == .portal || previous == .portal ? .portal : .offline
             stop()
-            core.pauseForWiFi(problem, hadTunnel: hadTunnel)
+            core.pauseForWiFi(problem)
         } else if result == nil && !core.hasWiFiTraffic {
             stop()
         } else {
