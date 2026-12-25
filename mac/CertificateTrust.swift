@@ -89,38 +89,37 @@ enum CertificateTrust {
     }
 
     /// 将经过 SHA-1 严格核验的公开代码签名证书写入管理员信任域，仅限定 codeSign 策略（绝不信任 TLS/SSL 网站）。
-    /// 直接调用 Apple 原生 Security.framework API 弹出系统 Touch ID / 管理员密码框，避免子进程无 GUI 会话被拦截。
+    /// 经系统 `security add-trusted-cert` 以管理员身份写入：macOS 27 上 hardened-runtime 应用直接调用
+    /// `SecTrustSettingsSetTrustSettings(.admin)` 即便授权成功仍返回 errSecMissingEntitlement(-34018)，
+    /// 故改由 osascript 管理员授权（`with administrator privileges`）驱动 security 工具落盘，绕开该限制。
     static func install() -> InstallOutcome {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
         return .installed
         #else
-        guard let der = certificateDER,
-              let cert = SecCertificateCreateWithData(nil, der as CFData) else {
+        guard let der = certificateDER else {
             return .failed("未找到完整的应用签名证书数据，请重新安装 Lanvia。")
         }
-        guard let policy = SecPolicyCreateWithProperties(kSecPolicyAppleCodeSigning, nil) else {
-            return .failed("无法构造代码签名信任策略。")
+        // 公开证书写入用户私有临时目录的随机 PEM 文件（0600），供 root 侧 security 读取；落盘后按指纹复核，杜绝静默错信。
+        let base64 = der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+        let pem = "-----BEGIN CERTIFICATE-----\n" + base64 + "-----END CERTIFICATE-----\n"
+        let tempURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("lanvia-cert-\(UUID().uuidString).pem")
+        guard FileManager.default.createFile(atPath: tempURL.path, contents: Data(pem.utf8),
+                                             attributes: [.posixPermissions: 0o600]) else {
+            return .failed("无法准备签名证书文件，请重试。")
         }
-        // 先将公开证书添加到当前用户默认钥匙串（已存在则忽略），便于系统与「钥匙串访问」直接关联信任项。
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecValueRef as String: cert
-        ]
-        _ = SecItemAdd(addQuery as CFDictionary, nil)
-
-        let trustEntry: [String: Any] = [
-            kSecTrustSettingsPolicy as String: policy,
-            kSecTrustSettingsResult as String: NSNumber(value: SecTrustSettingsResult.trustRoot.rawValue)
-        ]
-        let status = SecTrustSettingsSetTrustSettings(cert, .admin, [trustEntry] as CFArray)
-        if status == errSecUserCanceled || status == errAuthorizationCanceled {
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        let quoted = tempURL.path.replacingOccurrences(of: "'", with: "'\\''")
+        let command = "/usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign "
+            + "-k /Library/Keychains/System.keychain '\(quoted)'"
+        switch SystemDaemon.runPrivileged(command) {
+        case .succeeded:
+            return isTrusted() ? .installed : .failed("系统信任库尚未生效该签名证书，请稍后重试。")
+        case .cancelled:
             return .cancelled
-        }
-        if status != errSecSuccess {
-            let detail = (SecCopyErrorMessageString(status, nil) as String?) ?? "错误 \(status)"
+        case .failed(let detail):
             return .failed("未能写入系统信任库（\(detail)），请确认管理员权限后重试。")
         }
-        return isTrusted() ? .installed : .failed("系统信任库尚未生效该签名证书，请稍后重试。")
         #endif
     }
 }

@@ -24,6 +24,9 @@ def sign(path,role=None):
     options = ['--identifier',BUNDLE+'.'+role] if role else []
     if SIGN_KEYCHAIN:
         options = ['--keychain', SIGN_KEYCHAIN, *options]
+    if role is None:
+        # 主应用需声明 AppleEvents entitlement，osascript 管理员授权（证书信任 / 后台服务安装）才不被 TCC 拦截。
+        options = ['--entitlements', str(ROOT/'tools'/'Lanvia.entitlements'), *options]
     run('/usr/bin/codesign','--force','--sign',SIGN_IDENTITY,'--timestamp=none','--options','runtime',*options,path)
     run('/usr/bin/codesign','--verify','--strict',path)
     report=subprocess.check_output(['/usr/bin/codesign','-d','-vvv',path],stderr=subprocess.STDOUT,text=True)

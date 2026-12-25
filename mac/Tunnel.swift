@@ -159,7 +159,8 @@ enum SystemDaemon {
     }
 
     /// 通过原生 osascript 管理员授权对话框执行固定 shell 命令。
-    private static func runPrivileged(_ command: String) -> Outcome {
+    /// 证书信任与后台服务安装共用此入口；依赖主应用的 AppleEvents entitlement（见 tools/Lanvia.entitlements）。
+    static func runPrivileged(_ command: String) -> Outcome {
         let task = Process()
         let errPipe = Pipe()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
