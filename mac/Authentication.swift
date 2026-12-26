@@ -305,14 +305,20 @@ final class Authentication: NSObject, NSWindowDelegate {
         if NSApp.activationPolicy() == .prohibited {return}
         #endif
         panel.makeKeyAndOrderFront(nil)
-        if form.initial.isEnabled {panel.makeFirstResponder(form.initial)}
+        if form.initial.isEnabled {
+            panel.makeFirstResponder(form.initial)
+            form.syncSecretPresentation()
+        }
         // An explicit sign-in can start from the status item with no Dock presence.
         if !NSApp.isActive {NSApp.activate(ignoringOtherApps:true)}
     }
     func didActivate() {
         guard let panel,panel.isVisible,let form,form.isToken,form.secret.isEnabled else {return}
         if !panel.isKeyWindow {panel.makeKey()}
-        if form.secret.currentEditor()==nil {panel.makeFirstResponder(form.secret)}
+        if form.secret.currentEditor()==nil {
+            panel.makeFirstResponder(form.secret)
+            form.syncSecretPresentation()
+        }
     }
     private func closePanel() {
         ending=true

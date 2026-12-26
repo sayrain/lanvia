@@ -1,6 +1,11 @@
 # Lanvia（岚渡）发布前检查
 
-0.13.5 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.6 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+
+## v0.13.6 本地验证
+
+- 对照[验收记录](TEST-REPORT.md)，核对主应用最小 `com.apple.security.automation.apple-events` entitlement、5 个辅助组件零 entitlement、`NSAppleEventsUsageDescription`、证书 PEM 编码与 root 私有目录 heredoc 安装脚本（无用户态 TOCTOU、退出自动清理），以及 6 格验证码浮窗聚焦零蓝框回归。
+- 验证 0.13.5 可识别新包、0.13.6 跳过同版，后台网络服务沿用 0.13.4（构建 29）且已安装服务无需重新授权。核对七个公开文件、离线交付清单及临时应用清理。
 
 ## v0.13.5 本地验证
 

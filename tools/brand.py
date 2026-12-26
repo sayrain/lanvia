@@ -41,6 +41,7 @@ def info():
                 LSMinimumSystemVersion=b['minimumOS'], CFBundleDevelopmentRegion='zh_CN',
                 NSHighResolutionCapable=True, NSPrincipalClass='NSApplication',
                 NSLocalNetworkUsageDescription='Lanvia 在你选择本地出口时访问局域网设备和指定的网络服务。',
+                NSAppleEventsUsageDescription='Lanvia 仅在你主动安装或修复签名证书及后台网络服务时请求管理员授权。',
                 CFBundleURLTypes=[dict(CFBundleURLName=BUNDLE, CFBundleURLSchemes=[b['scheme']])],
                 LanviaAPI=b['api'], LanviaCore=b['core'], LanviaCLI=b['cli'], LanviaLocalized=b['localized'],
                 LanviaUpdater=b['updater'], LanviaUpdateURL=b['updateURL'], LanviaRepositoryID=b['repositoryID'],

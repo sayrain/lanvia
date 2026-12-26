@@ -1,6 +1,6 @@
-# Lanvia（岚渡）0.13.5 安全、隐私与通信清单
+# Lanvia（岚渡）0.13.6 安全、隐私与通信清单
 
-审查截至 2026-12-23。本文记录当前实现、实际验证的边界和剩余风险。上游的版本配对、源码证据及排除决定见[参考实现审查](REFERENCE-AUDIT.md)。这是本地开发审查，未做第三方渗透测试或正式安全认证。
+审查截至 2026-12-26。本文记录当前实现、实际验证的边界和剩余风险。上游的版本配对、源码证据及排除决定见[参考实现审查](REFERENCE-AUDIT.md)。这是本地开发审查，未做第三方渗透测试或正式安全认证。
 
 ## 数据流与授权
 
@@ -64,6 +64,7 @@
 - 关闭主窗口会临时隐藏程序坞图标，菜单栏和内核继续运行。网络接管、VPN 和已启用的订阅定时刷新不会因关窗停止。需要停止时请关闭对应开关、断开 VPN 或选择「退出 Lanvia」。正常退出会释放网络接管并断开 VPN。
 - 系统代理存在两条独立托管路径：已安装并验证通过的后台网络服务（`lanvia-network`）优先提供免密接管、多主服务协同与切网自动迁移；未安装服务或服务签名失配/离线时，降级至非特权独立守护进程（`lanvia-proxy`）配合系统授权与加密恢复日志（`proxy-recovery.lv`）接管。两条路径均执行逐字段归属检查，绝不覆盖用户原有 PAC、代理设置或第三方后续修改；切换到全部存在 PAC/代理冲突的网卡时会归还旧网卡、清理监听并通知客户端关闭；在 `SCPreferences` 锁获取、读取、提交或应用失败时保留恢复记录不丢弃（特权服务在后台每 3 秒自动重试，恢复成功后经 XPC `proxyRestored` 同步通知客户端清除待恢复状态，亦支持通过受限 `LV_PROXY_RECOVER` 跨客户端重启确认清理，但其待恢复记录存在特权服务内存中，不跨整机重启或 `SIGKILL` 强杀持久化；独立守护进程则通过磁盘加密日志 `proxy-recovery.lv` 支撑跨进程崩溃与重启恢复，并在切网提交前双记录持久化消除崩溃窗口）。注意：正常开启/关闭路径在恢复失败时会保留本地监听以防断网，但若用户先停止监听后迟到异步租约释放失败或应用重启后仅剩待恢复记录，本地监听可能已处于未运行状态，界面会如实标注当前监听状态并在顶部横幅、菜单栏与设置页提供「重试恢复…」入口；若系统配置持续锁死或所有进程均被强杀，仍可通过「清理代理残留…」或 macOS 系统网络设置手动恢复。当前所有系统代理事务与切网迁移结论来自隔离故障注入与模拟测试，真实物理网卡切换、睡眠唤醒与外部代理竞争仍需实机验证。
 - 应用和网络服务独立编号。正式包按标识符、固定叶证书和精确 CDHash 校验服务，健康检查同时验证 XPC 对端身份和协议。旧服务只能在满足签名与防降级要求后替换组件。替换回执丢失或提前到达时，须重新核实文件、启动项和服务响应。
+- 主应用在 Hardened Runtime 下仅声明 `com.apple.security.automation.apple-events` 最小权限并附带 `NSAppleEventsUsageDescription`，全部 5 个内嵌辅助组件均不携带任何 entitlement。仅在用户主动点击安装签名证书或安装、修复、卸载后台网络服务时经 `osascript` 发起一次管理员授权；证书信任安装仅限定 `codeSign` 策略（绝不信任 TLS/SSL 网站），在 root 私有临时目录（`0700`）经 heredoc 落盘写入 `/Library/Keychains/System.keychain` 后立即清理，消除用户态临时文件 TOCTOU，并在写入前后严格复核 SHA-1 指纹。
 - 后台网络服务采用标准系统级 LaunchDaemon（`/Library/PrivilegedHelperTools/<label>` `root:wheel 0755` 与 `/Library/LaunchDaemons/<label>.plist` `root:wheel 0644`，声明 `AssociatedBundleIdentifiers` 关联主应用图标），由用户显式管理员授权安装一次。XPC 通过[对端签名要求](https://developer.apple.com/documentation/xpc/xpc_connection_set_peer_code_signing_requirement%28_%3A_%3A%29)（锚定固定代码签名证书叶指纹）、控制台用户、接口版本、授权和租约状态限制。仅允许身份检查、受控服务更新、系统代理托管、TUN 准备、提交、刷新和释放。刷新只允许当前控制台用户的同一已认证会话，重新读取系统提供的路径，不接受调用方指定的地址，不写入路由。未提交租约 12 秒回收。路径变化通知发出 8 秒内，若内核未响应，服务撤销接管。已认证内核请求刷新时，即使网卡或上游 DNS 尚未就绪，也保留当前租约。恢复流量前须重新核对物理路径、DNS、分段路由和受保护网段。失去控制台用户或临时 DNS 所有权时撤销接管。固定工具使用参数数组，无可由客户端指定的命令。DNS 使用[临时系统配置](https://developer.apple.com/documentation/systemconfiguration/scdynamicstoreaddtemporaryvalue%28_%3A_%3A_%3A%29)。不安装原项目服务或其他客户端清理逻辑。
 - 通知仅在用户同意后本机触发。参考 [Apple 通知权限](https://developer.apple.com/documentation/usernotifications/asking-permission-to-use-notifications)。正文不含具体网关、账号、节点或访问内容。拒绝通知不会触发上传或远程轮询。
 

@@ -50,9 +50,15 @@ for role,path in helpers.items():
     assert 'Identifier='+meta['CFBundleIdentifier']+'.'+role+'\n' in report
     assert 'runtime' in report and ('Signature=adhoc' in report or 'Authority=' in report)
     assert re.search(r'^CDHash=([0-9a-f]{40})$', report, re.MULTILINE).group(1) == meta['LanviaCodeHashes'][role]
+    helper_ent = subprocess.check_output(['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', path], stderr=subprocess.DEVNULL)
+    assert not helper_ent.strip(), f'辅助组件 {role} 不应携带 entitlements'
 for binary in binaries:
     assert subprocess.check_output(['lipo','-archs',binary]).strip()==b'arm64'
 subprocess.run(['codesign','--verify','--strict','--deep',app],check=True)
+assert isinstance(meta.get('NSAppleEventsUsageDescription'), str) and meta['NSAppleEventsUsageDescription'].strip(), '主应用缺少 NSAppleEventsUsageDescription'
+main_ent_raw = subprocess.check_output(['/usr/bin/codesign', '-d', '--entitlements', '-', '--xml', app], stderr=subprocess.DEVNULL)
+main_ent = plistlib.loads(main_ent_raw) if main_ent_raw.strip() else {}
+assert main_ent == {'com.apple.security.automation.apple-events': True}, f'主应用 entitlements 超出最小权限范围: {main_ent}'
 assert meta['CFBundleURLTypes']==[{'CFBundleURLName':meta['CFBundleIdentifier'],'CFBundleURLSchemes':['lanvia']}]
 expected_version=f"{meta['CFBundleName']} {meta['CFBundleShortVersionString']} · API {meta['LanviaAPI']}"
 try:

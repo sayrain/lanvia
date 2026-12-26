@@ -57,7 +57,7 @@ service-test:
 .PHONY: file-test
 file-test:
 	mkdir -p .build
-	xcrun swiftc -parse-as-library -swift-version 5 -module-cache-path .build/clang mac/PrivateFile.swift mac/WireGuardImport.swift tests/FileChecks.swift -o .build/file-test
+	xcrun swiftc -parse-as-library -D LANVIA_CERT_UNIT_TEST -swift-version 5 -module-cache-path .build/clang mac/PrivateFile.swift mac/WireGuardImport.swift mac/CertificateTrust.swift tests/FileChecks.swift -o .build/file-test
 	python3 tests/scratch.py .build/file-test
 
 .PHONY: uninstall-test native-test offline-routes-test design-test

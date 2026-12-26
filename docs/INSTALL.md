@@ -2,11 +2,11 @@
 
 ## 核对文件
 
-[GitHub 发布页](https://github.com/sayrain/lanvia/releases/tag/v0.13.5)提供 0.13.5 的安装包、对应源码和校验文件。手动安装选择 `Lanvia-0.13.5-arm64.dmg`。`Lanvia-0.13.5-arm64.zip` 与 `Lanvia-update.json` 由应用更新功能使用。
+[GitHub 发布页](https://github.com/sayrain/lanvia/releases/tag/v0.13.6)提供 0.13.6 的安装包、对应源码和校验文件。手动安装选择 `Lanvia-0.13.6-arm64.dmg`。`Lanvia-0.13.6-arm64.zip` 与 `Lanvia-update.json` 由应用更新功能使用。
 
 本机验证环境为 Apple M5 Pro、macOS 27.3。构建目标从 macOS 15.0 起，仅包含 arm64，未在每个较早系统版本上实测。无需安装 Rosetta、Docker 或其他 VPN 客户端。
 
-仅下载安装镜像时，运行 `shasum -a 256 Lanvia-0.13.5-arm64.dmg` 并对照对应版本 `SHA256SUMS` 的同名条目。在完整本地交付目录执行下列命令可同时校验文档、源码、模块包和镜像。
+仅下载安装镜像时，运行 `shasum -a 256 Lanvia-0.13.6-arm64.dmg` 并对照对应版本 `SHA256SUMS` 的同名条目。在完整本地交付目录执行下列命令可同时校验文档、源码、模块包和镜像。
 
 ```sh
 shasum -a 256 -c SHA256SUMS
@@ -16,7 +16,7 @@ shasum -a 256 -c SHA256SUMS
 
 ## 安装与首次打开
 
-- 打开 `Lanvia-0.13.5-arm64.dmg`，将 **Lanvia.app** 拖到「应用程序」，在访达中推出镜像，再从安装位置打开。也可只安装到当前用户的 `~/Applications`。更新时沿用原位置，避免同时安装两份。目标已有同名应用时先核对 Bundle ID、来源和版本。
+- 打开 `Lanvia-0.13.6-arm64.dmg`，将 **Lanvia.app** 拖到「应用程序」，在访达中推出镜像，再从安装位置打开。也可只安装到当前用户的 `~/Applications`。更新时沿用原位置，避免同时安装两份。目标已有同名应用时先核对 Bundle ID、来源和版本。
 - 如需校验安装后的应用，可运行 `codesign --verify --strict --deep /Applications/Lanvia.app`。若安装在个人目录，请使用对应路径。不要从镜像或解开的更新 ZIP 启动应用。
 - 启动后先核对「设置」。启动时自动更新应用默认开启，具体见[更新与重启](UPDATES.md)。新配置的接管、登录项、全局快捷键、通知、测速及自动更新订阅均未打开。首次保存配置或缩放偏好会创建本机加密配置文件。旧版数据迁移时可能需要访问钥匙串。请核对系统请求的应用身份。
 - 导入与连接按[使用说明](USAGE.md)操作。查看页面、离线预判和获取订阅预览都无需开启 Lanvia 接管。其他客户端正在提供 Fake-IP 时，请先核实[本机代理的使用条件](USAGE.md#订阅与节点)。启用 Lanvia 的系统代理或 TUN 会改变本机实际网络，测试时只在得到授权且有恢复条件的环境启用。开启接管前请先关闭其他客户端的同类接管，避免两个程序争用设置。Lanvia 不会停止或卸载其他软件。

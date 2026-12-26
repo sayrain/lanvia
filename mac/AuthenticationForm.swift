@@ -34,7 +34,9 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     @Published var resendNote=""
     /// 仅在一次性验证码/动态口令阶段同步短暂展示字符供 6 格 OTP 视图渲染，提交或重试时立即清零；永不发布登录密码。
     @Published var otpPreview=""
-    @Published var freeformCode=false
+    @Published var freeformCode=false {
+        didSet { syncSecretPresentation() }
+    }
     @Published var secretFocused=false
     private let initialUsername:String
     private var prefilledSecret:Bool
@@ -57,7 +59,23 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
         setup(secret,isToken ? codeLabel:accountLogin ? "密码":"本机私钥",
               isToken ? (self.delivered ? "请输入收到的验证码":"请输入当前口令"):accountLogin ? "请输入密码":"仅用于本机隧道")
         setup(seed,"TOTP 密钥","仅用于本次自动验证")
+        syncSecretPresentation()
         validate()
+    }
+    /// 6 格 OTP 模式下关闭底层原生安全输入框的系统焦点环与光标，避免 AppKit 在 6 格自定义视图上方绘制蓝色焦点框；
+    /// 保持标准圆角 bezel 以维持与登录框完全一致的 264×26 几何对齐，切回自由输入或密码登录时恢复默认焦点环。
+    func syncSecretPresentation() {
+        let hiddenOTP = isToken && !freeformCode
+        secret.focusRingType = hiddenOTP ? .none : .default
+        secret.textColor = hiddenOTP ? .clear : .controlTextColor
+        if let editor = secret.currentEditor() as? NSTextView {
+            editor.insertionPointColor = hiddenOTP ? .clear : .controlTextColor
+            editor.selectedTextAttributes = hiddenOTP
+                ? [.backgroundColor: NSColor.clear, .foregroundColor: NSColor.clear]
+                : [:]
+        }
+        secret.noteFocusRingMaskChanged()
+        secret.needsDisplay = true
     }
     private func setup(_ field:NSTextField,_ label:String,_ placeholder:String) {
         field.controlSize = .regular
@@ -79,7 +97,10 @@ final class AuthenticationForm:NSObject, ObservableObject, NSTextFieldDelegate {
     }
     var initial:NSTextField { !isToken && accountLogin && user.stringValue.isEmpty ? user:secret }
     func controlTextDidBeginEditing(_ obj:Notification) {
-        if (obj.object as? NSTextField) === secret { secretFocused = true }
+        if (obj.object as? NSTextField) === secret {
+            secretFocused = true
+            syncSecretPresentation()
+        }
     }
     func controlTextDidEndEditing(_ obj:Notification) {
         if (obj.object as? NSTextField) === secret { secretFocused = false }
@@ -170,8 +191,18 @@ enum AuthMetrics {
 
 private struct CredentialField:NSViewRepresentable {
     let entry:NSTextField
-    func makeNSView(context:Context)->NSTextField {entry}
-    func updateNSView(_ view:NSTextField,context:Context) {}
+    var hiddenFocusRing:Bool = false
+    func makeNSView(context:Context)->NSTextField {
+        entry.focusRingType = hiddenFocusRing ? .none : .default
+        return entry
+    }
+    func updateNSView(_ view:NSTextField,context:Context) {
+        let expected: NSFocusRingType = hiddenFocusRing ? .none : .default
+        if view.focusRingType != expected {
+            view.focusRingType = expected
+            view.noteFocusRingMaskChanged()
+        }
+    }
     func sizeThatFits(_ proposal:ProposedViewSize,nsView:NSTextField,context:Context)->CGSize? {
         CGSize(width:proposal.width ?? AuthMetrics.fieldWidth,height:26)
     }
@@ -237,9 +268,10 @@ struct AuthenticationView:View {
                         .font(TypeScale.note.font).foregroundStyle(Ink.soft)
                     if !form.freeformCode {
                         ZStack {
-                            CredentialField(entry:form.secret)
+                            CredentialField(entry:form.secret, hiddenFocusRing:true)
                                 .frame(width:AuthMetrics.fieldWidth,height:26)
                                 .opacity(0.01)
+                                .focusEffectDisabled(true)
                             otpDigitBoxes
                                 .frame(width:AuthMetrics.contentWidth,height:56)
                                 .background(Ink.page)
@@ -249,6 +281,7 @@ struct AuthenticationView:View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             form.secret.window?.makeFirstResponder(form.secret)
+                            form.syncSecretPresentation()
                             if let editor = form.secret.currentEditor() {
                                 let end = form.secret.stringValue.utf16.count
                                 editor.selectedRange = NSRange(location: end, length: 0)

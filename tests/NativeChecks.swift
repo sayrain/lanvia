@@ -321,6 +321,9 @@ enum NativeChecks {
                     try check(input.frame.height>=24 && input.frame.height<=28 && input.frame.width>=240,
                               "incorrect input size \(input.frame)")
                     try check(input.stringValue.isEmpty,"secret present before input")
+                    let hiddenOTP = d.auth.qaForm?.isToken == true && d.auth.qaForm?.freeformCode == false
+                    try check(input.focusRingType == (hiddenOTP ? .none : .default),
+                              "unexpected focus ring state for secure entry (hiddenOTP=\(hiddenOTP), ring=\(input.focusRingType.rawValue))")
                 }
                 @MainActor func login() async throws {
                     let menu=d.statusMenu.menu

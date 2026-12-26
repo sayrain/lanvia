@@ -185,6 +185,9 @@ enum SystemDaemon {
             if detail.contains("(-128)") || detail.localizedCaseInsensitiveContains("User canceled") {
                 return .cancelled
             }
+            if detail.contains("(-1743)") || detail.localizedCaseInsensitiveContains("Not authorized to send Apple events") {
+                return .failed("系统阻止了管理员授权请求（-1743），请在「系统设置 → 隐私与安全性 → 自动化」中允许 Lanvia 后重试。")
+            }
             let summary = detail.isEmpty ? "退出状态 \(task.terminationStatus)" : detail
             return .failed(summary)
         } catch {

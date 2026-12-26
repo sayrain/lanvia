@@ -1,4 +1,6 @@
+#if !LANVIA_CERT_UNIT_TEST
 import AppKit
+#endif
 import CryptoKit
 import Foundation
 import Security
@@ -88,10 +90,48 @@ enum CertificateTrust {
         #endif
     }
 
+    /// 将经过指纹核验的公开 DER 证书编码为严格符合 RFC 7468 的纯 ASCII PEM（每行 64 字符，尾行独立换行）。
+    static func pemString(from der: Data) -> String? {
+        guard !der.isEmpty, der.count <= 8192 else { return nil }
+        let base64 = der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+            .trimmingCharacters(in: .newlines)
+        guard !base64.isEmpty,
+              base64.utf8.allSatisfy({ b in
+                  (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) ||
+                  (b >= 0x30 && b <= 0x39) || b == 0x2B || b == 0x2F || b == 0x3D || b == 0x0A
+              }) else {
+            return nil
+        }
+        return "-----BEGIN CERTIFICATE-----\n" + base64 + "\n-----END CERTIFICATE-----\n"
+    }
+
+    /// 构造仅在 root 私有临时目录（0700）内经 heredoc 落盘并写入系统信任库的 shell 命令，
+    /// 彻底消除用户可写临时文件到管理员授权完成之间的 TOCTOU 替换窗口，退出时由 trap 自动清理。
+    static func privilegedInstallScript(pem: String) -> String? {
+        guard pem.hasPrefix("-----BEGIN CERTIFICATE-----\n"),
+              pem.hasSuffix("\n-----END CERTIFICATE-----\n"),
+              !pem.contains("LANVIA_CERT_PEM_EOF"),
+              pem.utf8.allSatisfy({ b in (b >= 0x20 && b <= 0x7E) || b == 0x0A }) else {
+            return nil
+        }
+        let body = String(pem.dropLast())
+        return """
+        set -e
+        umask 077
+        work=$(/usr/bin/mktemp -d /private/tmp/lanvia-cert.XXXXXX)
+        trap '[ -n "$work" ] && /bin/rm -rf "$work"' EXIT INT TERM
+        /bin/cat <<'LANVIA_CERT_PEM_EOF' > "$work/cert.pem"
+        \(body)
+        LANVIA_CERT_PEM_EOF
+        /usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$work/cert.pem"
+        """
+    }
+
+    #if !LANVIA_CERT_UNIT_TEST
     /// 将经过 SHA-1 严格核验的公开代码签名证书写入管理员信任域，仅限定 codeSign 策略（绝不信任 TLS/SSL 网站）。
     /// 经系统 `security add-trusted-cert` 以管理员身份写入：macOS 27 上 hardened-runtime 应用直接调用
     /// `SecTrustSettingsSetTrustSettings(.admin)` 即便授权成功仍返回 errSecMissingEntitlement(-34018)，
-    /// 故改由 osascript 管理员授权（`with administrator privileges`）驱动 security 工具落盘，绕开该限制。
+    /// 故改由 osascript 管理员授权（`with administrator privileges`）驱动 security 工具在 root 私有临时目录落盘，绕开该限制并根除用户态 TOCTOU。
     static func install() -> InstallOutcome {
         #if LANVIA_QA || LANVIA_UPDATE_TEST
         return .installed
@@ -99,19 +139,14 @@ enum CertificateTrust {
         guard let der = certificateDER else {
             return .failed("未找到完整的应用签名证书数据，请重新安装 Lanvia。")
         }
-        // 公开证书写入用户私有临时目录的随机 PEM 文件（0600），供 root 侧 security 读取；落盘后按指纹复核，杜绝静默错信。
-        let base64 = der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
-        let pem = "-----BEGIN CERTIFICATE-----\n" + base64 + "-----END CERTIFICATE-----\n"
-        let tempURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("lanvia-cert-\(UUID().uuidString).pem")
-        guard FileManager.default.createFile(atPath: tempURL.path, contents: Data(pem.utf8),
-                                             attributes: [.posixPermissions: 0o600]) else {
-            return .failed("无法准备签名证书文件，请重试。")
+        // 授权前先复核系统信任库，若已在外部信任则直接返回，避免多余管理员弹窗。
+        if isTrusted() {
+            return .installed
         }
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-        let quoted = tempURL.path.replacingOccurrences(of: "'", with: "'\\''")
-        let command = "/usr/bin/security add-trusted-cert -d -r trustRoot -p codeSign "
-            + "-k /Library/Keychains/System.keychain '\(quoted)'"
+        guard let pem = pemString(from: der),
+              let command = privilegedInstallScript(pem: pem) else {
+            return .failed("无法准备签名证书数据，请重新安装 Lanvia。")
+        }
         switch SystemDaemon.runPrivileged(command) {
         case .succeeded:
             return isTrusted() ? .installed : .failed("系统信任库尚未生效该签名证书，请稍后重试。")
@@ -122,8 +157,10 @@ enum CertificateTrust {
         }
         #endif
     }
+    #endif
 }
 
+#if !LANVIA_CERT_UNIT_TEST
 @MainActor
 extension Core {
     var certificatePromptMessage: String {
@@ -176,3 +213,4 @@ extension Core {
         #endif
     }
 }
+#endif

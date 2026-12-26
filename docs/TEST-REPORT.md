@@ -1,5 +1,16 @@
 # Lanvia（岚渡）验收记录
 
+## 0.13.6 发布验收记录
+
+2026-12-26 · Apple Silicon / macOS 27.3 · Go 1.27.5 · `Lanvia Code Signing` 固定证书
+
+- **证书信任安装与最小权限加固**　在 `tests/FileChecks.swift` 新增证书 PEM 与特权安装脚本测试，验证 `brand.json` 内嵌证书按 RFC 7468 输出（尾行独立换行）且可由 `SecItemImport` 与 `openssl x509` 双向解析出一致的 SHA-1 指纹；端到端实测 root 私有目录 heredoc 脚本（`umask 077`、`mktemp -d /private/tmp/lanvia-cert.XXXXXX`、`trap` 退出即清，拒绝非法 PEM 与用户目录路径）。`tests/bundle.py` 严格校验主应用 entitlements 仅含 `com.apple.security.automation.apple-events = true`、5 个内嵌辅助组件零 entitlement，且 `Info.plist` 包含非空 `NSAppleEventsUsageDescription`。
+- **验证码 6 格输入焦点框修复**　`NativeChecks` 新增安全输入框焦点环回归断言：密码登录窗保持 `focusRingType == .default` 与 `264×26` 几何尺寸，6 格 OTP 模式保持 `focusRingType == .none` 且与登录窗同宽同高零跳动，避免 AppKit 在 6 格自定义视图上方绘制系统蓝色焦点框。
+- **后台网络服务复用与更新链**　使用 `tests/components.py` 对本机已安装的 0.13.5（含 0.13.4 构建 29）后台网络服务复核签名身份与代码摘要通过，拒绝符号链接与同名不同代码。20 项 `update-test` 自动更新与回退演练全通；使用更新校验器核对 0.13.5 可升级至 0.13.6、0.13.6 跳过同版，只读挂载镜像并核对逐文件 SHA-256 及 7 个公开附件摘要。
+- **全量回归与漏洞扫描**　隔离副本通过 `./toolchains/verify test`（含 8 个 Go 包 `-race` 与临时 PostgreSQL 18 测试、1,632 项后台服务契约、匿名 XPC、57 项更新异常校验及证书脚本单测），通过 `offline-auth-test`、`offline-routes-test`、`native-test`（9 页 × 2 尺寸 × 2 外观、17 弹窗、43 组同尺寸截图、96 组配色最低对比度 4.67∶1）、`components-test`、`uninstall-test`、`release-check` 与 `artifacts-test`。离线 `govulncheck`（公告库时间 2026-12-16）未报告已知漏洞。
+
+验证范围涵盖隔离副本、模拟网关、只读镜像与本地更新验签。未在干净新装系统上执行真实管理员授权写入系统钥匙串，亦未在真实企业网关或认证 Wi-Fi 现场复测。应用使用项目固定证书签名，未经过 Apple Developer ID 公证。
+
 ## 0.13.5 发布验收记录
 
 2026-12-24 · Apple Silicon / macOS 27.3 · Go 1.27.5

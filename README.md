@@ -4,7 +4,7 @@
 
 Apple Silicon 原生 macOS 网络客户端（SwiftUI + Go 独立内核），在一个简洁克制的原生界面里统一协同**国外网站、国内网站、局域网 / 内网、公司网络（企业 VPN）**四路流量。支持 Clash 订阅与本机规则智能分流、EasyConnect / WireGuard 企业 VPN、**系统代理**与 **TUN** 双模独立或并行接管，零遥测、无后台上传。
 
-**[下载 macOS ARM64 安装包（v0.13.5）](https://github.com/sayrain/lanvia/releases/download/v0.13.5/Lanvia-0.13.5-arm64.dmg)**　·　[版本说明与校验值](https://github.com/sayrain/lanvia/releases/tag/v0.13.5)　·　[更新记录](CHANGELOG.md)
+**[下载 macOS ARM64 安装包（v0.13.6）](https://github.com/sayrain/lanvia/releases/download/v0.13.6/Lanvia-0.13.6-arm64.dmg)**　·　[版本说明与校验值](https://github.com/sayrain/lanvia/releases/tag/v0.13.6)　·　[更新记录](CHANGELOG.md)
 
 > 适用于 macOS 15 及以上的 Apple Silicon Mac，采用专属固定代码签名证书（`Lanvia Code Signing`，未接入 Apple Developer ID 公证）。首次在应用内完成一次证书信任与后台网络服务安装后，日常开关、凭据访问与后续版本更新（含后台服务同步更新）均无需重复弹窗。
 
@@ -63,11 +63,11 @@ Apple Silicon 原生 macOS 网络客户端（SwiftUI + Go 独立内核），在�
 
 ## 安装与升级
 
-1. **安装**　打开 `Lanvia-0.13.5-arm64.dmg`，将 **Lanvia.app** 拖入「应用程序」（或 `~/Applications`）。在访达中推出镜像，从安装位置启动。校验方式见[安装、升级与卸载](docs/INSTALL.md)。
+1. **安装**　打开 `Lanvia-0.13.6-arm64.dmg`，将 **Lanvia.app** 拖入「应用程序」（或 `~/Applications`）。在访达中推出镜像，从安装位置启动。校验方式见[安装、升级与卸载](docs/INSTALL.md)。
 2. **首次授权**
    - 在「设置 → 通用 → 应用签名证书」完成一次证书信任（仅限 `codeSign` 代码签名策略）。
    - 首次开启 TUN 时按引导安装后台网络服务。日常切换无需重复授权。升级后服务已匹配时，会继续使用已安装的服务。
-3. **升级**　已安装 `0.12.1` 及以上版本可直接在应用内升级至 `0.13.5`。从 `0.13.x` 升级时可手动确认重启，后台网络服务在满足签名和空闲条件时自动同步。详见[应用更新与重启](docs/UPDATES.md)。
+3. **升级**　已安装 `0.12.1` 及以上版本可直接在应用内升级至 `0.13.6`。从 `0.13.x` 升级时可手动确认重启，后台网络服务在满足签名和空闲条件时自动同步。详见[应用更新与重启](docs/UPDATES.md)。
 4. **卸载**：在「设置 → 网络接管」选择「移除网络服务…」，退出应用后移入废纸篓即可（默认保留本地配置与凭据）。
 
 ---

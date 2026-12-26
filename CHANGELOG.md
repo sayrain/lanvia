@@ -1,5 +1,12 @@
 # Lanvia（岚渡）更新记录
 
+## 0.13.6 · 2026-12-26
+
+- **新装 Mac 证书信任安装修复**　针对 macOS 27 上 hardened-runtime 应用调用 `SecTrustSettingsSetTrustSettings(.admin)` 返回 `-34018` 的问题，改经系统管理员授权驱动 `security add-trusted-cert -d -r trustRoot -p codeSign` 写入 `/Library/Keychains/System.keychain`；证书在 root 私有临时目录（`0700`）经 heredoc 落盘并由 `trap` 退出即清，消除用户态临时文件 TOCTOU，同时修复 RFC 7468 PEM 尾行换行并在授权前先复核信任状态。
+- **管理员授权与最小权限加固**　主应用声明 `com.apple.security.automation.apple-events` 最小权限并补充 `NSAppleEventsUsageDescription`（5 个内嵌辅助组件均不携带任何 entitlement），解决 `osascript` 管理员授权在安装签名证书与后台网络服务时被 TCC 拦截的问题，并在发生 `-1743` 自动化权限拒绝时给出明确引导。
+- **验证码 6 格输入焦点框修复**　修复短信验证码与动态口令 6 格输入浮窗聚焦时底层安全输入框透出系统蓝色焦点框的问题；切换自由输入模式时仍保留标准系统焦点框。
+- **复用后台网络服务**　本版沿用 `0.13.4`（构建 29）后台网络服务，已安装用户升级后无需重新授权。
+
 ## 0.13.5 · 2026-12-24
 
 - **升级与网络服务**　应用与后台服务分别管理版本。服务代码和签名身份一致时继续使用。同步后复查安装文件和实际响应，手动修复前先确认是否需要授权。
