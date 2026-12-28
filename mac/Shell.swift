@@ -49,7 +49,7 @@ private struct SidebarRow:View {
                 if page == .vpn {
                     if core.phase == .connected {
                         Circle().fill(Ink.indigo).frame(width:7,height:7).accessibilityLabel("已连接")
-                    } else if core.phase == .error || core.phase == .otp {
+                    } else if core.effectivePhase == .error || core.phase == .otp {
                         Image(systemName:core.phase == .otp ? "key":"exclamationmark.circle")
                             .font(.system(size:12)).foregroundStyle(Ink.amber).accessibilityLabel(core.phaseLabel)
                     }

@@ -379,3 +379,24 @@ func TestCancelLoginCancelsInflightSMSResend(t *testing.T) {
 	}
 	m.Disconnect()
 }
+
+func TestDisconnectClearsErrorState(t *testing.T) {
+	m := New(nil)
+	// 构造连接异常状态（模拟网关断线后停留在 error 相位）
+	m.mu.Lock()
+	m.state = State{Phase: "error", Profile: "corp-1", Failure: "network"}
+	m.mu.Unlock()
+	if got, _ := m.Snapshot(); got.Phase != "error" || got.Failure != "network" {
+		t.Fatalf("expected error state before disconnect, got %+v", got)
+	}
+	m.Disconnect()
+	got, link := m.Snapshot()
+	if got.Phase != "off" || got.Failure != "" || got.Profile != "" || link != nil {
+		t.Fatalf("Disconnect 必须将 error 状态清零回 off，实际 %+v (link=%v)", got, link)
+	}
+	select {
+	case <-m.Changes():
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("Disconnect 清除 error 状态后未发出状态通知")
+	}
+}

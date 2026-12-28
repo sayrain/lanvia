@@ -1,5 +1,10 @@
 # Lanvia（岚渡）更新记录
 
+## 0.13.7 · 2026-12-28
+
+- **企业 VPN 连接异常支持手动断开与清除状态**　在总览「公司网络」卡片、企业 VPN 页顶栏、磨砂控制中心、原生菜单栏与卡片右键菜单中，当企业 VPN 处于「连接异常」状态时并排提供「断开 / 断开连接」与「重新连接」，并在总览与企业 VPN 页顶部异常提示条右侧提供清除按钮；点击后立即发送 `disconnect` 将状态重置为「未连接」，同步消除侧边栏叹号、菜单栏异常图标与顶部提示条，且在 TUN 等待网络恢复期间同样可直接清除异常状态。
+- **复用后台网络服务**　本版继续沿用 `0.13.4`（构建 29）后台网络服务，已安装用户升级后无需重新授权。
+
 ## 0.13.6 · 2026-12-26
 
 - **新装 Mac 证书信任安装修复**　针对 macOS 27 上 hardened-runtime 应用调用 `SecTrustSettingsSetTrustSettings(.admin)` 返回 `-34018` 的问题，改经系统管理员授权驱动 `security add-trusted-cert -d -r trustRoot -p codeSign` 写入 `/Library/Keychains/System.keychain`；证书在 root 私有临时目录（`0700`）经 heredoc 落盘并由 `trap` 退出即清，消除用户态临时文件 TOCTOU，同时修复 RFC 7468 PEM 尾行换行并在授权前先复核信任状态。

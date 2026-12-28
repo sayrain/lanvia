@@ -865,9 +865,15 @@ private struct StatusPopoverView: View {
             add("取消连接",icon:"xmark.circle"){c.send("disconnect")}
         case .connecting:
             add("取消连接",icon:"xmark.circle"){c.send("disconnect")}
-        case .error,.off:
-            add(profile.isEmpty ? "添加配置…":c.effectivePhase == .error ? "重新连接…":"连接…",
-                icon:profile.isEmpty ? "plus.circle":AppSymbol.vpn,enabled:ok){
+        case .error:
+            add(profile.isEmpty ? "添加配置…" : "重新连接…",
+                icon: profile.isEmpty ? "plus.circle" : AppSymbol.vpn, enabled: ok) {
+                nav.signIn(profile)
+            }
+            add("断开连接", icon: "xmark.circle", enabled: c.ready) { c.send("disconnect") }
+        case .off:
+            add(profile.isEmpty ? "添加配置…" : "连接…",
+                icon: profile.isEmpty ? "plus.circle" : AppSymbol.vpn, enabled: ok) {
                 nav.signIn(profile)
             }
         }

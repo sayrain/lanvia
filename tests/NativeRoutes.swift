@@ -1661,5 +1661,48 @@ extension NativeChecks {
         testNav.present(.tunSetup)
         try check(closedMenu && broughtForward && testNav.editor == .tunSetup,
                   "Navigation.present(.tunSetup) must close menu and bring window forward")
+
+        // 5i. VPN 连接异常（.error）状态下：菜单栏同时提供「重新连接…」与「断开连接」，
+        // 点击「断开连接」经真实内核执行 disconnect 将异常清回未连接，且在 TUN 等待恢复期间仍允许断开清异常。
+        let errSavedState = c.state
+        var errObserved = [String]()
+        let prevAfter = c.qaAfterResponse
+        c.qaAfterResponse = { frame in
+            errObserved.append(frame.string("op"))
+            prevAfter?(frame)
+        }
+        defer {
+            c.qaAfterResponse = prevAfter
+            c.qaReceive(errSavedState)
+        }
+        let errMenu = StatusMenu(core: c, navigation: Navigation())
+        for tunWait in [false, true] {
+            errObserved = []
+            var errFrame = errSavedState
+            var errCfg = errFrame.object("config")
+            let errProfileID = "corp-err"
+            errCfg["profiles"] = [["id": errProfileID, "name": "Corp", "type": "easyconnect", "gateway": "https://vpn.example.test"]]
+            errCfg["current"] = errProfileID
+            errFrame["event"] = "state"
+            errFrame["config"] = errCfg
+            errFrame["tun"] = tunWait ? "utun9" : ""
+            errFrame["tunChanging"] = tunWait
+            errFrame["tunRefreshing"] = tunWait
+            errFrame["vpn"] = ["phase": "error", "profile": errProfileID, "failure": "network"]
+            c.qaReceive(errFrame)
+            errMenu.menuNeedsUpdate(errMenu.menu)
+            let reconnectItem = errMenu.menu.item(withTitle: "重新连接…")
+            let disconnectItem = errMenu.menu.item(withTitle: "断开连接")
+            try check(reconnectItem != nil && disconnectItem != nil,
+                      "VPN error state menu must offer both 重新连接… and 断开连接 (tunWait=\(tunWait))")
+            try check(reconnectItem?.isEnabled == !tunWait && disconnectItem?.isEnabled == true,
+                      "VPN error state disconnect must stay enabled during TUN wait while reconnect is disabled")
+            if let item = disconnectItem {
+                errMenu.menu.performActionForItem(at: errMenu.menu.index(of: item))
+            }
+            _ = try await reply(c, "snapshot")
+            try check(errObserved.contains("disconnect") && c.phase == .off && c.effectivePhase == .off && c.lastError.isEmpty,
+                      "clicking 断开连接 in VPN error state must execute disconnect and clear error state (tunWait=\(tunWait), ops=\(errObserved))")
+        }
     }
 }

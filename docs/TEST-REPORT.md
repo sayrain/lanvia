@@ -1,5 +1,14 @@
 # Lanvia（岚渡）验收记录
 
+## 0.13.7 发布验收记录
+
+2026-12-28 · Apple Silicon / macOS 27.3 · Go 1.27.5 · `Lanvia Code Signing` 固定证书
+
+- **VPN 连接异常断开与状态清除**　新增 Go 单元测试 `TestDisconnectClearsErrorState`，验证网关停留在 `error` 状态（含错误码与配置标识）时调用 `Disconnect()` 立即归零为 `off` 并发出状态通知；新增 Swift 原生回归（`NativeRoutes.swift` 5i），在普通状态及 TUN「等待网络恢复」状态下均验证原生菜单同时提供「重新连接…」与「断开连接」（TUN 等待期间仅禁用重连、保留断开可用），触发后经真实内核执行 `disconnect` 并确认 `phase`/`effectivePhase` 归零回 `.off` 且 `lastError` 清空。同步补齐总览「公司网络」卡片、顶部异常提示条、企业 VPN 页顶栏与异常条、磨砂控制中心及卡片右键菜单的清除入口。
+- **全量回归与跨版本服务复用**　隔离副本通过 `./toolchains/verify test`（含 8 个 Go 包 `-race` 与临时 PostgreSQL 18 测试、1,632 项后台服务契约、匿名 XPC、57 项更新异常校验及证书脚本单测），通过固定证书签名 `make dmg`、`components-test`（含对本机已安装后台服务的跨版本签名身份与代码摘要复核）、`uninstall-test`、`offline-routes-test`、`offline-auth-test`、`release-check`、`artifacts-test` 与更新链验证（核对旧版升级至 0.13.7、0.13.7 跳过同版，只读挂载镜像并校验 7 个公开附件摘要）。
+
+验证范围涵盖隔离副本、模拟网关、只读镜像与本地更新验签。未在真实企业网关掉线现场与未跑前台抢焦点的 `native-test`/`update-test`（界面尺寸与更新器代码未改动，沿用 0.13.6 同构建基线实测结论）。应用使用项目固定证书签名，未经过 Apple Developer ID 公证。
+
 ## 0.13.6 发布验收记录
 
 2026-12-26 · Apple Silicon / macOS 27.3 · Go 1.27.5 · `Lanvia Code Signing` 固定证书

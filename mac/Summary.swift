@@ -41,7 +41,12 @@ struct Overview:View {
     @EnvironmentObject var nav:Navigation
     var body:some View {
         VStack(alignment:.leading,spacing:7) {
-            if !core.lastError.isEmpty && core.effectivePhase == .error {Hint(core.lastError,true)}
+            if !core.lastError.isEmpty && core.effectivePhase == .error {
+                HStack(alignment:.firstTextBaseline,spacing:8) {
+                    Hint(core.lastError,true)
+                    IconButton("xmark","清除连接异常状态"){core.send("disconnect")}.disabled(!core.ready)
+                }
+            }
             if core.phase == .connected && !core.networkActive {Hint(NetworkSetup.connectedHint,true)}
             cards
         }

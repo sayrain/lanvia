@@ -473,6 +473,7 @@ struct CompanyPreview:View {
             Button("编辑公司网络范围…"){nav.edit(.company)}
             if connected {Button("查看本次网关授权"){nav.rulesSource="gateway";nav.page = .rules}}
             if core.phase == .connected {Button("重新认证…"){nav.signIn(core.activeProfile,"reconnect")}.disabled(core.tunChanging)}
+            if core.effectivePhase == .error {Button("断开连接"){core.send("disconnect")}.disabled(!core.ready)}
         }
     }
 }

@@ -99,6 +99,9 @@ struct VPNPage:View {
                     if core.vpnMatchesSelectedProfile && core.vpn.string("failure")=="tls" && profile.string("type")=="easyconnect" && !profile.bool("legacyTLS") && !core.isBusy {
                         LinkButton("开启旧版隧道兼容…"){nav.edit(.profile,profile)}.fixedSize()
                     }
+                    if core.effectivePhase == .error {
+                        IconButton("xmark","清除连接异常状态"){core.send("disconnect")}.disabled(!core.ready)
+                    }
                 }
             }
             if core.vpnVerified {

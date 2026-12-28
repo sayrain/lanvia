@@ -1,6 +1,11 @@
 # Lanvia（岚渡）发布前检查
 
-0.13.6 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.7 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+
+## v0.13.7 本地验证
+
+- 对照[验收记录](TEST-REPORT.md)，核对企业 VPN 处于连接异常（`.error`）时，总览卡片、顶部提示条、企业 VPN 页、磨砂控制中心与原生菜单栏均提供断开/清除入口，触发 `disconnect` 后清回未连接且 TUN 等待网络恢复期间同样可用。
+- 验证旧版（0.13.5/0.13.6）可识别 0.13.7 新包、0.13.7 跳过同版，后台网络服务继续沿用 0.13.4（构建 29）。核对七个公开文件、离线交付清单及临时应用清理。
 
 ## v0.13.6 本地验证
 

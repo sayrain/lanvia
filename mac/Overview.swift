@@ -33,21 +33,45 @@ struct VPNAction:View {
     var profile:Fields=[:]
     var compact:Bool=false
     var body:some View {
+        let baseDisabled = !core.ready || core.recovery || (core.tunChanging && !(core.tunRefreshing && core.isBusy))
+        let connectDisabled = !core.ready || core.recovery || core.tunChanging
         Group {
             switch core.phase {
             case .otp where core.tunRefreshing:
-                Button("取消"){core.send("disconnect")}
+                Button("取消"){core.send("disconnect")}.disabled(baseDisabled)
             case .otp:
-                Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
+                Button(core.awaitingMessage ? "输入验证码":"输入口令"){nav.closeMenu?();nav.enterCode?()}
+                    .buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
+                    .disabled(baseDisabled)
             case .connecting:
-                Button("取消"){core.send("disconnect")}
+                Button("取消"){core.send("disconnect")}.disabled(baseDisabled)
             case .connected:
-                Button("断开"){core.send("disconnect")}
+                Button("断开"){core.send("disconnect")}.disabled(baseDisabled)
             default:
                 let p=profile.isEmpty ? core.activeProfile : profile
-                Button(p.isEmpty ? "添加配置" : core.effectivePhase == .error ? "重新连接" : "连接") {nav.signIn(p)}.buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
+                if core.effectivePhase == .error && !p.isEmpty {
+                    HStack(spacing: compact ? 6 : 8) {
+                        if compact {
+                            Button("断开"){core.send("disconnect")}
+                                .buttonStyle(GhostButtonStyle(compact:true))
+                                .disabled(!core.ready)
+                                .help("断开并清除连接异常状态")
+                        } else {
+                            Button("断开"){core.send("disconnect")}
+                                .disabled(!core.ready)
+                                .help("断开并清除连接异常状态")
+                        }
+                        Button("重新连接") {nav.signIn(p)}
+                            .buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
+                            .disabled(connectDisabled)
+                    }
+                } else {
+                    Button(p.isEmpty ? "添加配置" : "连接") {nav.signIn(p)}
+                        .buttonStyle(PrimaryButtonStyle(compact:compact,accent:Ink.indigoFill))
+                        .disabled(connectDisabled)
+                }
             }
-        }.disabled(!core.ready || core.recovery || (core.tunChanging && !(core.tunRefreshing && core.isBusy)))
+        }
     }
 }
 struct RateReadout:View {
