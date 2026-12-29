@@ -130,11 +130,20 @@ enum NativeChecks {
         let c=d.core
         let child=c.qaChild
         try check(NSApp.activationPolicy() == .regular && d.item.isVisible,"launch presence")
+        guard let copyItem = NSApp.mainMenu?.items.compactMap({ $0.submenu }).flatMap({ $0.items })
+            .first(where:{ $0.action == #selector(Delegate.copyShellProxy) }) else {throw Failure.check("missing copy shortcut")}
+        func verifyCopyShortcut(enabled:Bool) throws {
+            copyItem.menu?.update()
+            try check(copyItem.isEnabled == enabled && copyItem.keyEquivalentModifierMask.contains([.command,.shift]) &&
+                      (enabled || copyItem.title.contains("请先开启系统代理")),"terminal proxy shortcut availability")
+        }
+        try verifyCopyShortcut(enabled:false)
         c.setPreference("hideMenu",true)
         try await wait("hide status item while Dock is available"){!d.item.isVisible}
         // Only the disposable core's loopback listener. No proxy settings helper.
         _=try await reply(c,"proxy",["on":true])
         try await wait("local listener"){c.proxy.hasPrefix("127.0.0.1:")}
+        try verifyCopyShortcut(enabled:true)
         let endpoint=c.proxy
         guard let close=d.window.standardWindowButton(.closeButton) else {throw Failure.check("close button")}
         close.performClick(nil)
@@ -174,6 +183,7 @@ enum NativeChecks {
                   c.qaChild==child && c.proxy==endpoint,"deferred close overrode shortcut reopen")
         _=try await reply(c,"proxy",["on":false])
         try await wait("listener stopped"){c.proxy.isEmpty}
+        try verifyCopyShortcut(enabled:false)
         c.setPreference("hideMenu",false)
         try await wait("restore menu preference"){d.item.isVisible}
         c.setPreference("hideDock",true)

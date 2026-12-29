@@ -457,15 +457,16 @@ struct IssueStrip:View {
                     Image(systemName:"arrow.up.circle.fill")
                         .font(.system(size:14,weight:.semibold))
                         .foregroundStyle(Ink.blue)
-                    Text("Lanvia \(updates.readyVersion) 已下载校验完成，随时可重启更新（不会中断已保存配置与凭据）。")
+                    Text(updates.busy ? updates.status : "Lanvia \(updates.readyVersion) 已就绪，重启后完成更新。")
                         .font(TypeScale.note.font).foregroundStyle(Ink.primary)
                         .lineSpacing(2).fixedSize(horizontal:false,vertical:true)
                     Spacer(minLength:6)
                     Button("立即重启更新"){ updates.installNow() }
                         .buttonStyle(PrimaryButtonStyle(compact:true))
-                        .disabled(updates.busy || updates.handingOff)
+                        .disabled(!updates.canRequestRestart)
                     Button("稍后"){ updates.deferBanner() }
                         .buttonStyle(GhostButtonStyle(compact:true))
+                        .disabled(updates.busy)
                 }
                 .padding(.horizontal,12).padding(.vertical,7)
                 .background(Ink.blue.opacity(0.08),in:RoundedRectangle(cornerRadius:9,style:.continuous))

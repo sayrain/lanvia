@@ -212,7 +212,8 @@ struct RootView:View {
             HStack(spacing:4) {
                 IconButton(core.wifiPause != nil ? AppSymbol.wifiAlert : AppSymbol.wifi, "登录 Wi-Fi（暂停接管）"){nav.requestWiFiLogin()}
                     .disabled(!core.canPauseForWiFi)
-                IconButton(AppSymbol.terminal,"复制终端代理命令（⇧⌘C）"){core.copyShellProxy()}
+                IconButton(AppSymbol.terminal,core.shellProxyHelp){core.copyShellProxy()}
+                    .disabled(!core.canCopyShellProxy)
             }
         case .proxy:
             ModePicker()

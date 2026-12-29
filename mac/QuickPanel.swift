@@ -155,10 +155,12 @@ private struct StatusPopoverView: View {
             if updates.hasReadyUpdate {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 13)).foregroundStyle(Ink.blue)
-                    Text("Lanvia \(updates.readyVersion) 已就绪").font(TypeScale.note.font).foregroundStyle(Ink.primary)
+                    Text(updates.busy ? updates.status : "Lanvia \(updates.readyVersion) 已就绪")
+                        .font(TypeScale.note.font).foregroundStyle(Ink.primary)
                     Spacer(minLength: 4)
                     Button("重启更新") { close(); updates.installNow() }
                         .buttonStyle(PrimaryButtonStyle(compact: true))
+                        .disabled(!updates.canRequestRestart)
                 }
                 .padding(.horizontal, 11).padding(.vertical, 8)
                 .background(Ink.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -335,7 +337,8 @@ private struct StatusPopoverView: View {
             HStack(spacing: 4) {
                 Button { core.copyShellProxy() } label: {
                     Image(systemName: AppSymbol.terminal).font(.system(size: 12, weight: .medium))
-                }.buttonStyle(GhostButtonStyle(compact: true)).help("复制终端代理命令（⇧⌘C）").disabled(!core.ready)
+                }.buttonStyle(GhostButtonStyle(compact: true)).disabled(!core.canCopyShellProxy)
+                    .help(core.shellProxyHelp).accessibilityLabel(core.shellProxyTitle)
                 Button { core.refreshFeeds() } label: {
                     Image(systemName: AppSymbol.refresh).font(.system(size: 12, weight: .medium))
                 }.buttonStyle(GhostButtonStyle(compact: true)).help("更新全部订阅").disabled(!core.canRefresh)
@@ -696,7 +699,8 @@ private struct StatusPopoverView: View {
 
         // 顶部醒目待办短动作（新版更新 / 后台服务更新 / 系统代理残留）
         if c.updates.hasReadyUpdate {
-            add("更新至 \(c.updates.readyVersion) 并重启…",icon:"arrow.up.circle"){c.updates.installNow()}
+            let label = c.updates.busy ? c.updates.status : "更新至 \(c.updates.readyVersion) 并重启…"
+            add(label, icon:"arrow.up.circle", enabled:c.updates.canRequestRestart){c.updates.installNow()}
             menu.addItem(.separator())
         } else if c.canRepairService {
             let shortTitle = c.serviceOutdated ? "后台服务需同步更新…" : "修复后台网络服务…"
@@ -738,7 +742,7 @@ private struct StatusPopoverView: View {
 
         menu.addItem(.separator())
         section("常用工具")
-        add("复制终端代理命令",icon:AppSymbol.terminal,enabled:c.ready){c.copyShellProxy()}
+        add(c.shellProxyTitle,icon:AppSymbol.terminal,enabled:c.canCopyShellProxy){c.copyShellProxy()}.toolTip = c.shellProxyHelp
         add("更新订阅",icon:AppSymbol.refresh,enabled:c.canRefresh){c.refreshFeeds()}
         if c.feedRefreshNoticeToken == c.noticeToken && !c.notice.isEmpty {
             add(c.notice, icon:c.noticeTone == .warning ? "exclamationmark.triangle" : "checkmark.circle", enabled:false) {}

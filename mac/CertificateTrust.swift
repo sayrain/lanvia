@@ -164,7 +164,7 @@ enum CertificateTrust {
 @MainActor
 extension Core {
     var certificatePromptMessage: String {
-        "安装一次 Lanvia 签名证书后，后续升级将保持固定应用身份，后台网络服务免重复授权。"
+        "可在设置中安装签名证书，供 macOS 验证 Lanvia 身份。首次安装后台网络服务需另行授权。"
     }
 
     func inspectCertificateTrust() {
@@ -200,7 +200,7 @@ extension Core {
                 switch outcome {
                 case .installed:
                     self.certificateTrusted = true
-                    self.notice = "已安装 Lanvia 代码签名证书。下次升级至证书签名版及后续更新将免重复授权。"
+                    self.notice = "已安装 Lanvia 代码签名证书。安装或修复后台网络服务时，macOS 可能另行请求授权。"
                 case .cancelled:
                     self.certificateTrusted = CertificateTrust.isTrusted()
                 case .failed(let message):

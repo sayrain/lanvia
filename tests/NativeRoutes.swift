@@ -211,13 +211,22 @@ extension NativeChecks {
             }
         }
         let board = MemoryClipboard()
+        let terminalMenu = StatusMenu(core:c,navigation:Navigation())
+        func verifyCopyItem(enabled:Bool) throws {
+            terminalMenu.menuNeedsUpdate(terminalMenu.menu)
+            let item = terminalMenu.menu.items.first { $0.title.hasPrefix("复制终端代理命令") }
+            try check(item?.isEnabled == enabled && (enabled || item?.title.contains("请先开启系统代理") == true),
+                      "terminal proxy menu must reflect available port and explain disabled copy")
+        }
         // (a) 自动端口且未开启监听：禁止写入剪贴板，不编造 7890。
+        try verifyCopyItem(enabled:false)
         c.copyShellProxy(using: board)
         try check(board.writes.isEmpty && c.notice.contains("自动分配端口"),
                   "auto inactive port must not touch clipboard or fabricate 7890")
         // (b) 固定端口未开启监听：写入对应固定端口。
         _=try await reply(c,"preference",["name":"port","value":8899])
         try await wait("fixed port preference"){c.preferences.number("port")==8899}
+        try verifyCopyItem(enabled:true)
         c.copyShellProxy(using: board)
         try check(board.writes.count == 1 && board.writes.last?.contains("127.0.0.1:8899") == true,
                   "fixed port copy must write configured port")
@@ -227,6 +236,7 @@ extension NativeChecks {
         _=try await reply(c,"proxy",["on":true])
         try await wait("live proxy listener"){!c.proxy.isEmpty}
         let liveEndpoint = c.proxy
+        try verifyCopyItem(enabled:true)
         c.copyShellProxy(using: board)
         try check(board.writes.count == 2 && board.writes.last == "export https_proxy=http://\(liveEndpoint) http_proxy=http://\(liveEndpoint) all_proxy=socks5://\(liveEndpoint)",
                   "active listener copy must match actual proxy endpoint \(liveEndpoint)")
@@ -240,6 +250,7 @@ extension NativeChecks {
         // (e) 切换监听端口变化后再次复制：命令同步更新为新端口，最后关闭监听恢复隔离环境。
         _=try await reply(c,"proxy",["on":false])
         try await wait("stop listener 1"){c.proxy.isEmpty}
+        try verifyCopyItem(enabled:false)
         _=try await reply(c,"preference",["name":"port","value":18899])
         try await wait("new fixed port"){c.preferences.number("port")==18899}
         _=try await reply(c,"proxy",["on":true])

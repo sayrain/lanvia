@@ -121,9 +121,9 @@ def scenario(tmp,mode,identity,public,key,tools):
         assert (folders[0]/'pending').is_dir() and not list(folders[0].rglob('*.app'))
         (tmp/'mode').write_text('disabled')
         launch()
-    install_modes={'success','defer','stale-proxy','recheck-fail','recheck-same','recheck-bad-new','recheck-download-fail','recheck-replace','recheck-cancel'}
+    install_modes={'success','defer','stale-proxy','restart-cancel','recheck-fail','recheck-same','recheck-bad-new','recheck-download-fail','recheck-replace','recheck-cancel'}
     relaunch_modes=install_modes|{'rollback','badcore'}
-    tag={'rollback':'restored','badcore':'restored','disabled':'opted-out','interrupted':'opted-out','cancel':'cancelled'}.get(mode,'booted' if mode in install_modes else 'stopped')
+    tag={'rollback':'restored','badcore':'restored','disabled':'opted-out','interrupted':'opted-out','cancel':'cancelled','manual-cancel':'cancelled'}.get(mode,'booted' if mode in install_modes else 'stopped')
     deadline=time.monotonic()+75
     while time.monotonic()<deadline:
         if events(tag) and not list(current.parent.glob('.lanvia-update-*')):break
@@ -158,8 +158,10 @@ def scenario(tmp,mode,identity,public,key,tools):
     if mode=='recheck-replace':
         assert events('replaced-staged') and events('handoff'),seen
     if mode=='recheck-cancel':
-        assert events('preserved-on-cancel') and events('handoff'),seen
-    if mode in ('cancel','recheck-cancel'):
+        assert events('recheck-menu-busy') and events('preserved-on-cancel') and len(events('handoff'))==1,seen
+    if mode=='restart-cancel':
+        assert events('restart-cancelled') and len(events('handoff'))==1,seen
+    if mode in ('cancel','manual-cancel','recheck-cancel'):
         assert len(events('request-waiting'))==len(events('request-cancelled'))==1,seen
 
     if mode in relaunch_modes:
@@ -180,8 +182,8 @@ def scenario(tmp,mode,identity,public,key,tools):
     assert checked_hash(current)==(payload['cdhash'] if mode in install_modes else original),seen
 
 ALL_MODES=[
-    'success','defer','stale-proxy','recheck-fail','recheck-same','recheck-download-fail','recheck-bad-new','recheck-replace','recheck-cancel','corrupted-staged',
-    'disabled','current','cancel','signature','archive','tree','cdhash','rollback','badcore','interrupted'
+    'success','defer','stale-proxy','restart-cancel','recheck-fail','recheck-same','recheck-download-fail','recheck-bad-new','recheck-replace','recheck-cancel','corrupted-staged',
+    'disabled','current','cancel','manual-cancel','signature','archive','tree','cdhash','rollback','badcore','interrupted'
 ]
 
 def main():

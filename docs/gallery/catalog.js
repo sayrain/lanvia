@@ -1,5 +1,5 @@
 const catalog = {
-  "version": "0.13.7",
+  "version": "0.13.8",
   "items": [
     {
       "section": "认证与快捷操作",
@@ -81,7 +81,7 @@ const catalog = {
         "dark-panel"
       ],
       "size": [
-        288,
+        334,
         514
       ]
     },

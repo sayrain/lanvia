@@ -39,12 +39,17 @@ private final class UpdateHandshake:@unchecked Sendable {
 
 @MainActor final class ApplicationUpdater:ObservableObject {
     @Published private(set) var status="启动时检查 GitHub 上的正式版本。"
-    @Published private(set) var busy=false
+    private enum Activity { case checking, preparing }
+    @Published private var activity: Activity?
+    var busy: Bool { activity != nil }
+    var preparingRestart: Bool { activity == .preparing }
     @Published private(set) var enabled:Bool
     @Published private(set) var handingOff=false
     @Published private(set) var readyVersion=""
     @Published private(set) var bannerDismissed=false
     var hasReadyUpdate: Bool { !readyVersion.isEmpty && stage != nil && !handingOff }
+    var canRequestRestart: Bool { hasReadyUpdate && !busy }
+    var canCheck: Bool { supported && !closing && !busy && !handingOff }
     let supported:Bool
     var safe:()->Bool = {false}
     var safeExplicit:()->Bool = {false}
@@ -93,7 +98,7 @@ private final class UpdateHandshake:@unchecked Sendable {
     }
 
     func setEnabled(_ value:Bool){
-        guard supported,!handingOff else {return}
+        guard supported,!preparingRestart,!handingOff else {return}
         enabled=value
         defaults.set(value,forKey:preference)
         if !value {
@@ -137,23 +142,22 @@ private final class UpdateHandshake:@unchecked Sendable {
         #if LANVIA_QA && !LANVIA_UPDATE_TEST
         return
         #else
-        guard !closing, !handingOff, let transaction = stage, !readyVersion.isEmpty else { return }
+        guard !closing, canRequestRestart, job == nil, let transaction = stage else { return }
         guard safe() || safeExplicit() else {
             installBlocked()
             return
         }
-        guard job == nil else { return }
         let version = readyVersion
         let appLocation = location
-        busy = true
-        status = "即将更新至 \(version) 并重启…"
+        activity = .preparing
+        status = "正在准备重启更新至 \(version)…"
         job = Task { [weak self] in
             guard let self else { return }
             defer {
                 if !self.handingOff {
                     self.installer?.cancel()
                     self.installer = nil
-                    self.busy = false
+                    self.activity = nil
                 }
                 self.job = nil
             }
@@ -163,13 +167,14 @@ private final class UpdateHandshake:@unchecked Sendable {
                 let stillValid = await Task.detached(priority: .utility) {
                     Self.verifyStagedPackage(transaction, source: source) != nil
                 }.value
-                try Task.checkCancellation()
+                guard !self.closing else { return }
                 guard stillValid else {
                     self.discardStaged()
                     self.status = UpdateFailure.bundle.message
                     self.notice("已就绪更新包校验失效，请重新检查更新。")
                     return
                 }
+                try Task.checkCancellation()
                 guard self.safe() || self.safeExplicit() else {
                     self.status = "\(version) 已就绪，可随时重启更新。"
                     self.installBlocked()
@@ -193,7 +198,12 @@ private final class UpdateHandshake:@unchecked Sendable {
                 self.handingOff = true
                 Self.terminateAfterTurn()
             } catch {
-                if !Task.isCancelled {
+                if Task.isCancelled {
+                    if !self.closing && self.hasReadyUpdate {
+                        self.status = "已取消重启更新，\(version) 仍已就绪。"
+                        self.notice(self.status)
+                    }
+                } else {
                     self.status = ((error as? UpdateFailure) ?? .storage).message
                     self.notice(self.status)
                 }
@@ -244,7 +254,7 @@ private final class UpdateHandshake:@unchecked Sendable {
         #if LANVIA_QA && !LANVIA_UPDATE_TEST
         return
         #else
-        guard supported,!closing,!handingOff,job==nil,manual || enabled else {return}
+        guard canCheck,job==nil,manual || enabled else {return}
         if manual && hasReadyUpdate {
             // 手动检查时若已有就绪版本，恢复横幅可见并尝试拉取远端清单确认是否有更新版本。
             bannerDismissed = false
@@ -252,7 +262,7 @@ private final class UpdateHandshake:@unchecked Sendable {
         let now=ContinuousClock().now
         if !manual,let lastCheck,lastCheck.duration(to:now) < .seconds(60) {return}
         lastCheck=now
-        busy=true
+        activity = .checking
         status="正在检查更新…"
         job=Task { [weak self] in await self?.perform(manual:manual) }
         #endif
@@ -268,7 +278,7 @@ private final class UpdateHandshake:@unchecked Sendable {
         guard !handingOff else {return}
         job?.cancel()
         installer?.cancel()
-        if !closing && busy { notice("本次更新检查已取消。") }
+        if !closing && activity == .checking { notice("本次更新检查已取消。") }
     }
 
     private func fetch(_ source:UpdateSource,package:UpdatePackage?=nil) async throws -> Data {
@@ -290,7 +300,7 @@ private final class UpdateHandshake:@unchecked Sendable {
                 pendingStage?.discard()
                 pendingStage = nil
                 rememberPending()
-                busy = false
+                activity = nil
             }
             job = nil
         }
@@ -365,7 +375,7 @@ private final class UpdateHandshake:@unchecked Sendable {
             if Task.isCancelled {
                 if keptValid {
                     status = "已取消本次检查，\(readyVersion) 仍已就绪，可随时重启更新。"
-                } else if enabled {
+                } else if enabled || manual {
                     status = UpdateFailure.cancelled.message
                 }
             } else {

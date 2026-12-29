@@ -53,7 +53,7 @@ import Darwin
             record("protected-backup")
         }
         if mode == "rollback", UUID(uuidString: marker) != nil { record("failed-start"); exit(71) }
-        if mode == "disabled" { updates.setEnabled(false) }
+        if mode == "disabled" || mode == "manual-cancel" { updates.setEnabled(false) }
         if mode == "defer", marker.isEmpty { app.navigation.edit(.company) }
 
         var phase = 0 // 用于多阶段场景切换 fixture（如 recheck-fail / recheck-bad-new / recheck-replace / recheck-cancel）
@@ -64,7 +64,7 @@ import Darwin
             if let package {
                 downloadCount += 1
                 record("downloaded-\(downloadCount)")
-                if mode == "cancel" { return try await waitForCancellation() }
+                if mode == "cancel" || mode == "manual-cancel" { return try await waitForCancellation() }
                 if phase == 1 && mode == "recheck-download-fail" {
                     throw UpdateFailure.network
                 }
@@ -126,16 +126,18 @@ import Darwin
                 }
                 ApplicationUpdater.terminateAfterTurn()
 
-            case "cancel":
-                // 等待进入下载中阶段后主动取消
+            case "cancel", "manual-cancel":
+                let manual = mode == "manual-cancel"
+                if manual { updates.check(manual:true) }
                 guard await waitUntil(10000, { updates.busy && downloadCount > 0 }) else {
                     record("timeout-enter-download")
                     ApplicationUpdater.terminateAfterTurn()
                     return
                 }
-                updates.setEnabled(false)
+                if manual { updates.cancel() } else { updates.setEnabled(false) }
                 let settled = await waitUntil(8000) { !updates.busy && !updates.enabled && !updates.hasReadyUpdate }
-                if settled { record("cancelled") }
+                if settled && updates.canCheck && updates.status.contains(manual ? "已取消" : "已关闭启动时检查") { record("cancelled") }
+                else if settled { record("unexpected-cancel-status-" + updates.status) }
                 else { record("timeout-cancel-" + updates.status) }
                 ApplicationUpdater.terminateAfterTurn()
 
@@ -150,7 +152,7 @@ import Darwin
                 }
                 ApplicationUpdater.terminateAfterTurn()
 
-            case "success", "rollback", "badcore", "stale-proxy", "interrupted":
+            case "success", "rollback", "badcore", "stale-proxy", "restart-cancel", "interrupted":
                 // 等待下载并完成签名与文件树校验，进入等待用户确认态
                 guard await waitUntil(20000, { !updates.busy && updates.hasReadyUpdate }) else {
                     record("timeout-stage-" + updates.status)
@@ -180,6 +182,27 @@ import Darwin
                     return
                 }
                 record("awaited-user")
+                if mode == "restart-cancel" {
+                    guard await waitUntil(5000, { app.canInstallUpdateExplicit }) else { exit(52) }
+                    let version = updates.readyVersion
+                    updates.installNow()
+                    guard updates.busy, !updates.handingOff, !updates.canRequestRestart else {
+                        record("unexpected-restart-state")
+                        ApplicationUpdater.terminateAfterTurn()
+                        return
+                    }
+                    updates.cancel()
+                    guard await waitUntil(8000, { !updates.busy }), !updates.handingOff,
+                          updates.status.contains("已取消重启"), updates.status.contains("已就绪"),
+                          app.core.notice.contains("已取消重启"), !app.core.notice.contains("检查"),
+                          updates.canRequestRestart, updates.stagedDirectoryForTest == folder,
+                          updates.readyVersion == version else {
+                        record("unexpected-restart-cancel")
+                        ApplicationUpdater.terminateAfterTurn()
+                        return
+                    }
+                    record("restart-cancelled")
+                }
                 if mode == "stale-proxy" {
                     // Simulate only the in-memory result of a read-only local
                     // proxy check. Keep the real OS settings untouched.
@@ -374,13 +397,26 @@ import Darwin
                     ApplicationUpdater.terminateAfterTurn()
                     return
                 }
+                let menu = app.statusMenu
+                menu.menuNeedsUpdate(menu.menu)
+                let check = NSMenuItem(title: "检查并更新…", action: #selector(Delegate.checkUpdate), keyEquivalent: "")
+                guard !updates.canRequestRestart, !app.validateMenuItem(check),
+                      menu.menu.item(withTitle: updates.status)?.isEnabled == false,
+                      !menu.menu.items.contains(where: { $0.title.contains("并重启") && $0.isEnabled }) else {
+                    record("unexpected-busy-update-menu")
+                    ApplicationUpdater.terminateAfterTurn()
+                    return
+                }
+                record("recheck-menu-busy")
                 updates.cancel()
                 guard await waitUntil(8000, { !updates.busy }) else {
                     record("timeout-recheck-cancel-" + updates.status)
                     ApplicationUpdater.terminateAfterTurn()
                     return
                 }
-                guard updates.status.contains("已取消"), updates.hasReadyUpdate,
+                menu.menuNeedsUpdate(menu.menu)
+                guard updates.status.contains("已取消"), updates.canRequestRestart, app.validateMenuItem(check),
+                      menu.menu.item(withTitle:"更新至 \(firstVersion) 并重启…")?.isEnabled == true,
                       updates.stagedDirectoryForTest == firstDir, updates.readyVersion == firstVersion else {
                     record("lost-staged-on-cancel")
                     ApplicationUpdater.terminateAfterTurn()

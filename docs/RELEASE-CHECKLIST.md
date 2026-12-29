@@ -1,6 +1,12 @@
 # Lanvia（岚渡）发布前检查
 
-0.13.7 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+0.13.8 是 [sayrain/lanvia](https://github.com/sayrain/lanvia) 的 Apple Silicon 版本。沿用固定签名证书和应用更新公钥，未经过 Apple Developer ID 公证。
+
+## v0.13.8 本地验证
+
+- 对照[验收记录](TEST-REPORT.md)，验证重新检查、手动取消、取消重启及再次安装，检查旧包损坏、网络接管期间受阻、更新失败和回退。
+- 核对总览、编辑菜单、两种菜单栏与 ⇧⌘C 在自动端口未启动、固定端口、监听启停时的状态，以及证书和网络服务的授权说明。
+- 使用 0.13.7 验证器读取新版清单，核对 0.13.8 跳过同版、0.13.4 后台服务复用、七个公开文件、本地完整清单和临时文件清理。
 
 ## v0.13.7 本地验证
 

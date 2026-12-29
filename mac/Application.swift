@@ -353,8 +353,13 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
         navigation.editor == nil && window.attachedSheet == nil && NSApp.modalWindow == nil
     }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copyShellProxy) {
+            menuItem.title = core.shellProxyTitle
+            menuItem.toolTip = core.shellProxyHelp
+            return core.canCopyShellProxy
+        }
         if menuItem.action == #selector(checkUpdate) {
-            return core.wifiPause == nil && !core.updates.handingOff
+            return core.wifiPause == nil && core.updates.canCheck
         }
         if menuItem.action == #selector(search) || menuItem.action == #selector(settings) || menuItem.action == #selector(visit(_:)) {
             return navigation.editor == nil && window?.attachedSheet == nil
@@ -441,7 +446,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuI
     @objc func helpGuide() {show();navigation.edit(.help)}
     @objc func shortcuts() {show();navigation.edit(.shortcuts)}
     @objc func checkUpdate() {
-        guard core.wifiPause == nil else { return }
+        guard core.wifiPause == nil, core.updates.canCheck else { return }
         navigation.settingsSearch=""
         navigation.show(.settings)
         core.updates.check(manual:true)

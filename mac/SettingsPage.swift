@@ -68,7 +68,7 @@ private struct UpdateSettings:View {
             if updates.busy {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Button("取消"){updates.cancel()}.disabled(updates.handingOff)
+                    Button(updates.preparingRestart ? "取消重启" : "取消"){updates.cancel()}.disabled(updates.handingOff)
                 }
             } else if updates.hasReadyUpdate {
                 HStack(spacing:8) {
@@ -81,7 +81,7 @@ private struct UpdateSettings:View {
         }
         Setting("启动时自动检查更新","打开时从 GitHub 检查并下载校验新版本，就绪后由你确认重启更新。") {
             Toggle("启动时自动检查更新",isOn:Binding(get:{updates.enabled},set:{updates.setEnabled($0)}))
-                .labelsHidden().selectStyle().disabled(!updates.supported || updates.handingOff)
+                .labelsHidden().selectStyle().disabled(!updates.supported || updates.preparingRestart || updates.handingOff)
         }
     }
 }
@@ -184,8 +184,8 @@ struct SettingsPage:View {
             HStack(spacing:12) {
                 IconBadge(symbol:"checkmark.shield",color:Ink.blue,size:34,iconSize:15,cornerRadius:9,active:true)
                 VStack(alignment:.leading,spacing:2) {
-                    Text("安装签名证书以启用后续免密升级").font(TypeScale.emphasis.font).foregroundStyle(Ink.primary)
-                    Text("只需管理员授权一次；安装后版本升级将保持固定应用身份，后台服务可自动同步更新。")
+                    Text("让 macOS 验证 Lanvia 的签名").font(TypeScale.emphasis.font).foregroundStyle(Ink.primary)
+                    Text("安装证书需要管理员授权，仅用于验证代码签名。首次安装后台网络服务需另行授权。")
                         .font(TypeScale.note.font).foregroundStyle(Ink.soft)
                 }
                 Spacer(minLength:8)
@@ -206,8 +206,8 @@ struct SettingsPage:View {
         UpdateSettings(updates:core.updates)
         if CertificateTrust.available {
             Setting("应用签名证书",core.certificateTrusted
-                    ? "本机已信任 Lanvia 代码签名证书，后续版本升级保持固定应用身份，后台网络服务免重复授权。"
-                    : "首次安装仅需管理员授权一次；安装后后续升级将保持固定应用身份，后台网络服务免重复授权。") {
+                    ? "本机已信任 Lanvia 的代码签名证书。升级时会复用匹配的后台服务，首次安装或修复服务时可能需要管理员授权。"
+                    : "经管理员授权后，macOS 将信任此证书的代码签名。首次安装后台网络服务需另行授权。") {
                 HStack(spacing:12) {
                     if core.certificateInstalling {
                         ProgressView().controlSize(.small)
@@ -447,7 +447,7 @@ struct SettingsPage:View {
             "回滚配置 撤销修改 恢复上一版",
             "Lanvia \(Brand.version) 诊断 开源声明 关于 遥测"
         ]
-        if CertificateTrust.available { entries.append("应用签名证书 代码签名证书 免密升级") }
+        if CertificateTrust.available { entries.append("应用签名证书 代码签名证书 macOS 信任 管理员授权 升级") }
         if !core.tunnelIssue.isEmpty { entries.append("上次后台服务异常 \(core.tunnelIssue)") }
         return entries.contains { $0.localizedCaseInsensitiveContains(q) }
     }
@@ -493,7 +493,7 @@ struct Shortcuts:View {
         VStack(alignment:.leading,spacing:16) {
             EditorHeader(icon:"keyboard",title:"键盘快捷键",subtitle:"也可以在「前往」菜单中切换页面。")
             KeyValue("⌘1 到 ⌘9","按「前往」菜单快速切换各页面")
-            KeyValue("⇧⌘C","一键复制终端代理环境变量（http_proxy / all_proxy）")
+            KeyValue("⇧⌘C","复制终端代理命令，自动端口需先开启系统代理")
             KeyValue("⌘F","搜索当前页")
             KeyValue("⌘,","打开设置")
             KeyValue("⌘+ / ⌘−","全应用等比放大或缩小（80%–150%）")

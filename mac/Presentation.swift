@@ -338,15 +338,24 @@ struct SystemClipboard: ClipboardWriter {
 }
 
 @MainActor extension Core {
+    private var shellProxyEndpoint: String? {
+        if !proxy.isEmpty { return proxy }
+        let port = preferences.number("port")
+        return port > 0 ? "127.0.0.1:\(port)" : nil
+    }
+    var canCopyShellProxy: Bool { ready && wifiPause == nil && shellProxyEndpoint != nil }
+    var shellProxyTitle: String {
+        if wifiPause != nil { return "复制终端代理命令（已暂停）" }
+        if !ready { return "复制终端代理命令（服务未就绪）" }
+        return shellProxyEndpoint == nil ? "复制终端代理命令（请先开启系统代理）" : "复制终端代理命令"
+    }
+    var shellProxyHelp: String {
+        guard canCopyShellProxy else { return shellProxyTitle }
+        return proxy.isEmpty ? "复制固定端口命令（⇧⌘C），开启系统代理后生效" : "复制终端代理命令（⇧⌘C）"
+    }
     /// 计算当前应复制的终端代理命令；仅在监听活跃或配置了固定端口时返回非空命令。
     func shellProxyCommand() -> (command: String?, notice: String) {
-        let configuredPort = preferences.number("port")
-        let endpoint: String
-        if !proxy.isEmpty {
-            endpoint = proxy
-        } else if configuredPort > 0 {
-            endpoint = "127.0.0.1:\(configuredPort)"
-        } else {
+        guard let endpoint = shellProxyEndpoint else {
             return (nil, "当前使用自动分配端口且系统代理未开启。请先开启系统代理，或在设置中指定固定端口后再复制。")
         }
         let command = "export https_proxy=http://\(endpoint) http_proxy=http://\(endpoint) all_proxy=socks5://\(endpoint)"
@@ -357,6 +366,7 @@ struct SystemClipboard: ClipboardWriter {
     }
     /// 一键复制终端代理环境变量：仅在监听已启动或用户显式配置了固定端口时写入剪贴板，避免自动端口未启动时复制失效地址。
     func copyShellProxy(using writer: ClipboardWriter = SystemClipboard()) {
+        guard ready, wifiPause == nil else { notice = shellProxyTitle; return }
         let result = shellProxyCommand()
         guard let command = result.command else {
             notice = result.notice
